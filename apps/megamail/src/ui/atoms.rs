@@ -1,0 +1,621 @@
+//! Adobe Spectrum 2 atomic UI primitives built on GPUI Kit.
+
+use gpui_kit::component::IconName;
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    App, Div, ElementId, InteractiveElement as _, ParentElement as _, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Window, div, hsla, px,
+};
+
+use crate::ui::icons::icon as render_icon;
+use crate::ui::tokens::{
+    ButtonTone, RADIUS_CONTAINER, RADIUS_MD, RADIUS_PILL, RADIUS_SM, S2Tokens, SP_4, SP_6, SP_8,
+    SP_12, SP_16, SP_24, SurfaceLayer, TYPE_BODY_S, TYPE_DETAIL, TYPE_TITLE_M, TYPE_TITLE_S,
+    WEIGHT_BOLD, WEIGHT_MEDIUM, WEIGHT_REGULAR,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrustLevel {
+    Verified,
+    Neutral,
+    Warning,
+    Suspicious,
+}
+
+/// Opaque Spectrum 2 surface container bound to one of the 4 elevation layers.
+pub fn surface(tokens: &S2Tokens, layer: SurfaceLayer) -> Div {
+    let base = div()
+        .bg(tokens.surface(layer))
+        .text_color(tokens.text_primary);
+    match layer {
+        SurfaceLayer::Elevated => base
+            .border_1()
+            .border_color(tokens.border)
+            .shadow(tokens.shadow_elevated()),
+        _ => base,
+    }
+}
+
+/// Rounded surface card for grouped panels, popovers, or elevated containers.
+pub fn container_card(tokens: &S2Tokens, layer: SurfaceLayer) -> Div {
+    let card = surface(tokens, layer)
+        .rounded(px(RADIUS_CONTAINER))
+        .p(px(SP_12));
+    match layer {
+        SurfaceLayer::Elevated => card,
+        _ => card.border_1().border_color(tokens.border),
+    }
+}
+
+/// 1px horizontal Spectrum hairline divider.
+pub fn hairline_h(tokens: &S2Tokens) -> Div {
+    div().w_full().h(px(1.0)).bg(tokens.border).flex_shrink_0()
+}
+
+/// 1px vertical Spectrum hairline divider.
+pub fn hairline_v(tokens: &S2Tokens) -> Div {
+    div().h_full().w(px(1.0)).bg(tokens.border).flex_shrink_0()
+}
+
+/// Spectrum 2 action button enforcing neutral-by-default attention hierarchy.
+#[allow(clippy::too_many_arguments)]
+pub fn action_btn(
+    id: impl Into<ElementId>,
+    tokens: &S2Tokens,
+    tone: ButtonTone,
+    icon: Option<IconName>,
+    label: Option<&str>,
+    kbd: Option<&str>,
+    active: bool,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let clear = hsla(0.0, 0.0, 0.0, 0.0);
+    let (bg, fg, border, hover_bg, active_bg) = match tone {
+        ButtonTone::Quiet if active => (
+            tokens.selected_bg,
+            tokens.selected_fg,
+            clear,
+            tokens.hover_bg,
+            tokens.active_bg,
+        ),
+        ButtonTone::Quiet => (
+            clear,
+            tokens.text_primary,
+            clear,
+            tokens.hover_bg,
+            tokens.active_bg,
+        ),
+        ButtonTone::Secondary if active => (
+            tokens.selected_bg,
+            tokens.selected_fg,
+            tokens.border_strong,
+            tokens.gray_200,
+            tokens.gray_300,
+        ),
+        ButtonTone::Secondary => (
+            tokens.gray_100,
+            tokens.text_primary,
+            tokens.border,
+            tokens.gray_200,
+            tokens.gray_300,
+        ),
+        ButtonTone::Primary => (
+            tokens.gray_800,
+            tokens.gray_25,
+            tokens.gray_800,
+            tokens.gray_900,
+            tokens.gray_700,
+        ),
+        ButtonTone::Accent => (
+            tokens.accent,
+            tokens.on_accent,
+            tokens.accent,
+            tokens.accent_hover,
+            tokens.accent_hover,
+        ),
+        ButtonTone::Negative => (
+            tokens.negative_soft,
+            tokens.negative,
+            tokens.negative,
+            tokens.hover_bg,
+            tokens.active_bg,
+        ),
+    };
+    let has_border = !matches!(tone, ButtonTone::Quiet);
+    let pad_x = if label.is_some() { SP_12 } else { SP_6 };
+
+    div()
+        .id(id)
+        .h(px(30.0))
+        .px(px(pad_x))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(SP_6))
+        .rounded(px(RADIUS_MD))
+        .bg(bg)
+        .text_color(fg)
+        .text_size(px(TYPE_BODY_S))
+        .font_weight(WEIGHT_MEDIUM)
+        .cursor_pointer()
+        .when(has_border, |el| el.border_1().border_color(border))
+        .hover(move |s| s.bg(hover_bg))
+        .active(move |s| s.bg(active_bg))
+        .when_some(icon, |el, ic| el.child(render_icon(ic, 14.0, fg)))
+        .when_some(label, |el, text| el.child(text.to_owned()))
+        .when_some(kbd, |el, keys| el.child(kbd_hint(tokens, keys)))
+        .on_click(move |_ev, window, cx| {
+            cx.stop_propagation();
+            on_click(window, cx);
+        })
+}
+
+/// Side navigation rail item with neutral selected state and optional collapsed mode.
+#[allow(clippy::too_many_arguments)]
+pub fn nav_item(
+    id: impl Into<ElementId>,
+    tokens: &S2Tokens,
+    icon: IconName,
+    label: &str,
+    count: usize,
+    selected: bool,
+    collapsed: bool,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let clear = hsla(0.0, 0.0, 0.0, 0.0);
+    let (bg, fg, count_fg) = if selected {
+        (tokens.selected_bg, tokens.selected_fg, tokens.selected_fg)
+    } else {
+        (clear, tokens.text_secondary, tokens.text_muted)
+    };
+    let (hover_bg, active_bg) = (tokens.hover_bg, tokens.active_bg);
+
+    div()
+        .id(id)
+        .h(px(32.0))
+        .w_full()
+        .px(px(if collapsed { SP_4 } else { SP_8 }))
+        .flex()
+        .flex_row()
+        .items_center()
+        .when(collapsed, |el| el.justify_center())
+        .when(!collapsed, |el| el.justify_between())
+        .gap(px(SP_8))
+        .rounded(px(RADIUS_MD))
+        .bg(bg)
+        .text_color(fg)
+        .text_size(px(TYPE_TITLE_S))
+        .font_weight(if selected { WEIGHT_BOLD } else { WEIGHT_MEDIUM })
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .active(move |s| s.bg(active_bg))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(SP_8))
+                .min_w_0()
+                .child(render_icon(icon, 15.0, fg))
+                .when(!collapsed, |el| {
+                    el.child(div().truncate().child(label.to_owned()))
+                }),
+        )
+        .when(!collapsed && count > 0, |el| {
+            el.child(
+                div()
+                    .text_size(px(TYPE_DETAIL))
+                    .font_weight(WEIGHT_MEDIUM)
+                    .text_color(count_fg)
+                    .child(count.to_string()),
+            )
+        })
+        .on_click(move |_ev, window, cx| {
+            cx.stop_propagation();
+            on_click(window, cx);
+        })
+}
+
+/// Compact split-inbox tab with a 2px high-contrast neutral indicator bar when selected.
+pub fn split_tab(
+    id: impl Into<ElementId>,
+    tokens: &S2Tokens,
+    label: &str,
+    count: usize,
+    selected: bool,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let clear = hsla(0.0, 0.0, 0.0, 0.0);
+    let fg = if selected {
+        tokens.text_primary
+    } else {
+        tokens.text_muted
+    };
+    let bar = if selected { tokens.gray_800 } else { clear };
+    let hover_bg = tokens.hover_bg;
+
+    div()
+        .id(id)
+        .h(px(34.0))
+        .px(px(SP_8))
+        .flex()
+        .flex_col()
+        .justify_between()
+        .cursor_pointer()
+        .rounded_t(px(RADIUS_SM))
+        .hover(move |s| s.bg(hover_bg))
+        .child(
+            div()
+                .flex_1()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(SP_6))
+                .text_size(px(TYPE_BODY_S))
+                .font_weight(if selected { WEIGHT_BOLD } else { WEIGHT_MEDIUM })
+                .text_color(fg)
+                .child(label.to_owned())
+                .when(count > 0, |el| {
+                    el.child(
+                        div()
+                            .px(px(SP_4))
+                            .rounded(px(RADIUS_PILL))
+                            .bg(tokens.gray_100)
+                            .text_size(px(TYPE_DETAIL))
+                            .font_weight(WEIGHT_MEDIUM)
+                            .text_color(tokens.text_secondary)
+                            .child(count.to_string()),
+                    )
+                }),
+        )
+        .child(div().w_full().h(px(2.0)).bg(bar))
+        .on_click(move |_ev, window, cx| {
+            cx.stop_propagation();
+            on_click(window, cx);
+        })
+}
+
+/// Deterministic circular sender initials avatar anchored to Spectrum's soft/neutral scale.
+pub fn sender_avatar(tokens: &S2Tokens, name: &str, email: &str, size_px: f32) -> Div {
+    let source = if !name.trim().is_empty() {
+        name.trim()
+    } else {
+        email.trim()
+    };
+    let mut initials = String::new();
+    for word in source.split_whitespace().take(2) {
+        if let Some(ch) = word.chars().next() {
+            initials.extend(ch.to_uppercase());
+        }
+    }
+    if initials.is_empty() {
+        initials.push('?');
+    }
+    let hash = email.bytes().fold(0u32, |acc, b| {
+        acc.wrapping_mul(31).wrapping_add(u32::from(b))
+    });
+    let (bg, fg) = match hash % 4 {
+        0 => (tokens.accent_soft, tokens.informative),
+        1 => (tokens.positive_soft, tokens.positive),
+        2 => (tokens.notice_soft, tokens.notice),
+        _ => (tokens.gray_100, tokens.text_primary),
+    };
+
+    div()
+        .w(px(size_px))
+        .h(px(size_px))
+        .flex_shrink_0()
+        .rounded(px(RADIUS_PILL))
+        .bg(bg)
+        .border_1()
+        .border_color(tokens.border)
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px((size_px * 0.38).round().max(10.0)))
+        .font_weight(WEIGHT_BOLD)
+        .text_color(fg)
+        .child(initials)
+}
+
+/// Semantic sender-trust pill badge using Spectrum 2 status tokens.
+pub fn trust_badge(tokens: &S2Tokens, trust: TrustLevel) -> Div {
+    let (bg, fg, text, ic) = match trust {
+        TrustLevel::Verified => (
+            tokens.positive_soft,
+            tokens.positive,
+            "Verified",
+            IconName::CircleCheck,
+        ),
+        TrustLevel::Neutral => (
+            tokens.gray_100,
+            tokens.text_secondary,
+            "Standard",
+            IconName::Info,
+        ),
+        TrustLevel::Warning => (
+            tokens.notice_soft,
+            tokens.notice,
+            "Unverified",
+            IconName::TriangleAlert,
+        ),
+        TrustLevel::Suspicious => (
+            tokens.negative_soft,
+            tokens.negative,
+            "Suspicious",
+            IconName::CircleX,
+        ),
+    };
+
+    div()
+        .h(px(20.0))
+        .px(px(SP_6))
+        .rounded(px(RADIUS_PILL))
+        .bg(bg)
+        .text_color(fg)
+        .text_size(px(TYPE_DETAIL))
+        .font_weight(WEIGHT_MEDIUM)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(SP_4))
+        .flex_shrink_0()
+        .child(render_icon(ic, 12.0, fg))
+        .child(text)
+}
+
+/// Unread signal dot: Spectrum accent when unread, empty slot when read for alignment.
+pub fn status_dot(tokens: &S2Tokens, unread: bool) -> Div {
+    div()
+        .w(px(7.0))
+        .h(px(7.0))
+        .flex_shrink_0()
+        .rounded(px(RADIUS_PILL))
+        .when(unread, |el| el.bg(tokens.accent))
+}
+
+/// Compact inline keyboard shortcut chip.
+pub fn kbd_hint(tokens: &S2Tokens, keys: &str) -> Div {
+    div()
+        .px(px(SP_4))
+        .py(px(1.0))
+        .rounded(px(RADIUS_SM))
+        .bg(tokens.gray_100)
+        .border_1()
+        .border_color(tokens.border)
+        .text_size(px(TYPE_DETAIL))
+        .font_weight(WEIGHT_MEDIUM)
+        .text_color(tokens.text_secondary)
+        .flex_shrink_0()
+        .child(keys.to_owned())
+}
+
+/// Subtle uppercase section label for navigation and settings groups.
+pub fn section_header(tokens: &S2Tokens, title: &str) -> Div {
+    div()
+        .px(px(SP_8))
+        .pt(px(SP_12))
+        .pb(px(SP_4))
+        .text_size(px(TYPE_DETAIL))
+        .font_weight(WEIGHT_BOLD)
+        .text_color(tokens.text_muted)
+        .child(title.to_uppercase())
+}
+
+/// Centered empty-state placeholder for empty mailboxes or search results.
+pub fn empty_state(tokens: &S2Tokens, icon: IconName, title: &str, subtitle: &str) -> Div {
+    div()
+        .w_full()
+        .h_full()
+        .p(px(SP_24))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(SP_8))
+        .child(
+            div()
+                .w(px(40.0))
+                .h(px(40.0))
+                .rounded(px(RADIUS_CONTAINER))
+                .bg(tokens.gray_100)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(render_icon(icon, 20.0, tokens.text_muted)),
+        )
+        .child(
+            div()
+                .text_size(px(TYPE_TITLE_M))
+                .font_weight(WEIGHT_BOLD)
+                .text_color(tokens.text_primary)
+                .child(title.to_owned()),
+        )
+        .child(
+            div()
+                .text_size(px(TYPE_BODY_S))
+                .font_weight(WEIGHT_REGULAR)
+                .text_color(tokens.text_muted)
+                .child(subtitle.to_owned()),
+        )
+}
+
+/// Elevated Spectrum 2 undo toast bar with explicit Undo and Dismiss actions.
+pub fn undo_toast(
+    tokens: &S2Tokens,
+    message: &str,
+    on_undo: impl Fn(&mut Window, &mut App) + 'static,
+    on_dismiss: impl Fn(&mut Window, &mut App) + 'static,
+) -> Div {
+    surface(tokens, SurfaceLayer::Elevated)
+        .px(px(SP_16))
+        .py(px(SP_8))
+        .rounded(px(RADIUS_CONTAINER))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(SP_12))
+        .child(
+            div()
+                .text_size(px(TYPE_BODY_S))
+                .font_weight(WEIGHT_MEDIUM)
+                .text_color(tokens.text_primary)
+                .child(message.to_owned()),
+        )
+        .child(action_btn(
+            "s2-toast-undo",
+            tokens,
+            ButtonTone::Secondary,
+            Some(IconName::Undo2),
+            Some("Undo"),
+            None,
+            false,
+            on_undo,
+        ))
+        .child(action_btn(
+            "s2-toast-dismiss",
+            tokens,
+            ButtonTone::Quiet,
+            Some(IconName::Close),
+            None,
+            None,
+            false,
+            on_dismiss,
+        ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use gpui_kit::Hsla;
+
+    use crate::ui::tokens::{
+        RADIUS_CARD, RADIUS_CONTAINER, RADIUS_MD, S2Tokens, SP_4, SurfaceLayer, ThemeMode,
+        nested_radius,
+    };
+
+    fn channel_linear(c: f32) -> f64 {
+        let c = f64::from(c.clamp(0.0, 1.0));
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn contrast_ratio(fg: Hsla, bg: Hsla) -> f64 {
+        let lum = |col: Hsla| {
+            let r = col.to_rgb();
+            0.2126 * channel_linear(r.r)
+                + 0.7152 * channel_linear(r.g)
+                + 0.0722 * channel_linear(r.b)
+        };
+        let (hi, lo) = {
+            let (a, b) = (lum(fg), lum(bg));
+            if a >= b { (a, b) } else { (b, a) }
+        };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn text_contrast_meets_wcag_aa_on_all_layers() {
+        let layers = [
+            SurfaceLayer::Base,
+            SurfaceLayer::Layer1,
+            SurfaceLayer::Layer2,
+            SurfaceLayer::Elevated,
+        ];
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let t = S2Tokens::for_mode(mode);
+            for layer in layers {
+                let bg = t.surface(layer);
+                for (name, fg) in [
+                    ("primary", t.text_primary),
+                    ("secondary", t.text_secondary),
+                    ("muted", t.text_muted),
+                ] {
+                    let ratio = contrast_ratio(fg, bg);
+                    assert!(
+                        ratio >= 4.5,
+                        "{mode:?}/{layer:?} {name} contrast {ratio:.2} < 4.5"
+                    );
+                }
+            }
+            assert!(
+                contrast_ratio(t.on_accent, t.accent) >= 4.5,
+                "{mode:?} on_accent/accent < 4.5"
+            );
+            assert!(
+                contrast_ratio(t.on_accent, t.accent_hover) >= 4.5,
+                "{mode:?} on_accent/accent_hover < 4.5"
+            );
+            assert!(
+                contrast_ratio(t.accent, t.surface(SurfaceLayer::Layer2)) >= 4.5,
+                "{mode:?} accent/Layer2 < 4.5"
+            );
+            assert!(
+                contrast_ratio(t.selected_fg, t.selected_bg) >= 4.5,
+                "{mode:?} selected_fg/selected_bg < 4.5"
+            );
+            assert!(
+                contrast_ratio(t.text_muted, t.selected_bg) >= 4.5,
+                "{mode:?} text_muted/selected_bg contrast {:.2} < 4.5",
+                contrast_ratio(t.text_muted, t.selected_bg)
+            );
+        }
+    }
+
+    #[test]
+    fn nested_radius_is_monotonic_and_clamped() {
+        let (r_card, r_container, r_md, r_zero) = (
+            nested_radius(RADIUS_CARD, SP_4),
+            nested_radius(RADIUS_CONTAINER, SP_4),
+            nested_radius(RADIUS_MD, SP_4),
+            nested_radius(SP_4, RADIUS_MD),
+        );
+        assert!(r_card > r_container && r_container > r_md && r_md > r_zero);
+        assert_eq!(f32::from(r_zero), 0.0);
+    }
+
+    fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    collect_rs(&p, out);
+                } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    out.push(p);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn views_directory_uses_no_raw_color_literals() {
+        let views_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/views");
+        if !views_dir.exists() {
+            return;
+        }
+        let mut files = Vec::new();
+        collect_rs(&views_dir, &mut files);
+        let mut violations = Vec::new();
+        for file in files {
+            if let Ok(content) = fs::read_to_string(&file) {
+                for (idx, line) in content.lines().enumerate() {
+                    let code = line.split("//").next().unwrap_or("");
+                    if code.contains("hsla(") || code.contains("rgb(") {
+                        violations.push(format!("{}:{}: {}", file.display(), idx + 1, line.trim()));
+                    }
+                }
+            }
+        }
+        assert!(
+            violations.is_empty(),
+            "raw color literals found in src/views/:\n{}",
+            violations.join("\n")
+        );
+    }
+}

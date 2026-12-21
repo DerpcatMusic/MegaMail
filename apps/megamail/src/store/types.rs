@@ -1,0 +1,323 @@
+//! Public domain types shared across the mail store and GPUI views.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LayoutMode {
+    Full,
+    #[default]
+    Right,
+    Below,
+}
+
+impl LayoutMode {
+    pub fn next(self) -> Self {
+        match self {
+            LayoutMode::Full => LayoutMode::Right,
+            LayoutMode::Right => LayoutMode::Below,
+            LayoutMode::Below => LayoutMode::Full,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            LayoutMode::Full => "Full",
+            LayoutMode::Right => "Right",
+            LayoutMode::Below => "Below",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReaderMode {
+    #[default]
+    Original,
+    Clean,
+    Text,
+}
+
+impl ReaderMode {
+    pub fn next(self) -> Self {
+        match self {
+            ReaderMode::Original => ReaderMode::Clean,
+            ReaderMode::Clean => ReaderMode::Text,
+            ReaderMode::Text => ReaderMode::Original,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            ReaderMode::Original => "Original",
+            ReaderMode::Clean => "Clean",
+            ReaderMode::Text => "Text",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SplitKind {
+    #[default]
+    All,
+    People,
+    Screener,
+    Updates,
+    Newsletters,
+}
+
+impl SplitKind {
+    pub const ALL: [SplitKind; 5] = [
+        SplitKind::All,
+        SplitKind::People,
+        SplitKind::Screener,
+        SplitKind::Updates,
+        SplitKind::Newsletters,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            SplitKind::All => "All",
+            SplitKind::People => "People",
+            SplitKind::Screener => "Screener",
+            SplitKind::Updates => "Updates",
+            SplitKind::Newsletters => "Newsletters",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum FolderKind {
+    Inbox,
+    Starred,
+    Snoozed,
+    Sent,
+    Drafts,
+    Archive,
+    Spam,
+    Trash,
+    Custom(String),
+}
+
+impl FolderKind {
+    pub fn label(&self) -> String {
+        match self {
+            FolderKind::Inbox => "Inbox".into(),
+            FolderKind::Starred => "Starred".into(),
+            FolderKind::Snoozed => "Snoozed".into(),
+            FolderKind::Sent => "Sent".into(),
+            FolderKind::Drafts => "Drafts".into(),
+            FolderKind::Archive => "Archive".into(),
+            FolderKind::Spam => "Spam".into(),
+            FolderKind::Trash => "Trash".into(),
+            FolderKind::Custom(name) => name.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnoozePreset {
+    LaterToday,
+    TomorrowMorning,
+    NextWeek,
+    ThreeDays,
+}
+
+impl SnoozePreset {
+    pub const ALL: [SnoozePreset; 4] = [
+        SnoozePreset::LaterToday,
+        SnoozePreset::TomorrowMorning,
+        SnoozePreset::NextWeek,
+        SnoozePreset::ThreeDays,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            SnoozePreset::LaterToday => "Later today",
+            SnoozePreset::TomorrowMorning => "Tomorrow morning",
+            SnoozePreset::NextWeek => "Next week",
+            SnoozePreset::ThreeDays => "In 3 days",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SendLaterPreset {
+    InOneHour,
+    TomorrowMorning,
+    NextMonday,
+}
+
+impl SendLaterPreset {
+    pub const ALL: [SendLaterPreset; 3] = [
+        SendLaterPreset::InOneHour,
+        SendLaterPreset::TomorrowMorning,
+        SendLaterPreset::NextMonday,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            SendLaterPreset::InOneHour => "In 1 hour",
+            SendLaterPreset::TomorrowMorning => "Tomorrow morning",
+            SendLaterPreset::NextMonday => "Next Monday",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DmarcStatus {
+    Pass,
+    #[default]
+    Neutral,
+    Fail,
+    Suspicious,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub struct AccountSummary {
+    pub id: String,
+    pub label: String,
+    pub email: String,
+    pub unread: usize,
+    pub connected: bool,
+    pub syncing: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub struct FolderSummary {
+    pub id: String,
+    pub kind: FolderKind,
+    pub name: String,
+    pub unread: usize,
+    pub total: usize,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub struct ThreadRow {
+    pub id: String,
+    pub account_id: String,
+    pub folder_id: String,
+    pub uid: u32,
+    pub sender_name: String,
+    pub sender_email: String,
+    pub recipients_label: String,
+    pub subject: String,
+    pub snippet: String,
+    pub timestamp: String,
+    pub unread: bool,
+    pub starred: bool,
+    pub has_attachments: bool,
+    pub message_count: usize,
+    pub split: SplitKind,
+    pub dmarc: DmarcStatus,
+    pub snoozed_until: Option<String>,
+    pub needs_reply: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub struct AttachmentMeta {
+    pub name: String,
+    pub mime: String,
+    pub size_bytes: usize,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub struct MessageItem {
+    pub uid: u32,
+    pub message_id: String,
+    pub sender_name: String,
+    pub sender_email: String,
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub subject: String,
+    pub date: String,
+    pub html: Option<String>,
+    pub text: String,
+    pub dmarc: DmarcStatus,
+    pub is_junk: bool,
+    pub attachments: Vec<AttachmentMeta>,
+    pub unsubscribe_url: Option<String>,
+    pub unsubscribe_mailto: Option<String>,
+    pub one_click_unsubscribe: bool,
+    pub collapsed: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub struct ThreadDetail {
+    pub thread_id: String,
+    pub subject: String,
+    pub sender_name: String,
+    pub sender_email: String,
+    pub sender_domain: String,
+    pub dmarc: DmarcStatus,
+    pub messages: Vec<MessageItem>,
+    pub recent_from_sender: Vec<String>,
+    pub images_allowed: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub struct ComposeDraft {
+    pub id: String,
+    pub account_id: String,
+    pub to: String,
+    pub cc: String,
+    pub bcc: String,
+    pub subject: String,
+    pub body: String,
+    pub in_reply_to: Option<String>,
+    pub send_later: Option<SendLaterPreset>,
+    pub remind_if_no_reply: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub struct SubscriptionItem {
+    pub sender_email: String,
+    pub sender_name: String,
+    pub domain: String,
+    pub count: usize,
+    pub one_click_url: Option<String>,
+    pub mailto: Option<String>,
+    pub web_url: Option<String>,
+    pub selected: bool,
+    pub unsubscribed: bool,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub struct UndoBanner {
+    pub id: u64,
+    pub label: String,
+    pub seconds_left: u8,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UserPrefs {
+    pub layout: LayoutMode,
+    pub reader_mode: ReaderMode,
+    pub dark_mode: Option<bool>,
+    pub nav_collapsed: bool,
+    pub reduced_motion: bool,
+    pub auto_load_images: bool,
+    pub show_sender_panel: bool,
+}
+
+impl Default for UserPrefs {
+    fn default() -> Self {
+        Self {
+            layout: LayoutMode::Right,
+            reader_mode: ReaderMode::Original,
+            dark_mode: None,
+            nav_collapsed: false,
+            reduced_motion: false,
+            auto_load_images: true,
+            show_sender_panel: true,
+        }
+    }
+}
