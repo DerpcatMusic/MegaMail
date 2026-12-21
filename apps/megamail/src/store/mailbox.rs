@@ -194,6 +194,8 @@ pub struct MailStore {
     next_draft_id: u64,
     next_send_req_id: u64,
     next_local_uid: u32,
+    list_version: u64,
+    detail_version: u64,
     status_line: String,
 }
 
@@ -243,6 +245,8 @@ impl MailStore {
             next_draft_id: 1,
             next_send_req_id: 1,
             next_local_uid: 900_000,
+            list_version: 0,
+            detail_version: 0,
             status_line: if demo {
                 "Demo mode — offline sample mailbox".into()
             } else {
@@ -445,7 +449,10 @@ impl MailStore {
         let mut to_load_messages: Vec<(u32, u32, String)> = Vec::new();
         let mut rebuild_needed = false;
         let mut view_dirty = false;
+        let mut detail_dirty = false;
         let mut triage_dirty = false;
+        let mut dirty_body_keys: Vec<(u32, String, u32)> = Vec::new();
+        let mut dirty_checks: Vec<(u32, String, u32, DmarcStatus)> = Vec::new();
 
         // 1. Drain instant SQLite cache hydrator messages.
         let mut cache_events = Vec::new();
@@ -626,20 +633,27 @@ impl MailStore {
                             rebuild_needed = true;
                         }
                         WorkerEvent::FolderSynced { .. } => {
-                            w.syncing = false;
-                            self.status_line = "Up to date".into();
+                            if w.syncing || self.status_line != "Up to date" {
+                                w.syncing = false;
+                                self.status_line = "Up to date".into();
+                                changed = true;
+                            }
                         }
                         WorkerEvent::FolderUnread { folder_id, unread } => {
-                            if let Some(f) = w.folders.iter_mut().find(|f| f.id == folder_id) {
+                            if let Some(f) = w.folders.iter_mut().find(|f| f.id == folder_id)
+                                && f.unread != unread
+                            {
                                 f.unread = unread;
+                                view_dirty = true;
                             }
-                            rebuild_needed = true;
                         }
                         WorkerEvent::FolderUnreadByPath { path, unread } => {
-                            if let Some(f) = w.folders.iter_mut().find(|f| f.path == path) {
+                            if let Some(f) = w.folders.iter_mut().find(|f| f.path == path)
+                                && f.unread != unread
+                            {
                                 f.unread = unread;
+                                view_dirty = true;
                             }
-                            rebuild_needed = true;
                         }
                         WorkerEvent::Body {
                             message_id,
@@ -652,8 +666,8 @@ impl MailStore {
                                 .find(|m| m.id == message_id)
                                 .map(|m| m.uid);
                             if let Some(uid) = uid {
-                                w.bodies.insert((path, uid), body);
-                                rebuild_needed = true;
+                                w.bodies.insert((path.clone(), uid), body);
+                                dirty_body_keys.push((id, path, uid));
                             }
                         }
                         WorkerEvent::BodyAtEpoch {
@@ -665,9 +679,11 @@ impl MailStore {
                         } => {
                             w.bodies.insert((path.clone(), uid), body);
                             if let Some(check) = check {
-                                w.checks.insert((path, uid), check);
+                                let dmarc = map_trust(Some(check.trust));
+                                w.checks.insert((path.clone(), uid), check);
+                                dirty_checks.push((id, path.clone(), uid, dmarc));
                             }
-                            rebuild_needed = true;
+                            dirty_body_keys.push((id, path, uid));
                         }
                         WorkerEvent::SenderChecked {
                             path,
@@ -680,8 +696,9 @@ impl MailStore {
                                 .find(|m| m.id == message_id)
                                 .map(|m| m.uid);
                             if let Some(uid) = uid {
-                                w.checks.insert((path, uid), check);
-                                rebuild_needed = true;
+                                let dmarc = map_trust(Some(check.trust));
+                                w.checks.insert((path.clone(), uid), check);
+                                dirty_checks.push((id, path, uid, dmarc));
                             }
                         }
                         WorkerEvent::Attachments {
@@ -703,8 +720,8 @@ impl MailStore {
                                         size_bytes: a.data.len(),
                                     })
                                     .collect();
-                                w.attachments.insert((path, uid), mapped);
-                                rebuild_needed = true;
+                                w.attachments.insert((path.clone(), uid), mapped);
+                                dirty_body_keys.push((id, path, uid));
                             }
                         }
                         WorkerEvent::Gone { path, uid, .. } => {
@@ -726,16 +743,51 @@ impl MailStore {
                             self.status_line = format!("Send unconfirmed: {reason}");
                         }
                         WorkerEvent::Status(text) | WorkerEvent::Notice(text) => {
-                            self.status_line = text;
+                            if self.status_line != text {
+                                self.status_line = text;
+                                changed = true;
+                            }
                         }
                         WorkerEvent::Error { text, .. } => {
                             w.syncing = false;
                             self.status_line = text;
+                            changed = true;
                         }
                         _ => {}
                     }
                 }
             }
+        }
+
+        // Apply O(1) in-place DMARC updates without triggering full mailbox rebuilds.
+        if !dirty_checks.is_empty() {
+            for (acc_id, path, uid, dmarc) in &dirty_checks {
+                for t in &mut self.all_threads {
+                    if t.account_num == *acc_id
+                        && t.members.iter().any(|(_, p, u)| p == path && *u == *uid)
+                    {
+                        if t.row.dmarc != *dmarc {
+                            t.row.dmarc = *dmarc;
+                            view_dirty = true;
+                        }
+                        if self.selected_thread_id.as_deref() == Some(t.row.id.as_str()) {
+                            detail_dirty = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Only refresh the active reader detail when an arrived body/attachment matches it.
+        if !dirty_body_keys.is_empty()
+            && let Some(sel_id) = self.selected_thread_id.as_deref()
+            && let Some(t) = self.all_threads.iter().find(|t| t.row.id == sel_id)
+            && dirty_body_keys.iter().any(|(acc_id, path, uid)| {
+                t.account_num == *acc_id
+                    && t.members.iter().any(|(_, p, u)| p == path && *u == *uid)
+            })
+        {
+            detail_dirty = true;
         }
 
         for (id, folder_id, path) in to_load_messages {
@@ -761,12 +813,19 @@ impl MailStore {
                 && let Some(first_id) = self.visible_threads.first().map(|t| t.id.clone())
             {
                 self.select_thread(Some(first_id));
-            } else {
+            } else if detail_dirty || self.active_detail.is_none() {
                 self.refresh_active_detail();
             }
-        } else if view_dirty {
-            self.recompute_views();
-            self.refresh_active_detail();
+            changed = true;
+        } else {
+            if view_dirty {
+                self.recompute_views();
+                changed = true;
+            }
+            if detail_dirty {
+                self.refresh_active_detail();
+                changed = true;
+            }
         }
         changed
     }
@@ -1202,6 +1261,7 @@ impl MailStore {
             SortMode::UnreadFirst => rows.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1))),
         }
         self.visible_threads = rows.into_iter().map(|(_, _, r)| r).collect();
+        self.list_version = self.list_version.wrapping_add(1);
     }
 
     fn matches_filter(&self, t: &StoredThread) -> bool {
@@ -1214,6 +1274,7 @@ impl MailStore {
     }
 
     fn refresh_active_detail(&mut self) {
+        self.detail_version = self.detail_version.wrapping_add(1);
         let Some(id) = self.selected_thread_id.clone() else {
             self.active_detail = None;
             return;
@@ -1774,6 +1835,14 @@ impl MailStore {
 
     pub fn active_detail(&self) -> Option<&ThreadDetail> {
         self.active_detail.as_ref()
+    }
+
+    pub fn list_version(&self) -> u64 {
+        self.list_version
+    }
+
+    pub fn detail_version(&self) -> u64 {
+        self.detail_version
     }
 
     pub fn toggle_message_collapse(&mut self, idx: usize) {

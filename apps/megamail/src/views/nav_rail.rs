@@ -25,7 +25,6 @@ pub enum NavEvent {
     OpenSubscriptions,
     OpenSettings,
     OpenAddAccount,
-    DropdownOpenChanged(bool),
 }
 
 pub struct NavRailView {
@@ -206,7 +205,6 @@ impl Render for NavRailView {
             let active_menu = active_account.clone();
             let sh_menu = store_handle.clone();
             let rail_add = rail.clone();
-            let rail_dd = rail.clone();
 
             let trigger = if collapsed {
                 kit_btn(
@@ -253,10 +251,17 @@ impl Render for NavRailView {
                                 let id = acct.id.clone();
                                 let selected = active_menu.as_deref() == Some(acct.id.as_str());
                                 let sh_a = sh_menu.clone();
-                                let item_label = if acct.unread > 0 {
-                                    format!("{} · {} ({})", acct.label, acct.email, acct.unread)
+                                let base_label = if acct.label.is_empty()
+                                    || acct.label.eq_ignore_ascii_case(&acct.email)
+                                {
+                                    acct.email.clone()
                                 } else {
                                     format!("{} · {}", acct.label, acct.email)
+                                };
+                                let item_label = if acct.unread > 0 {
+                                    format!("{base_label} ({})", acct.unread)
+                                } else {
+                                    base_label
                                 };
                                 menu = menu.item(
                                     PopupMenuItem::new(item_label)
@@ -278,11 +283,6 @@ impl Render for NavRailView {
                                         r_add.update(cx, |_, cx| cx.emit(NavEvent::OpenAddAccount));
                                     }),
                             )
-                        })
-                        .on_open_change(move |open, _, cx| {
-                            rail_dd.update(cx, |_, cx| {
-                                cx.emit(NavEvent::DropdownOpenChanged(*open));
-                            });
                         }),
                 )
         };

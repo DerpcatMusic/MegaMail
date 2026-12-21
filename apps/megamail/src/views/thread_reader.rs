@@ -42,7 +42,6 @@ pub enum ReaderEvent {
         forward: bool,
     },
     Unsubscribe,
-    DropdownOpenChanged(bool),
 }
 
 const READER_MODES: [ReaderMode; 3] = [ReaderMode::Original, ReaderMode::Clean, ReaderMode::Text];
@@ -51,8 +50,9 @@ pub struct ThreadReaderView {
     store: Entity<MailStore>,
     html_pane: Entity<HtmlPane>,
     sender_split_state: Entity<ResizableState>,
-    overlay_hidden: bool,
-    open_dropdowns: usize,
+    last_synced_detail_version: u64,
+    last_synced_mode: ReaderMode,
+    last_synced_dark: Option<bool>,
     _obs: Subscription,
 }
 
@@ -67,37 +67,11 @@ impl ThreadReaderView {
             store,
             html_pane,
             sender_split_state,
-            overlay_hidden: false,
-            open_dropdowns: 0,
+            last_synced_detail_version: u64::MAX,
+            last_synced_mode: ReaderMode::Original,
+            last_synced_dark: None,
             _obs: obs,
         }
-    }
-
-    fn sync_html_overlay(&self, cx: &mut Context<Self>) {
-        let hidden = self.overlay_hidden || self.open_dropdowns > 0;
-        self.html_pane.update(cx, |pane, cx| {
-            pane.set_overlay_hidden(hidden, cx);
-        });
-    }
-
-    /// Hide or restore the native WebView when floating overlays (palette/modals) are open.
-    pub fn set_overlay_hidden(&mut self, hidden: bool, cx: &mut Context<Self>) {
-        if self.overlay_hidden == hidden {
-            return;
-        }
-        self.overlay_hidden = hidden;
-        self.sync_html_overlay(cx);
-    }
-
-    /// Temporarily hide or restore the native WebView when a reader dropdown menu opens/closes.
-    pub fn set_dropdown_open(&mut self, open: bool, cx: &mut Context<Self>) {
-        if open {
-            self.open_dropdowns = self.open_dropdowns.saturating_add(1);
-        } else {
-            self.open_dropdowns = self.open_dropdowns.saturating_sub(1);
-        }
-        self.sync_html_overlay(cx);
-        cx.emit(ReaderEvent::DropdownOpenChanged(open));
     }
 }
 
@@ -114,25 +88,34 @@ impl Render for ThreadReaderView {
         let tokens = S2Tokens::from_window(window, prefs.dark_mode);
         let is_dark = tokens.mode == crate::ui::tokens::ThemeMode::Dark;
         let reduced = motion::prefers_reduced(prefs.reduced_motion, cx);
+        let detail_version = store.detail_version();
         let detail = store.active_detail().cloned();
         let selected_row = store
             .selected_thread_id()
             .and_then(|id| store.visible_threads().iter().find(|t| t.id == id));
         let selected_starred = selected_row.map(|t| t.starred).unwrap_or(false);
         let selected_unread = selected_row.map(|t| t.unread).unwrap_or(false);
+        let needs_pane_sync = self.last_synced_detail_version != detail_version
+            || self.last_synced_mode != prefs.reader_mode
+            || self.last_synced_dark != Some(is_dark);
 
         let Some(detail) = detail else {
-            self.html_pane.update(cx, |pane, cx| {
-                pane.set_content(
-                    None,
-                    String::new(),
-                    String::new(),
-                    prefs.reader_mode,
-                    false,
-                    is_dark,
-                    cx,
-                );
-            });
+            if needs_pane_sync {
+                self.last_synced_detail_version = detail_version;
+                self.last_synced_mode = prefs.reader_mode;
+                self.last_synced_dark = Some(is_dark);
+                self.html_pane.update(cx, |pane, cx| {
+                    pane.set_content(
+                        None,
+                        String::new(),
+                        String::new(),
+                        prefs.reader_mode,
+                        false,
+                        is_dark,
+                        cx,
+                    );
+                });
+            }
             return surface(&tokens, SurfaceLayer::Layer2)
                 .size_full()
                 .child(empty_state(
@@ -143,26 +126,35 @@ impl Render for ThreadReaderView {
                 ));
         };
 
-        // Sync HtmlPane to the latest expanded message (typically the last message).
+        // Sync HtmlPane ONLY when the active message, reader mode, or theme actually changed.
         let primary_msg_idx = detail
             .messages
             .iter()
             .rposition(|m| !m.collapsed)
             .or_else(|| detail.messages.len().checked_sub(1));
 
-        if let Some(idx) = primary_msg_idx {
-            let msg = &detail.messages[idx];
-            self.html_pane.update(cx, |pane, cx| {
-                pane.set_content(
-                    msg.html.clone(),
-                    msg.text.clone(),
-                    msg.clean_markdown.clone(),
-                    prefs.reader_mode,
-                    detail.images_allowed,
-                    is_dark,
-                    cx,
-                );
-            });
+        let primary_has_html = primary_msg_idx
+            .and_then(|idx| detail.messages.get(idx))
+            .is_some_and(|m| m.html.is_some());
+
+        if needs_pane_sync {
+            self.last_synced_detail_version = detail_version;
+            self.last_synced_mode = prefs.reader_mode;
+            self.last_synced_dark = Some(is_dark);
+            if let Some(idx) = primary_msg_idx {
+                let msg = &detail.messages[idx];
+                self.html_pane.update(cx, |pane, cx| {
+                    pane.set_content(
+                        msg.html.clone(),
+                        msg.text.clone(),
+                        msg.clean_markdown.clone(),
+                        prefs.reader_mode,
+                        detail.images_allowed,
+                        is_dark,
+                        cx,
+                    );
+                });
+            }
         }
 
         let store_handle = self.store.clone();
@@ -289,7 +281,6 @@ impl Render for ThreadReaderView {
                     // Snooze Dropdown (compact icon + caret so toolbar never clips on narrow splits)
                     .child({
                         let sh = store_handle.clone();
-                        let re_dd = reader_entity.clone();
                         kit_btn(
                             "reader-snooze",
                             ButtonTone::Quiet,
@@ -313,11 +304,6 @@ impl Render for ThreadReaderView {
                                 );
                             }
                             menu
-                        })
-                        .on_open_change(move |open, _, cx| {
-                            re_dd.update(cx, |this, cx| {
-                                this.set_dropdown_open(*open, cx);
-                            });
                         })
                     }),
             )
@@ -345,6 +331,21 @@ impl Render for ThreadReaderView {
                             })
                             .children(READER_MODES.into_iter().map(|m| Tab::new().label(m.label())))
                     })
+                    .when(primary_has_html, |el| {
+                        let hp = self.html_pane.clone();
+                        el.child(
+                            kit_btn(
+                                "reader-open-browser",
+                                ButtonTone::Quiet,
+                                Some(icons::external_link()),
+                                None,
+                                Some("Open full HTML in browser"),
+                            )
+                            .on_click(move |_, _, cx| {
+                                hp.read(cx).open_in_browser();
+                            }),
+                        )
+                    })
                     .child({
                         let sh = store_handle.clone();
                         let show_sender = prefs.show_sender_panel;
@@ -370,7 +371,6 @@ impl Render for ThreadReaderView {
                         let sh_orig = store_handle.clone();
                         let sh_trust = store_handle.clone();
                         let re_unsub = reader_entity.clone();
-                        let re_dd = reader_entity.clone();
                         let sender_email_trust = detail.sender_email.clone();
                         let show_sender = prefs.show_sender_panel;
                         let active_mode = prefs.reader_mode;
@@ -458,11 +458,6 @@ impl Render for ThreadReaderView {
                                 );
                             }
                             menu
-                        })
-                        .on_open_change(move |open, _, cx| {
-                            re_dd.update(cx, |this, cx| {
-                                this.set_dropdown_open(*open, cx);
-                            });
                         })
                     }),
             );

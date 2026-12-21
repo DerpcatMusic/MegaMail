@@ -40,7 +40,6 @@ pub enum ThreadListEvent {
         reply_all: bool,
         forward: bool,
     },
-    DropdownOpenChanged(bool),
 }
 
 const DATE_HEADER_HEIGHT_PX: f32 = 28.0;
@@ -95,7 +94,9 @@ pub struct ThreadListView {
     store: Entity<MailStore>,
     search_input: Entity<InputState>,
     scroll_handle: VirtualListScrollHandle,
+    cached_version: u64,
     entries: Vec<ListEntry>,
+    item_sizes: Rc<Vec<Size<Pixels>>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -130,7 +131,9 @@ impl ThreadListView {
             store,
             search_input,
             scroll_handle: VirtualListScrollHandle::new(),
+            cached_version: u64::MAX,
             entries: Vec::new(),
+            item_sizes: Rc::new(Vec::new()),
             _subscriptions: vec![sub_input, sub_store],
         }
     }
@@ -167,9 +170,9 @@ impl ThreadListView {
     ) -> Vec<AnyElement> {
         let store = self.store.read(cx);
         let tokens = S2Tokens::from_window(window, store.prefs().dark_mode);
-        let selected_id = store.selected_thread_id().map(str::to_owned);
+        let selected_id = store.selected_thread_id();
         let is_screener = store.active_split() == SplitKind::Screener;
-        let threads = store.visible_threads().to_vec();
+        let threads = store.visible_threads();
 
         let store_handle = self.store.clone();
         let list_entity = cx.entity();
@@ -183,7 +186,7 @@ impl ThreadListView {
                     }
                     ListEntry::Thread(thread_idx) => {
                         let row = threads.get(*thread_idx)?;
-                        let selected = selected_id.as_deref() == Some(row.id.as_str());
+                        let selected = selected_id == Some(row.id.as_str());
                         Some(
                             render_thread_row(
                                 *thread_idx,
@@ -598,21 +601,7 @@ fn render_thread_row(
                 ),
         )
         .when(!is_screener, |el| el.child(quick_actions))
-        .context_menu(move |menu, _window, cx| {
-            // Temporarily hide native X11 WebView while the context menu is open, and
-            // guarantee restoration when the PopupMenu entity is released.
-            let le_open = list_ctx.clone();
-            le_open.update(cx, |_, cx| {
-                cx.emit(ThreadListEvent::DropdownOpenChanged(true));
-            });
-            let le_close = list_ctx.clone();
-            cx.on_release(move |_, cx| {
-                le_close.update(cx, |_, cx| {
-                    cx.emit(ThreadListEvent::DropdownOpenChanged(false));
-                });
-            })
-            .detach();
-
+        .context_menu(move |menu, _window, _cx| {
             let le_r = list_ctx.clone();
             let tid_r = tid_ctx.clone();
             let le_ra = list_ctx.clone();
@@ -773,14 +762,19 @@ impl Render for ThreadListView {
             .into_iter()
             .map(|s| (s, store.split_count(s)))
             .collect();
+        let list_ver = store.list_version();
         let threads_snapshot = store.visible_threads();
         let thread_count = threads_snapshot.len();
-        let (entries, item_sizes) = build_list_entries(threads_snapshot);
+        if self.cached_version != list_ver {
+            let (entries, item_sizes) = build_list_entries(threads_snapshot);
+            self.entries = entries;
+            self.item_sizes = item_sizes;
+            self.cached_version = list_ver;
+        }
+        let item_sizes = self.item_sizes.clone();
         let has_query = !store.search_query().trim().is_empty();
         let status_line = store.status_line().to_owned();
         let _ = store;
-
-        self.entries = entries;
 
         let store_handle = self.store.clone();
         let list_entity = cx.entity();
@@ -851,7 +845,6 @@ impl Render for ThreadListView {
                     // Filter dropdown
                     .child({
                         let sh = store_handle.clone();
-                        let le_dd = list_entity.clone();
                         kit_btn(
                             "list-filter",
                             ButtonTone::Quiet,
@@ -884,16 +877,10 @@ impl Render for ThreadListView {
                             }
                             menu
                         })
-                        .on_open_change(move |open, _, cx| {
-                            le_dd.update(cx, |_, cx| {
-                                cx.emit(ThreadListEvent::DropdownOpenChanged(*open));
-                            });
-                        })
                     })
                     // Sort dropdown
                     .child({
                         let sh = store_handle.clone();
-                        let le_dd = list_entity.clone();
                         kit_btn(
                             "list-sort",
                             ButtonTone::Quiet,
@@ -919,17 +906,11 @@ impl Render for ThreadListView {
                             }
                             menu
                         })
-                        .on_open_change(move |open, _, cx| {
-                            le_dd.update(cx, |_, cx| {
-                                cx.emit(ThreadListEvent::DropdownOpenChanged(*open));
-                            });
-                        })
                     }),
             )
             // Layout dropdown
             .child({
                 let sh = store_handle.clone();
-                let le_dd = list_entity.clone();
                 let active_layout = prefs.layout;
                 kit_btn(
                     "list-layout",
@@ -974,11 +955,6 @@ impl Render for ThreadListView {
                                 });
                             }),
                     )
-                })
-                .on_open_change(move |open, _, cx| {
-                    le_dd.update(cx, |_, cx| {
-                        cx.emit(ThreadListEvent::DropdownOpenChanged(*open));
-                    });
                 })
             });
 

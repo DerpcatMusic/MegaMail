@@ -1,10 +1,15 @@
-//! MegaMail desktop entrypoint: CLI dispatch (`mcp`, `--demo`, `--help`) and GPUI Kit 1.1 +
-//! GPUI Fast + GPUI WebView application boot.
+//! MegaMail desktop entrypoint: CLI dispatch (`mcp`, `--demo`, `--help`) and pure GPU-native
+//! GPUI Kit 1.1 + GPUI Fast application boot (native Wayland with X11 fallback).
 
 mod store;
 mod ui;
 mod views;
 
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures::future::BoxFuture;
+use gpui_kit::http_client::{self, AsyncBody, HttpClient};
 use gpui_kit::{AppContext as _, KeyBinding, TaskExt as _, WindowBounds, WindowOptions, px, size};
 
 use crate::store::{MailStore, run_mcp_stdio};
@@ -60,6 +65,74 @@ fn bind_shortcuts(cx: &mut gpui_kit::App) {
     ]);
 }
 
+/// Lightweight async `HttpClient` backed by `ureq` so GPUI Kit's native GPU `TextView::html`
+/// fetches remote `https://` email images off the UI thread without needing WebKitGTK.
+struct UreqHttpClient {
+    agent: ureq::Agent,
+    user_agent: http_client::http::HeaderValue,
+}
+
+impl UreqHttpClient {
+    fn new() -> Self {
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(6))
+            .timeout_read(Duration::from_secs(12))
+            .redirects(5)
+            .user_agent("MegaMail/0.1")
+            .build();
+        Self {
+            agent,
+            user_agent: http_client::http::HeaderValue::from_static("MegaMail/0.1"),
+        }
+    }
+}
+
+impl HttpClient for UreqHttpClient {
+    fn user_agent(&self) -> Option<&http_client::http::HeaderValue> {
+        Some(&self.user_agent)
+    }
+
+    fn proxy(&self) -> Option<&http_client::Url> {
+        None
+    }
+
+    fn send(
+        &self,
+        req: http_client::Request<AsyncBody>,
+    ) -> BoxFuture<'static, anyhow::Result<http_client::Response<AsyncBody>>> {
+        let uri = req.uri().to_string();
+        let method = req.method().as_str().to_owned();
+        let agent = self.agent.clone();
+
+        Box::pin(async move {
+            if !uri.starts_with("https://") && !uri.starts_with("http://") {
+                anyhow::bail!("refused non-HTTP URL: {uri}");
+            }
+            let (tx, rx) = futures::channel::oneshot::channel();
+            std::thread::spawn(move || {
+                use std::io::Read as _;
+                let res = (|| -> anyhow::Result<http_client::Response<AsyncBody>> {
+                    let resp = agent.request(&method, &uri).call()?;
+                    let status = resp.status();
+                    let content_type = resp.header("content-type").map(str::to_owned);
+                    let mut buf = Vec::new();
+                    resp.into_reader()
+                        .take(12 * 1024 * 1024)
+                        .read_to_end(&mut buf)?;
+                    let mut builder = http_client::Response::builder().status(status);
+                    if let Some(ct) = content_type {
+                        builder = builder.header("content-type", ct);
+                    }
+                    Ok(builder.body(AsyncBody::from(buf))?)
+                })();
+                let _ = tx.send(res);
+            });
+            rx.await
+                .map_err(|_| anyhow::anyhow!("image fetch worker cancelled"))?
+        })
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
@@ -82,15 +155,12 @@ fn main() {
 
     let demo = args.iter().any(|a| a == "--demo");
 
-    // WebKitGTK embeds into X11 / XWayland windows on Linux; GPUI Kit 1.1 exposes
-    // `platform::linux(WindowingModes::X11)` so `gpui-webview` works cleanly under Wayland too.
-    #[cfg(target_os = "linux")]
-    let app = gpui_kit::platform::linux(gpui_kit::WindowingModes::X11);
-    #[cfg(not(target_os = "linux"))]
-    let app = gpui_kit::application();
-
-    // Always bundle `gpui_kit::assets::Assets` so outline icons never render blank.
-    app.with_assets(gpui_kit::assets::Assets).run(move |cx| {
+    // Run natively on Wayland (Hyprland/GNOME/KDE) with automatic X11 fallback.
+    // Pure GPU-native GPUI Fast — no XWayland bridge, no GTK3/WebKitGTK focus grabs.
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .with_http_client(Arc::new(UreqHttpClient::new()))
+        .run(move |cx| {
         gpui_kit::init(cx);
         bind_shortcuts(cx);
 
