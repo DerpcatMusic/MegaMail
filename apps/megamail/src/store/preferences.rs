@@ -54,7 +54,7 @@ mod tests {
         assert_eq!(defaults.layout, LayoutMode::Right);
         assert_eq!(defaults.reader_mode, ReaderMode::Original);
         assert!(defaults.auto_load_images);
-        assert!(defaults.show_sender_panel);
+        assert!(!defaults.show_sender_panel);
 
         let mut updated = defaults;
         updated.layout = LayoutMode::Below;

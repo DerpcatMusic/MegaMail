@@ -11,6 +11,7 @@ use gpui_kit::{
 use crate::store::MailStore;
 use crate::ui::atoms::{action_btn, container_card, hairline_h};
 use crate::ui::icons;
+use crate::ui::motion;
 use crate::ui::tokens::{
     ButtonTone, RADIUS_MD, S2Tokens, SP_4, SP_8, SP_12, SP_16, SurfaceLayer, TYPE_BODY_S,
     TYPE_DETAIL, TYPE_TITLE_M, WEIGHT_BOLD, WEIGHT_MEDIUM,
@@ -158,8 +159,9 @@ fn labeled_field(tokens: &S2Tokens, label: &str, input: Input) -> gpui_kit::Div 
 
 impl Render for SetupModal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let dark_override = self.store.read(cx).prefs().dark_mode;
-        let tokens = S2Tokens::from_window(window, dark_override);
+        let prefs = self.store.read(cx).prefs();
+        let tokens = S2Tokens::from_window(window, prefs.dark_mode);
+        let reduced = motion::prefers_reduced(prefs.reduced_motion, cx);
         let modal = cx.entity();
 
         div()
@@ -173,7 +175,7 @@ impl Render for SetupModal {
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_click(cx.listener(|_, _, _, cx| cx.emit(SetupEvent::Close)))
-            .child(
+            .child(motion::reveal_modal(
                 container_card(&tokens, SurfaceLayer::Elevated)
                     .id("setup-dialog")
                     .w(px(460.0))
@@ -314,6 +316,8 @@ impl Render for SetupModal {
                                 )
                             }),
                     ),
-            )
+                "setup-modal-reveal",
+                reduced,
+            ))
     }
 }

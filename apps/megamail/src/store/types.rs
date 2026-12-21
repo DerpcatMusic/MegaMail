@@ -79,7 +79,52 @@ impl SplitKind {
             SplitKind::People => "People",
             SplitKind::Screener => "Screener",
             SplitKind::Updates => "Updates",
-            SplitKind::Newsletters => "Newsletters",
+            SplitKind::Newsletters => "Lists",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum FilterMode {
+    #[default]
+    All,
+    Unread,
+    Starred,
+    Attachments,
+}
+
+impl FilterMode {
+    pub const ALL: [FilterMode; 4] = [
+        FilterMode::All,
+        FilterMode::Unread,
+        FilterMode::Starred,
+        FilterMode::Attachments,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            FilterMode::All => "All",
+            FilterMode::Unread => "Unread",
+            FilterMode::Starred => "Starred",
+            FilterMode::Attachments => "Attachments",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SortMode {
+    #[default]
+    Newest,
+    UnreadFirst,
+}
+
+impl SortMode {
+    pub const ALL: [SortMode; 2] = [SortMode::Newest, SortMode::UnreadFirst];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            SortMode::Newest => "Newest first",
+            SortMode::UnreadFirst => "Unread first",
         }
     }
 }
@@ -213,6 +258,9 @@ pub struct ThreadRow {
     pub dmarc: DmarcStatus,
     pub snoozed_until: Option<String>,
     pub needs_reply: bool,
+    pub avatar_path: Option<std::path::PathBuf>,
+    pub date_group: String,
+    pub timestamp_secs: i64,
 }
 
 #[allow(dead_code)]
@@ -236,6 +284,7 @@ pub struct MessageItem {
     pub date: String,
     pub html: Option<String>,
     pub text: String,
+    pub clean_markdown: String,
     pub dmarc: DmarcStatus,
     pub is_junk: bool,
     pub attachments: Vec<AttachmentMeta>,
@@ -243,6 +292,7 @@ pub struct MessageItem {
     pub unsubscribe_mailto: Option<String>,
     pub one_click_unsubscribe: bool,
     pub collapsed: bool,
+    pub avatar_path: Option<std::path::PathBuf>,
 }
 
 #[allow(dead_code)]
@@ -257,6 +307,7 @@ pub struct ThreadDetail {
     pub messages: Vec<MessageItem>,
     pub recent_from_sender: Vec<String>,
     pub images_allowed: bool,
+    pub avatar_path: Option<std::path::PathBuf>,
 }
 
 #[allow(dead_code)]
@@ -317,7 +368,7 @@ impl Default for UserPrefs {
             nav_collapsed: false,
             reduced_motion: false,
             auto_load_images: true,
-            show_sender_panel: true,
+            show_sender_panel: false,
         }
     }
 }

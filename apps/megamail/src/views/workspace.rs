@@ -3,18 +3,18 @@
 
 use std::time::Duration;
 
+use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel, v_resizable};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
-    Window, deferred, div, px,
+    ParentElement as _, Pixels, Render, StatefulInteractiveElement as _, Styled as _, Subscription,
+    Task, Window, deferred, div, px,
 };
 
 use crate::store::{LayoutMode, MailStore, MessageItem, SplitKind};
-use crate::ui::atoms::{
-    action_btn, container_card, hairline_h, hairline_v, kbd_hint, surface, undo_toast,
-};
+use crate::ui::atoms::{action_btn, container_card, hairline_h, kbd_hint, surface, undo_toast};
 use crate::ui::icons;
+use crate::ui::motion;
 use crate::ui::tokens::{
     ButtonTone, RADIUS_MD, S2Tokens, SP_6, SP_8, SP_12, SP_16, SurfaceLayer, TYPE_DETAIL,
     TYPE_TITLE_M, WEIGHT_BOLD,
@@ -43,8 +43,16 @@ enum ActiveOverlay {
 }
 
 const POLL_INTERVAL_MS: u64 = 150;
-const LIST_PANE_WIDTH_PX: f32 = 360.0;
-const LIST_PANE_HEIGHT_BELOW_PX: f32 = 270.0;
+const NAV_RAIL_DEFAULT_PX: f32 = 200.0;
+const NAV_RAIL_MIN_PX: f32 = 170.0;
+const NAV_RAIL_MAX_PX: f32 = 320.0;
+const NAV_RAIL_COLLAPSED_PX: f32 = 56.0;
+const LIST_PANE_WIDTH_PX: f32 = 340.0;
+const LIST_PANE_MIN_WIDTH_PX: f32 = 260.0;
+const LIST_PANE_MAX_WIDTH_PX: f32 = 580.0;
+const LIST_PANE_HEIGHT_BELOW_PX: f32 = 300.0;
+const LIST_PANE_MIN_HEIGHT_BELOW_PX: f32 = 180.0;
+const LIST_PANE_MAX_HEIGHT_BELOW_PX: f32 = 560.0;
 
 pub struct WorkspaceView {
     focus_handle: FocusHandle,
@@ -52,9 +60,13 @@ pub struct WorkspaceView {
     nav_rail: Entity<NavRailView>,
     thread_list: Entity<ThreadListView>,
     thread_reader: Entity<ThreadReaderView>,
+    nav_split_state: Entity<ResizableState>,
+    right_split_state: Entity<ResizableState>,
+    below_split_state: Entity<ResizableState>,
     subscriptions_view: Option<Entity<SubscriptionsView>>,
     overlay: Option<ActiveOverlay>,
     full_showing_reader: bool,
+    open_dropdowns: usize,
     last_webview_hidden: bool,
     _poll_task: Task<()>,
     _subscriptions: Vec<Subscription>,
@@ -68,6 +80,9 @@ impl WorkspaceView {
         let nav_rail = cx.new(|cx| NavRailView::new(store.clone(), cx));
         let thread_list = cx.new(|cx| ThreadListView::new(store.clone(), window, cx));
         let thread_reader = cx.new(|cx| ThreadReaderView::new(store.clone(), window, cx));
+        let nav_split_state = cx.new(|_| ResizableState::default());
+        let right_split_state = cx.new(|_| ResizableState::default());
+        let below_split_state = cx.new(|_| ResizableState::default());
 
         let mut subs = Vec::new();
 
@@ -90,13 +105,14 @@ impl WorkspaceView {
                 NavEvent::OpenSubscriptions => this.open_subscriptions(window, cx),
                 NavEvent::OpenSettings => this.open_settings(window, cx),
                 NavEvent::OpenAddAccount => this.open_setup(window, cx),
+                NavEvent::DropdownOpenChanged(open) => this.set_dropdown_open(*open, cx),
             },
         ));
 
         subs.push(cx.subscribe_in(
             &thread_list,
             window,
-            |this, _, ev: &ThreadListEvent, _, cx| match ev {
+            |this, _, ev: &ThreadListEvent, window, cx| match ev {
                 ThreadListEvent::OpenThread(tid) => {
                     let tid = tid.clone();
                     this.store.update(cx, |s, cx| {
@@ -117,6 +133,20 @@ impl WorkspaceView {
                         cx.notify();
                     });
                 }
+                ThreadListEvent::ReplyThread {
+                    thread_id,
+                    reply_all,
+                    forward,
+                } => {
+                    let tid = thread_id.clone();
+                    this.store.update(cx, |s, cx| {
+                        s.select_thread(Some(tid));
+                        cx.notify();
+                    });
+                    let msg = this.latest_message(cx);
+                    this.open_composer(msg.as_ref(), *reply_all, *forward, window, cx);
+                }
+                ThreadListEvent::DropdownOpenChanged(open) => this.set_dropdown_open(*open, cx),
             },
         ));
 
@@ -142,6 +172,7 @@ impl WorkspaceView {
                         cx.notify();
                     });
                 }
+                ReaderEvent::DropdownOpenChanged(open) => this.set_dropdown_open(*open, cx),
             },
         ));
 
@@ -179,9 +210,13 @@ impl WorkspaceView {
             nav_rail,
             thread_list,
             thread_reader,
+            nav_split_state,
+            right_split_state,
+            below_split_state,
             subscriptions_view: None,
             overlay: None,
             full_showing_reader: false,
+            open_dropdowns: 0,
             last_webview_hidden: false,
             _poll_task: poll_task,
             _subscriptions: subs,
@@ -190,9 +225,21 @@ impl WorkspaceView {
         this
     }
 
+    /// Track open dropdown/context menus across all panes so the native X11 WebView
+    /// temporarily hides and never steals pointer clicks or paints over popovers.
+    pub fn set_dropdown_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if open {
+            self.open_dropdowns = self.open_dropdowns.saturating_add(1);
+        } else {
+            self.open_dropdowns = self.open_dropdowns.saturating_sub(1);
+        }
+        self.sync_overlay_visibility(cx);
+    }
+
     fn should_hide_webview(&self, cx: &Context<Self>) -> bool {
         let layout = self.store.read(cx).prefs().layout;
         self.overlay.is_some()
+            || self.open_dropdowns > 0
             || self.subscriptions_view.is_some()
             || (layout == LayoutMode::Full && !self.full_showing_reader)
     }
@@ -217,8 +264,10 @@ impl WorkspaceView {
     }
 
     fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let dark = self.store.read(cx).prefs().dark_mode;
-        let palette = cx.new(|cx| CommandPaletteView::new(dark, window, cx));
+        let prefs = self.store.read(cx).prefs();
+        let dark = prefs.dark_mode;
+        let reduced_motion = prefs.reduced_motion;
+        let palette = cx.new(|cx| CommandPaletteView::new(dark, reduced_motion, window, cx));
         cx.subscribe_in(
             &palette,
             window,
@@ -248,8 +297,10 @@ impl WorkspaceView {
         let draft = self
             .store
             .update(cx, |s, _| s.start_compose(reply_to, reply_all, forward));
-        let dark = self.store.read(cx).prefs().dark_mode;
-        let composer = cx.new(|cx| ComposerView::new(draft, dark, window, cx));
+        let prefs = self.store.read(cx).prefs();
+        let dark = prefs.dark_mode;
+        let reduced_motion = prefs.reduced_motion;
+        let composer = cx.new(|cx| ComposerView::new(draft, dark, reduced_motion, window, cx));
         cx.subscribe_in(
             &composer,
             window,
@@ -529,6 +580,7 @@ impl WorkspaceView {
     fn render_shortcuts_overlay(
         &self,
         tokens: &S2Tokens,
+        reduced: bool,
         cx: &mut Context<Self>,
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
         let ws = cx.entity();
@@ -573,6 +625,46 @@ impl WorkspaceView {
             );
         }
 
+        let card = container_card(tokens, SurfaceLayer::Elevated)
+            .id("shortcuts-dialog")
+            .w(px(440.0))
+            .p_0()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .w_full()
+                    .h(px(46.0))
+                    .px(px(SP_16))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(TYPE_TITLE_M))
+                            .font_weight(WEIGHT_BOLD)
+                            .text_color(tokens.text_primary)
+                            .child("Keyboard Shortcuts"),
+                    )
+                    .child(action_btn(
+                        "shortcuts-close",
+                        tokens,
+                        ButtonTone::Quiet,
+                        Some(icons::close()),
+                        None,
+                        Some("Esc"),
+                        false,
+                        move |window, cx| {
+                            ws.update(cx, |this, cx| this.close_overlay(window, cx));
+                        },
+                    )),
+            )
+            .child(hairline_h(tokens))
+            .child(div().p(px(SP_12)).child(rows));
+
         div()
             .id("shortcuts-backdrop")
             .absolute()
@@ -582,47 +674,7 @@ impl WorkspaceView {
             .justify_center()
             .bg(tokens.active_bg)
             .on_click(cx.listener(|this, _, window, cx| this.close_overlay(window, cx)))
-            .child(
-                container_card(tokens, SurfaceLayer::Elevated)
-                    .id("shortcuts-dialog")
-                    .w(px(440.0))
-                    .p_0()
-                    .overflow_hidden()
-                    .flex()
-                    .flex_col()
-                    .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(46.0))
-                            .px(px(SP_16))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(px(TYPE_TITLE_M))
-                                    .font_weight(WEIGHT_BOLD)
-                                    .text_color(tokens.text_primary)
-                                    .child("Keyboard Shortcuts"),
-                            )
-                            .child(action_btn(
-                                "shortcuts-close",
-                                tokens,
-                                ButtonTone::Quiet,
-                                Some(icons::close()),
-                                None,
-                                Some("Esc"),
-                                false,
-                                move |window, cx| {
-                                    ws.update(cx, |this, cx| this.close_overlay(window, cx));
-                                },
-                            )),
-                    )
-                    .child(hairline_h(tokens))
-                    .child(div().p(px(SP_12)).child(rows)),
-            )
+            .child(motion::reveal_modal(card, "shortcuts-modal-reveal", reduced))
     }
 }
 
@@ -639,13 +691,12 @@ impl Render for WorkspaceView {
         let prefs = store.prefs().clone();
         let undo_banner = store.undo_banner().cloned();
         let tokens = S2Tokens::from_window(window, prefs.dark_mode);
+        let reduced = motion::prefers_reduced(prefs.reduced_motion, cx);
         tokens.sync_gpui_theme(window, cx);
 
         let content_pane: gpui_kit::AnyElement = if let Some(subs) = &self.subscriptions_view {
             div()
-                .flex_1()
-                .min_w_0()
-                .h_full()
+                .size_full()
                 .child(subs.clone())
                 .into_any_element()
         } else {
@@ -653,65 +704,79 @@ impl Render for WorkspaceView {
                 LayoutMode::Full => {
                     if self.full_showing_reader {
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
+                            .size_full()
                             .child(self.thread_reader.clone())
                             .into_any_element()
                     } else {
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
+                            .size_full()
                             .child(self.thread_list.clone())
                             .into_any_element()
                     }
                 }
-                LayoutMode::Right => div()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .flex()
-                    .flex_row()
+                LayoutMode::Right => h_resizable("workspace-right-split")
+                    .with_state(&self.right_split_state)
                     .child(
-                        div()
-                            .w(px(LIST_PANE_WIDTH_PX))
-                            .h_full()
-                            .flex_shrink_0()
+                        resizable_panel()
+                            .size(px(LIST_PANE_WIDTH_PX))
+                            .size_range(px(LIST_PANE_MIN_WIDTH_PX)..px(LIST_PANE_MAX_WIDTH_PX))
+                            .fixed()
+                            .flex_none()
                             .child(self.thread_list.clone()),
                     )
-                    .child(hairline_v(&tokens))
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
+                        resizable_panel()
+                            .size_range(px(360.0)..Pixels::MAX)
                             .child(self.thread_reader.clone()),
                     )
                     .into_any_element(),
-                LayoutMode::Below => div()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .flex()
-                    .flex_col()
+                LayoutMode::Below => v_resizable("workspace-below-split")
+                    .with_state(&self.below_split_state)
                     .child(
-                        div()
-                            .w_full()
-                            .h(px(LIST_PANE_HEIGHT_BELOW_PX))
-                            .flex_shrink_0()
+                        resizable_panel()
+                            .size(px(LIST_PANE_HEIGHT_BELOW_PX))
+                            .size_range(
+                                px(LIST_PANE_MIN_HEIGHT_BELOW_PX)
+                                    ..px(LIST_PANE_MAX_HEIGHT_BELOW_PX),
+                            )
+                            .fixed()
+                            .flex_none()
                             .child(self.thread_list.clone()),
                     )
-                    .child(hairline_h(&tokens))
                     .child(
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
+                        resizable_panel()
+                            .size_range(px(220.0)..Pixels::MAX)
                             .child(self.thread_reader.clone()),
                     )
                     .into_any_element(),
             }
+        };
+
+        let main_shell: gpui_kit::AnyElement = if prefs.nav_collapsed {
+            h_resizable("workspace-nav-collapsed")
+                .child(
+                    resizable_panel()
+                        .size(px(NAV_RAIL_COLLAPSED_PX))
+                        .size_range(px(NAV_RAIL_COLLAPSED_PX)..px(NAV_RAIL_COLLAPSED_PX))
+                        .fixed()
+                        .flex_none()
+                        .child(self.nav_rail.clone()),
+                )
+                .child(resizable_panel().child(content_pane))
+                .into_any_element()
+        } else {
+            h_resizable("workspace-nav-split")
+                .with_state(&self.nav_split_state)
+                .child(
+                    resizable_panel()
+                        .size(px(NAV_RAIL_DEFAULT_PX))
+                        .size_range(px(NAV_RAIL_MIN_PX)..px(NAV_RAIL_MAX_PX))
+                        .fixed()
+                        .flex_none()
+                        .child(self.nav_rail.clone()),
+                )
+                .child(resizable_panel().child(content_pane))
+                .into_any_element()
         };
 
         let overlay_el: Option<gpui_kit::AnyElement> = match &self.overlay {
@@ -720,7 +785,7 @@ impl Render for WorkspaceView {
             Some(ActiveOverlay::Settings(s)) => Some(s.clone().into_any_element()),
             Some(ActiveOverlay::Setup(s)) => Some(s.clone().into_any_element()),
             Some(ActiveOverlay::Shortcuts) => Some(
-                self.render_shortcuts_overlay(&tokens, cx)
+                self.render_shortcuts_overlay(&tokens, reduced, cx)
                     .into_any_element(),
             ),
             None => None,
@@ -871,36 +936,37 @@ impl Render for WorkspaceView {
                     cx.notify();
                 });
             }))
-            // Left navigation rail (`Layer1`)
-            .child(self.nav_rail.clone())
-            .child(hairline_v(&tokens))
-            // Main workspace (`Layer2`)
-            .child(content_pane)
-            // Bottom-left deferred Undo Toast (`Elevated`) so GPUI Fast composition
-            // renders it cleanly above any active native WebView without flashing the reader.
+            // Resizable shell: Left navigation rail (`Layer1`) + Main workspace (`Layer2`)
+            .child(main_shell)
+            // Bottom-left deferred Undo Toast (`Elevated`) with GPU toast slide-in
             .when_some(undo_banner, |el, banner| {
                 let label = format!("{} ({}s)", banner.label, banner.seconds_left);
+                let toast_id = ("undo-toast", banner.id);
                 el.child(
                     deferred(
                         div()
                             .absolute()
                             .left(px(SP_16))
                             .bottom(px(SP_16))
-                            .child(undo_toast(
-                                &tokens,
-                                &label,
-                                move |_, cx| {
-                                    store_undo.update(cx, |s, cx| {
-                                        s.undo_last();
-                                        cx.notify();
-                                    });
-                                },
-                                move |_, cx| {
-                                    store_dismiss.update(cx, |s, cx| {
-                                        s.dismiss_undo();
-                                        cx.notify();
-                                    });
-                                },
+                            .child(motion::reveal_toast(
+                                undo_toast(
+                                    &tokens,
+                                    &label,
+                                    move |_, cx| {
+                                        store_undo.update(cx, |s, cx| {
+                                            s.undo_last();
+                                            cx.notify();
+                                        });
+                                    },
+                                    move |_, cx| {
+                                        store_dismiss.update(cx, |s, cx| {
+                                            s.dismiss_undo();
+                                            cx.notify();
+                                        });
+                                    },
+                                ),
+                                toast_id,
+                                reduced,
                             )),
                     )
                     .with_priority(1),

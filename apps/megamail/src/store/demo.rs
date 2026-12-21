@@ -1,5 +1,6 @@
 //! Realistic `--demo` mailbox dataset (zero network I/O).
 
+use crate::store::triage::{clean_markdown_from_html, date_group_label, unix_now};
 use crate::store::types::{
     AccountSummary, AttachmentMeta, DmarcStatus, FolderKind, MessageItem, SplitKind,
     SubscriptionItem, ThreadDetail, ThreadRow,
@@ -73,6 +74,9 @@ fn msg(
         date: date.into(),
         html: html.map(str::to_owned),
         text: text.into(),
+        clean_markdown: html
+            .map(clean_markdown_from_html)
+            .unwrap_or_else(|| text.to_owned()),
         dmarc,
         is_junk: false,
         attachments,
@@ -80,16 +84,19 @@ fn msg(
         unsubscribe_mailto: unsub_mailto.map(str::to_owned),
         one_click_unsubscribe: one_click,
         collapsed,
+        avatar_path: None,
     }
 }
 
 pub fn demo_threads() -> Vec<DemoThread> {
-    let base = 1_766_300_000_i64;
+    let now = unix_now();
+    let base = now;
+    let group = |ts: i64| date_group_label(ts, now);
     vec![
         // 1. Multi-reply conversation (People, starred, unread, attachment)
         DemoThread {
             folder_kind: FolderKind::Inbox,
-            sort_ts: base,
+            sort_ts: base - 600,
             has_list_hint: false,
             row: ThreadRow {
                 id: "demo-1".into(),
@@ -110,6 +117,9 @@ pub fn demo_threads() -> Vec<DemoThread> {
                 dmarc: DmarcStatus::Pass,
                 snoozed_until: None,
                 needs_reply: true,
+                avatar_path: None,
+                date_group: group(base - 600),
+                timestamp_secs: base - 600,
             },
             detail: ThreadDetail {
                 thread_id: "demo-1".into(),
@@ -118,6 +128,7 @@ pub fn demo_threads() -> Vec<DemoThread> {
                 sender_email: "maya@paperline.design".into(),
                 sender_domain: "paperline.design".into(),
                 dmarc: DmarcStatus::Pass,
+                avatar_path: None,
                 recent_from_sender: vec![
                     "Packaging dielines v2".into(),
                     "Press kit photography shortlist".into(),
@@ -209,6 +220,9 @@ pub fn demo_threads() -> Vec<DemoThread> {
                 dmarc: DmarcStatus::Pass,
                 snoozed_until: None,
                 needs_reply: false,
+                avatar_path: None,
+                date_group: group(base - 1_800),
+                timestamp_secs: base - 1_800,
             },
             detail: ThreadDetail {
                 thread_id: "demo-2".into(),
@@ -217,6 +231,7 @@ pub fn demo_threads() -> Vec<DemoThread> {
                 sender_email: "newsletter@densediscovery.com".into(),
                 sender_domain: "densediscovery.com".into(),
                 dmarc: DmarcStatus::Pass,
+                avatar_path: None,
                 recent_from_sender: vec![
                     "Issue #311: Designing for longevity".into(),
                     "Issue #310: The return of small apps".into(),
@@ -266,6 +281,9 @@ pub fn demo_threads() -> Vec<DemoThread> {
                 dmarc: DmarcStatus::Pass,
                 snoozed_until: None,
                 needs_reply: true,
+                avatar_path: None,
+                date_group: group(base - 5_400),
+                timestamp_secs: base - 5_400,
             },
             detail: ThreadDetail {
                 thread_id: "demo-3".into(),
@@ -274,6 +292,7 @@ pub fn demo_threads() -> Vec<DemoThread> {
                 sender_email: "jonah@foundry.audio".into(),
                 sender_domain: "foundry.audio".into(),
                 dmarc: DmarcStatus::Pass,
+                avatar_path: None,
                 recent_from_sender: vec![
                     "EP mastering timeline".into(),
                     "Stem export settings".into(),
@@ -322,7 +341,7 @@ pub fn demo_threads() -> Vec<DemoThread> {
         // 4. Screener (unknown person)
         DemoThread {
             folder_kind: FolderKind::Inbox,
-            sort_ts: base - 10_200,
+            sort_ts: base - 86_400,
             has_list_hint: false,
             row: ThreadRow {
                 id: "demo-4".into(),
@@ -343,6 +362,9 @@ pub fn demo_threads() -> Vec<DemoThread> {
                 dmarc: DmarcStatus::Pass,
                 snoozed_until: None,
                 needs_reply: false,
+                avatar_path: None,
+                date_group: group(base - 86_400),
+                timestamp_secs: base - 86_400,
             },
             detail: ThreadDetail {
                 thread_id: "demo-4".into(),
@@ -351,6 +373,7 @@ pub fn demo_threads() -> Vec<DemoThread> {
                 sender_email: "samir@indiepress.io".into(),
                 sender_domain: "indiepress.io".into(),
                 dmarc: DmarcStatus::Pass,
+                avatar_path: None,
                 recent_from_sender: vec![],
                 images_allowed: true,
                 messages: vec![msg(
@@ -376,7 +399,7 @@ pub fn demo_threads() -> Vec<DemoThread> {
         // 5. Security / DMARC Fail Spoof Warning!
         DemoThread {
             folder_kind: FolderKind::Inbox,
-            sort_ts: base - 16_000,
+            sort_ts: base - 90_000,
             has_list_hint: false,
             row: ThreadRow {
                 id: "demo-5".into(),
@@ -397,6 +420,9 @@ pub fn demo_threads() -> Vec<DemoThread> {
                 dmarc: DmarcStatus::Fail,
                 snoozed_until: None,
                 needs_reply: false,
+                avatar_path: None,
+                date_group: group(base - 90_000),
+                timestamp_secs: base - 90_000,
             },
             detail: ThreadDetail {
                 thread_id: "demo-5".into(),
@@ -405,6 +431,7 @@ pub fn demo_threads() -> Vec<DemoThread> {
                 sender_email: "security-notice@paypa1-verify.example".into(),
                 sender_domain: "paypa1-verify.example".into(),
                 dmarc: DmarcStatus::Fail,
+                avatar_path: None,
                 recent_from_sender: vec![],
                 images_allowed: false,
                 messages: vec![msg(
@@ -430,7 +457,7 @@ pub fn demo_threads() -> Vec<DemoThread> {
         // 6. Updates (GitHub PR)
         DemoThread {
             folder_kind: FolderKind::Inbox,
-            sort_ts: base - 25_000,
+            sort_ts: base - 2 * 86_400,
             has_list_hint: false,
             row: ThreadRow {
                 id: "demo-6".into(),
@@ -442,7 +469,7 @@ pub fn demo_threads() -> Vec<DemoThread> {
                 recipients_label: "Alex".into(),
                 subject: "[megamail] PR #142 passed all checks".into(),
                 snippet: "All 6 checks passed on lean-store: cargo check, unit tests, and clippy.".into(),
-                timestamp: "Dec 20".into(),
+                timestamp: "Dec 19".into(),
                 unread: false,
                 starred: false,
                 has_attachments: false,
@@ -451,6 +478,9 @@ pub fn demo_threads() -> Vec<DemoThread> {
                 dmarc: DmarcStatus::Pass,
                 snoozed_until: None,
                 needs_reply: false,
+                avatar_path: None,
+                date_group: group(base - 2 * 86_400),
+                timestamp_secs: base - 2 * 86_400,
             },
             detail: ThreadDetail {
                 thread_id: "demo-6".into(),
@@ -459,6 +489,7 @@ pub fn demo_threads() -> Vec<DemoThread> {
                 sender_email: "notifications@github.com".into(),
                 sender_domain: "github.com".into(),
                 dmarc: DmarcStatus::Pass,
+                avatar_path: None,
                 recent_from_sender: vec![
                     "[megamail] Issue #138 assigned to you".into(),
                     "[megamail] Release v0.1.0 tag pushed".into(),
@@ -487,7 +518,7 @@ pub fn demo_threads() -> Vec<DemoThread> {
         // 7. Screener (speaking invite)
         DemoThread {
             folder_kind: FolderKind::Inbox,
-            sort_ts: base - 40_000,
+            sort_ts: base - 3 * 86_400,
             has_list_hint: false,
             row: ThreadRow {
                 id: "demo-7".into(),
@@ -499,7 +530,7 @@ pub fn demo_threads() -> Vec<DemoThread> {
                 recipients_label: "Alex".into(),
                 subject: "Speaking invitation — Lyon Design Week".into(),
                 snippet: "Would you join our April panel on independent creative software?".into(),
-                timestamp: "Dec 20".into(),
+                timestamp: "Dec 18".into(),
                 unread: true,
                 starred: false,
                 has_attachments: false,
@@ -508,6 +539,9 @@ pub fn demo_threads() -> Vec<DemoThread> {
                 dmarc: DmarcStatus::Neutral,
                 snoozed_until: None,
                 needs_reply: false,
+                avatar_path: None,
+                date_group: group(base - 3 * 86_400),
+                timestamp_secs: base - 3 * 86_400,
             },
             detail: ThreadDetail {
                 thread_id: "demo-7".into(),
@@ -516,6 +550,7 @@ pub fn demo_threads() -> Vec<DemoThread> {
                 sender_email: "claire@atelier-lyon.fr".into(),
                 sender_domain: "atelier-lyon.fr".into(),
                 dmarc: DmarcStatus::Neutral,
+                avatar_path: None,
                 recent_from_sender: vec![],
                 images_allowed: true,
                 messages: vec![msg(
@@ -541,7 +576,7 @@ pub fn demo_threads() -> Vec<DemoThread> {
         // 8. Newsletter (Rust Weekly)
         DemoThread {
             folder_kind: FolderKind::Inbox,
-            sort_ts: base - 72_000,
+            sort_ts: base - 4 * 86_400,
             has_list_hint: true,
             row: ThreadRow {
                 id: "demo-8".into(),
@@ -553,7 +588,7 @@ pub fn demo_threads() -> Vec<DemoThread> {
                 recipients_label: "Alex".into(),
                 subject: "This Week in Rust #620".into(),
                 snippet: "Updates from the Rust ecosystem: faster incremental builds, async traits, and desktop UI news.".into(),
-                timestamp: "Dec 19".into(),
+                timestamp: "Dec 17".into(),
                 unread: false,
                 starred: true,
                 has_attachments: false,
@@ -562,6 +597,9 @@ pub fn demo_threads() -> Vec<DemoThread> {
                 dmarc: DmarcStatus::Pass,
                 snoozed_until: None,
                 needs_reply: false,
+                avatar_path: None,
+                date_group: group(base - 4 * 86_400),
+                timestamp_secs: base - 4 * 86_400,
             },
             detail: ThreadDetail {
                 thread_id: "demo-8".into(),
@@ -570,6 +608,7 @@ pub fn demo_threads() -> Vec<DemoThread> {
                 sender_email: "digest@this-week-in-rust.org".into(),
                 sender_domain: "this-week-in-rust.org".into(),
                 dmarc: DmarcStatus::Pass,
+                avatar_path: None,
                 recent_from_sender: vec!["This Week in Rust #619".into()],
                 images_allowed: true,
                 messages: vec![msg(
@@ -595,7 +634,7 @@ pub fn demo_threads() -> Vec<DemoThread> {
         // 9. People (casual read thread)
         DemoThread {
             folder_kind: FolderKind::Inbox,
-            sort_ts: base - 95_000,
+            sort_ts: base - 8 * 86_400,
             has_list_hint: false,
             row: ThreadRow {
                 id: "demo-9".into(),
@@ -607,7 +646,7 @@ pub fn demo_threads() -> Vec<DemoThread> {
                 recipients_label: "Alex".into(),
                 subject: "Dinner Friday?".into(),
                 snippet: "Table at 19:30 near the river — let's catch up after launch week!".into(),
-                timestamp: "Dec 18".into(),
+                timestamp: "Dec 13".into(),
                 unread: false,
                 starred: false,
                 has_attachments: false,
@@ -616,6 +655,9 @@ pub fn demo_threads() -> Vec<DemoThread> {
                 dmarc: DmarcStatus::Pass,
                 snoozed_until: None,
                 needs_reply: false,
+                avatar_path: None,
+                date_group: group(base - 8 * 86_400),
+                timestamp_secs: base - 8 * 86_400,
             },
             detail: ThreadDetail {
                 thread_id: "demo-9".into(),
@@ -624,6 +666,7 @@ pub fn demo_threads() -> Vec<DemoThread> {
                 sender_email: "elena@northwind.co".into(),
                 sender_domain: "northwind.co".into(),
                 dmarc: DmarcStatus::Pass,
+                avatar_path: None,
                 recent_from_sender: vec!["Photos from Kyoto".into()],
                 images_allowed: true,
                 messages: vec![msg(
@@ -649,7 +692,7 @@ pub fn demo_threads() -> Vec<DemoThread> {
         // 10. Updates (Linear summary with attachment)
         DemoThread {
             folder_kind: FolderKind::Inbox,
-            sort_ts: base - 120_000,
+            sort_ts: base - 10 * 86_400,
             has_list_hint: false,
             row: ThreadRow {
                 id: "demo-10".into(),
@@ -661,7 +704,7 @@ pub fn demo_threads() -> Vec<DemoThread> {
                 recipients_label: "Alex".into(),
                 subject: "Weekly cycle summary: 11 completed, 2 in review".into(),
                 snippet: "Velocity held steady this week with zero regressions carried over.".into(),
-                timestamp: "Dec 18".into(),
+                timestamp: "Dec 11".into(),
                 unread: false,
                 starred: false,
                 has_attachments: true,
@@ -670,6 +713,9 @@ pub fn demo_threads() -> Vec<DemoThread> {
                 dmarc: DmarcStatus::Pass,
                 snoozed_until: None,
                 needs_reply: false,
+                avatar_path: None,
+                date_group: group(base - 10 * 86_400),
+                timestamp_secs: base - 10 * 86_400,
             },
             detail: ThreadDetail {
                 thread_id: "demo-10".into(),
@@ -678,6 +724,7 @@ pub fn demo_threads() -> Vec<DemoThread> {
                 sender_email: "noreply@linear.app".into(),
                 sender_domain: "linear.app".into(),
                 dmarc: DmarcStatus::Pass,
+                avatar_path: None,
                 recent_from_sender: vec![],
                 images_allowed: true,
                 messages: vec![msg(
@@ -703,7 +750,7 @@ pub fn demo_threads() -> Vec<DemoThread> {
         // 11. Sent
         DemoThread {
             folder_kind: FolderKind::Sent,
-            sort_ts: base - 140_000,
+            sort_ts: base - 12 * 86_400,
             has_list_hint: false,
             row: ThreadRow {
                 id: "demo-sent-1".into(),
@@ -715,7 +762,7 @@ pub fn demo_threads() -> Vec<DemoThread> {
                 recipients_label: "Ops".into(),
                 subject: "Re: Studio lease renewal".into(),
                 snippet: "Signed copy attached — thanks for turning this around before the holidays.".into(),
-                timestamp: "Dec 17".into(),
+                timestamp: "Dec 09".into(),
                 unread: false,
                 starred: false,
                 has_attachments: true,
@@ -724,6 +771,9 @@ pub fn demo_threads() -> Vec<DemoThread> {
                 dmarc: DmarcStatus::Pass,
                 snoozed_until: None,
                 needs_reply: false,
+                avatar_path: None,
+                date_group: group(base - 12 * 86_400),
+                timestamp_secs: base - 12 * 86_400,
             },
             detail: ThreadDetail {
                 thread_id: "demo-sent-1".into(),
@@ -732,6 +782,7 @@ pub fn demo_threads() -> Vec<DemoThread> {
                 sender_email: "alex@matari.audio".into(),
                 sender_domain: "matari.audio".into(),
                 dmarc: DmarcStatus::Pass,
+                avatar_path: None,
                 recent_from_sender: vec![],
                 images_allowed: true,
                 messages: vec![msg(
@@ -757,7 +808,7 @@ pub fn demo_threads() -> Vec<DemoThread> {
         // 12. Draft
         DemoThread {
             folder_kind: FolderKind::Drafts,
-            sort_ts: base - 150_000,
+            sort_ts: base - 14 * 86_400,
             has_list_hint: false,
             row: ThreadRow {
                 id: "demo-draft-1".into(),
@@ -769,7 +820,7 @@ pub fn demo_threads() -> Vec<DemoThread> {
                 recipients_label: "Draft".into(),
                 subject: "Conference follow-up notes".into(),
                 snippet: "Great meeting everyone in Lyon — dropping the links we mentioned during the panel...".into(),
-                timestamp: "Dec 16".into(),
+                timestamp: "Dec 07".into(),
                 unread: false,
                 starred: false,
                 has_attachments: false,
@@ -778,6 +829,9 @@ pub fn demo_threads() -> Vec<DemoThread> {
                 dmarc: DmarcStatus::Pass,
                 snoozed_until: None,
                 needs_reply: false,
+                avatar_path: None,
+                date_group: group(base - 14 * 86_400),
+                timestamp_secs: base - 14 * 86_400,
             },
             detail: ThreadDetail {
                 thread_id: "demo-draft-1".into(),
@@ -786,6 +840,7 @@ pub fn demo_threads() -> Vec<DemoThread> {
                 sender_email: "alex@dolmen.studio".into(),
                 sender_domain: "dolmen.studio".into(),
                 dmarc: DmarcStatus::Pass,
+                avatar_path: None,
                 recent_from_sender: vec![],
                 images_allowed: true,
                 messages: vec![msg(

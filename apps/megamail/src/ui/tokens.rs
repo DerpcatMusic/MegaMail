@@ -253,7 +253,10 @@ impl S2Tokens {
         let canvas = self.surface(SurfaceLayer::Layer2);
         if cx.has_global::<Theme>() {
             let current = Theme::global(cx);
-            if current.mode == target_mode && current.colors.background == canvas {
+            if current.mode == target_mode
+                && current.colors.background == canvas
+                && current.colors.button_primary == self.accent
+            {
                 return;
             }
         }
@@ -272,10 +275,21 @@ impl S2Tokens {
             c.primary_hover = t.accent_hover;
             c.primary_active = t.accent_hover;
             c.primary_foreground = t.on_accent;
+            c.button_primary = t.accent;
+            c.button_primary_hover = t.accent_hover;
+            c.button_primary_active = t.accent_hover;
+            c.button_primary_foreground = t.on_accent;
             c.secondary = t.gray_100;
             c.secondary_hover = t.gray_200;
             c.secondary_active = t.gray_300;
             c.secondary_foreground = t.text_primary;
+            c.button_secondary = t.gray_100;
+            c.button_secondary_hover = t.gray_200;
+            c.button_secondary_active = t.gray_300;
+            c.button_secondary_foreground = t.text_primary;
+            c.button_foreground = t.text_primary;
+            c.button_hover = t.hover_bg;
+            c.button_active = t.active_bg;
             c.muted = t.gray_100;
             c.muted_foreground = t.text_muted;
             c.accent = t.selected_bg;
@@ -287,6 +301,11 @@ impl S2Tokens {
             c.sidebar_border = t.border;
             c.sidebar_accent = t.selected_bg;
             c.sidebar_accent_foreground = t.selected_fg;
+            c.tab_bar = t.surface(SurfaceLayer::Layer1);
+            c.tab_bar_segmented = t.gray_100;
+            c.tab_active = t.selected_bg;
+            c.tab_active_foreground = t.selected_fg;
+            c.tab_foreground = t.text_secondary;
             c.list = canvas;
             c.list_hover = t.hover_bg;
             c.list_active = t.selected_bg;
@@ -294,6 +313,10 @@ impl S2Tokens {
             c.selection = t.accent_soft;
             c.danger = t.negative;
             c.danger_foreground = t.on_accent;
+            c.button_danger = t.negative;
+            c.button_danger_hover = t.negative;
+            c.button_danger_active = t.negative;
+            c.button_danger_foreground = t.on_accent;
             c.warning = t.notice;
             c.success = t.positive;
             c.info = t.informative;

@@ -1,9 +1,11 @@
 //! Lean `MailStore` wrapping `megamail-core` workers, cache, config, and demo mode.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::mpsc::{Receiver, channel};
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
+use megamail_core::cache::{Cache, SubscriptionSender};
 use megamail_core::config::{self, AccountConfig, ServerSecurity};
 use megamail_core::discovery::{self, AuthMethod, TlsMode, UsernameTemplate};
 use megamail_core::models::{
@@ -12,27 +14,57 @@ use megamail_core::models::{
 };
 use megamail_core::worker::{self, MailRequest, OutgoingMessage, SendOutcome, WorkerEvent};
 
+use crate::store::avatars;
 use crate::store::demo;
 use crate::store::preferences;
 use crate::store::triage::{
-    TriageState, app_password_guide, clean_app_password, domain_of, normalize_email,
-    open_external_url, readable_text, send_later_ts, snooze_until_ts, subscriptions_from_cache,
-    unix_now, unsubscribe_one_live,
+    TriageState, app_password_guide, clean_app_password, clean_markdown_from_html,
+    date_group_label, domain_of, normalize_email, open_external_url, plain_reader_text,
+    send_later_ts,
+    snooze_until_ts, subscriptions_from_cache, unix_now, unsubscribe_one_live,
 };
 use crate::store::types::{
-    AccountSummary, AttachmentMeta, ComposeDraft, DmarcStatus, FolderKind, FolderSummary,
-    LayoutMode, MessageItem, ReaderMode, SnoozePreset, SplitKind, SubscriptionItem, ThreadDetail,
-    ThreadRow, UndoBanner, UserPrefs,
+    AccountSummary, AttachmentMeta, ComposeDraft, DmarcStatus, FilterMode, FolderKind,
+    FolderSummary, LayoutMode, MessageItem, ReaderMode, SnoozePreset, SortMode, SplitKind,
+    SubscriptionItem, ThreadDetail, ThreadRow, UndoBanner, UserPrefs,
 };
 
 const UNDO_SEND_SECS: u8 = 10;
 const UNDO_ACTION_SECS: u8 = 6;
 const SUBSCRIPTION_WINDOW_DAYS: i64 = 90;
+const INITIAL_CACHE_LIMIT: usize = 600;
+
+enum CacheBootstrap {
+    Reader(Cache),
+    AccountInbox {
+        account_id: u32,
+        folders: Vec<CoreFolder>,
+        inbox_folder_id: Option<u32>,
+        messages: Vec<CoreMessage>,
+        checks: HashMap<(String, u32), SenderCheck>,
+    },
+    FolderMessages {
+        account_id: u32,
+        folder_id: u32,
+        messages: Vec<CoreMessage>,
+        checks: HashMap<(String, u32), SenderCheck>,
+    },
+    Enrichment {
+        known_senders: HashSet<String>,
+        subscriptions: Vec<SubscriptionSender>,
+    },
+}
 
 #[derive(Clone, Debug)]
 struct StoredThread {
     row: ThreadRow,
-    detail: ThreadDetail,
+    /// Populated in demo mode (and standalone local drafts); `None` in live mode
+    /// so `rebuild_live_threads()` never runs `html2text` across the whole mailbox.
+    detail: Option<ThreadDetail>,
+    /// Chronological (oldest -> newest) member references `(folder_id, folder_path, uid)`.
+    members: Vec<(u32, String, u32)>,
+    /// Per-thread collapsed overrides in live mode keyed by message UID.
+    collapsed_overrides: HashMap<u32, bool>,
     folder_kind: FolderKind,
     sort_ts: i64,
     has_list_hint: bool,
@@ -141,11 +173,20 @@ pub struct MailStore {
     active_account_id: Option<String>,
     active_folder: FolderKind,
     active_split: SplitKind,
+    filter_mode: FilterMode,
+    sort_mode: SortMode,
     search_query: String,
     selected_thread_id: Option<String>,
     active_detail: Option<ThreadDetail>,
     subscriptions: Vec<SubscriptionItem>,
     known_senders: HashSet<String>,
+    read_cache: Option<Cache>,
+    cache_tx: Option<Sender<CacheBootstrap>>,
+    cache_rx: Option<Receiver<CacheBootstrap>>,
+    avatar_cache: HashMap<String, Option<PathBuf>>,
+    logo_fetch_queued: HashSet<String>,
+    logo_fetch_tx: Option<Sender<String>>,
+    logo_fetch_rx: Option<Receiver<(String, Option<PathBuf>)>>,
     undo_banner: Option<UndoBanner>,
     undo_deadline: Option<Instant>,
     pending_undo: Option<(u64, PendingUndo)>,
@@ -181,11 +222,20 @@ impl MailStore {
             active_account_id: None,
             active_folder: FolderKind::Inbox,
             active_split: SplitKind::All,
+            filter_mode: FilterMode::All,
+            sort_mode: SortMode::Newest,
             search_query: String::new(),
             selected_thread_id: None,
             active_detail: None,
             subscriptions: Vec::new(),
             known_senders: HashSet::new(),
+            read_cache: None,
+            cache_tx: None,
+            cache_rx: None,
+            avatar_cache: HashMap::new(),
+            logo_fetch_queued: HashSet::new(),
+            logo_fetch_tx: None,
+            logo_fetch_rx: None,
             undo_banner: None,
             undo_deadline: None,
             pending_undo: None,
@@ -224,8 +274,10 @@ impl MailStore {
                 account_num: if dt.row.account_id == "studio" { 2 } else { 1 },
                 folder_path: dt.row.folder_id.clone(),
                 is_junk: dt.folder_kind == FolderKind::Spam,
+                members: Vec::new(),
+                collapsed_overrides: HashMap::new(),
                 row: dt.row,
-                detail: dt.detail,
+                detail: Some(dt.detail),
                 folder_kind: dt.folder_kind,
                 sort_ts: dt.sort_ts,
                 has_list_hint: dt.has_list_hint,
@@ -236,18 +288,6 @@ impl MailStore {
     }
 
     fn load_live(&mut self) {
-        if let Ok(cache) = megamail_core::cache::Cache::open() {
-            for (_, email, _) in cache.address_history() {
-                let norm = normalize_email(&email);
-                if !norm.is_empty() {
-                    self.known_senders.insert(norm);
-                }
-            }
-            let since = unix_now() - SUBSCRIPTION_WINDOW_DAYS * 86_400;
-            let rows = cache.subscription_senders(since);
-            self.subscriptions = subscriptions_from_cache(rows, &self.triage);
-        }
-
         let profiles = match config::load_profiles_existing() {
             Ok(list) => list,
             Err(err) => {
@@ -267,6 +307,84 @@ impl MailStore {
             return;
         }
 
+        // Background single-thread logo fetcher for DMARC-Pass non-shared domains.
+        let (logo_req_tx, logo_req_rx) = channel::<String>();
+        let (logo_res_tx, logo_res_rx) = channel::<(String, Option<PathBuf>)>();
+        let _ = std::thread::Builder::new()
+            .name("megamail-logos".into())
+            .spawn(move || {
+                while let Ok(email) = logo_req_rx.recv() {
+                    let Some(org) = avatars::organization_domain(&email) else {
+                        continue;
+                    };
+                    if avatars::is_shared_domain(&org) {
+                        continue;
+                    }
+                    let path = avatars::fetch_brand_logo_if_missing(&email);
+                    if logo_res_tx.send((org, path)).is_err() {
+                        break;
+                    }
+                }
+            });
+        self.logo_fetch_tx = Some(logo_req_tx);
+        self.logo_fetch_rx = Some(logo_res_rx);
+
+        // Fast non-blocking SQLite cache hydrator thread (Step A: Inboxes, Step B: enrichment).
+        let (cache_tx, cache_rx) = channel::<CacheBootstrap>();
+        let hydrator_tx = cache_tx.clone();
+        let enabled_ids: Vec<u32> = enabled.iter().map(|(id, _)| *id).collect();
+        let _ = std::thread::Builder::new()
+            .name("megamail-hydrate".into())
+            .spawn(move || {
+                let Ok(cache) = Cache::open() else {
+                    return;
+                };
+                if let Ok(reader) = cache.read_connection() {
+                    let _ = hydrator_tx.send(CacheBootstrap::Reader(reader));
+                }
+                // Step A: hydrate each account's folders + latest Inbox slice immediately.
+                for id in enabled_ids {
+                    let folders = cache.load_folders(id);
+                    let inbox = folders.iter().find(|f| f.kind == CoreFolderKind::Inbox);
+                    let (inbox_folder_id, messages, checks) = if let Some(inbox) = inbox {
+                        let (msgs, checks) =
+                            load_cached_folder_slice(&cache, id, &inbox.path, inbox.id);
+                        (Some(inbox.id), msgs, checks)
+                    } else {
+                        (None, Vec::new(), HashMap::new())
+                    };
+                    if hydrator_tx
+                        .send(CacheBootstrap::AccountInbox {
+                            account_id: id,
+                            folders,
+                            inbox_folder_id,
+                            messages,
+                            checks,
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                // Step B: run heavier scans strictly AFTER all Inboxes have been sent.
+                let mut known_senders = HashSet::new();
+                for (_, email, _) in cache.address_history() {
+                    let norm = normalize_email(&email);
+                    if !norm.is_empty() {
+                        known_senders.insert(norm);
+                    }
+                }
+                let since = unix_now() - SUBSCRIPTION_WINDOW_DAYS * 86_400;
+                let subscriptions = cache.subscription_senders(since);
+                let _ = hydrator_tx.send(CacheBootstrap::Enrichment {
+                    known_senders,
+                    subscriptions,
+                });
+            });
+        self.cache_tx = Some(cache_tx);
+        self.cache_rx = Some(cache_rx);
+
+        // Spawn mail workers AFTER kicking off the cache hydrator so cached rows paint first.
         for (id, cfg) in enabled {
             self.spawn_account_worker(id, cfg);
         }
@@ -326,8 +444,101 @@ impl MailStore {
         let ids: Vec<u32> = self.workers.keys().copied().collect();
         let mut to_load_messages: Vec<(u32, u32, String)> = Vec::new();
         let mut rebuild_needed = false;
+        let mut view_dirty = false;
         let mut triage_dirty = false;
 
+        // 1. Drain instant SQLite cache hydrator messages.
+        let mut cache_events = Vec::new();
+        if let Some(rx) = &self.cache_rx {
+            while let Ok(ev) = rx.try_recv() {
+                cache_events.push(ev);
+            }
+        }
+        for ev in cache_events {
+            changed = true;
+            match ev {
+                CacheBootstrap::Reader(reader) => {
+                    self.read_cache = Some(reader);
+                }
+                CacheBootstrap::AccountInbox {
+                    account_id,
+                    folders,
+                    inbox_folder_id,
+                    messages,
+                    checks,
+                } => {
+                    if let Some(w) = self.workers.get_mut(&account_id) {
+                        if w.folders.is_empty() {
+                            w.folders = folders;
+                        }
+                        if let Some(fid) = inbox_folder_id {
+                            let has_live = w.messages.keys().any(|(f, _)| *f == fid);
+                            if !has_live {
+                                for m in messages {
+                                    w.messages.entry((fid, m.uid)).or_insert(m);
+                                }
+                            }
+                        }
+                        for (k, check) in checks {
+                            w.checks.entry(k).or_insert(check);
+                        }
+                        rebuild_needed = true;
+                    }
+                }
+                CacheBootstrap::FolderMessages {
+                    account_id,
+                    folder_id,
+                    messages,
+                    checks,
+                } => {
+                    if let Some(w) = self.workers.get_mut(&account_id) {
+                        for m in messages {
+                            w.messages.entry((folder_id, m.uid)).or_insert(m);
+                        }
+                        for (k, check) in checks {
+                            w.checks.entry(k).or_insert(check);
+                        }
+                        rebuild_needed = true;
+                    }
+                }
+                CacheBootstrap::Enrichment {
+                    known_senders,
+                    subscriptions,
+                } => {
+                    self.known_senders.extend(known_senders);
+                    self.subscriptions = subscriptions_from_cache(subscriptions, &self.triage);
+                    rebuild_needed = true;
+                }
+            }
+        }
+
+        // 2. Drain background brand-logo fetches.
+        let mut logo_events = Vec::new();
+        if let Some(rx) = &self.logo_fetch_rx {
+            while let Ok(ev) = rx.try_recv() {
+                logo_events.push(ev);
+            }
+        }
+        for (org_domain, maybe_path) in logo_events {
+            if let Some(path) = maybe_path {
+                for (email, cached) in &mut self.avatar_cache {
+                    if avatars::organization_domain(email).as_deref() == Some(org_domain.as_str()) {
+                        *cached = Some(path.clone());
+                    }
+                }
+                for t in &mut self.all_threads {
+                    if avatars::organization_domain(&t.row.sender_email).as_deref()
+                        == Some(org_domain.as_str())
+                    {
+                        t.row.avatar_path = Some(path.clone());
+                    }
+                }
+                view_dirty = true;
+                changed = true;
+            }
+        }
+
+        // 3. Drain live IMAP/JMAP/Graph worker events.
         for id in ids {
             let mut drained = Vec::new();
             if let Some(w) = self.workers.get(&id) {
@@ -546,217 +757,244 @@ impl MailStore {
         if rebuild_needed {
             self.rebuild_live_threads();
             self.recompute_views();
+            if self.selected_thread_id.is_none()
+                && let Some(first_id) = self.visible_threads.first().map(|t| t.id.clone())
+            {
+                self.select_thread(Some(first_id));
+            } else {
+                self.refresh_active_detail();
+            }
+        } else if view_dirty {
+            self.recompute_views();
             self.refresh_active_detail();
         }
         changed
     }
 
     fn rebuild_live_threads(&mut self) {
+        let now = unix_now();
         let mut threads = Vec::new();
-        for w in self.workers.values() {
-            if let Some(acc) = self.accounts.iter_mut().find(|a| a.id == w.account_key) {
-                acc.connected = w.connected;
-                acc.syncing = w.syncing;
-                acc.unread = w
+        let mut logo_candidates: Vec<String> = Vec::new();
+
+        // Snapshot existing collapsed overrides so worker refreshes don't fold open messages.
+        let prev_collapsed: HashMap<String, HashMap<u32, bool>> = self
+            .all_threads
+            .iter()
+            .filter(|t| !t.collapsed_overrides.is_empty())
+            .map(|t| (t.row.id.clone(), t.collapsed_overrides.clone()))
+            .collect();
+
+        // Resolve worker account data and build lightweight thread rows (ZERO html2text!).
+        let worker_ids: Vec<u32> = self.workers.keys().copied().collect();
+        for wid in worker_ids {
+            let (account_key, connected, syncing, inbox_unread, grouped) = {
+                let Some(w) = self.workers.get(&wid) else {
+                    continue;
+                };
+                let inbox_unread: usize = w
                     .folders
                     .iter()
                     .filter(|f| f.kind == CoreFolderKind::Inbox)
                     .map(|f| f.unread as usize)
                     .sum();
+                let mut groups: HashMap<String, Vec<(u32, FolderKind, String, &CoreMessage)>> =
+                    HashMap::new();
+                for ((fid, _), m) in &w.messages {
+                    let Some(folder) = w.folders.iter().find(|f| f.id == *fid) else {
+                        continue;
+                    };
+                    let fkind = map_core_folder_kind(folder.kind, &folder.name);
+                    let key = thread_key_for_message(w.account_id, m);
+                    groups
+                        .entry(key)
+                        .or_default()
+                        .push((*fid, fkind, folder.path.clone(), m));
+                }
+                let mut built = Vec::with_capacity(groups.len());
+                for (key, mut msgs) in groups {
+                    msgs.sort_by_key(|(_, _, _, m)| m.timestamp);
+                    let Some((_, latest_kind, latest_path, latest)) = msgs.last().cloned() else {
+                        continue;
+                    };
+                    let latest_check = w.checks.get(&(latest_path.clone(), latest.uid));
+                    let latest_dmarc = map_trust(latest_check.map(|c| c.trust));
+                    let has_list_hint = latest_check.is_some_and(|c| c.unsubscribe.is_some());
+                    let unread = msgs.iter().any(|(_, _, _, m)| m.unread);
+                    let starred = msgs.iter().any(|(_, _, _, m)| m.starred);
+                    let has_attachments = msgs.iter().any(|(_, _, _, m)| m.has_attachment);
+                    let members: Vec<(u32, String, u32)> = msgs
+                        .iter()
+                        .map(|(fid, _, path, m)| (*fid, path.clone(), m.uid))
+                        .collect();
+                    built.push((
+                        key,
+                        latest_kind,
+                        latest_path,
+                        latest.uid,
+                        latest.from_name.clone(),
+                        latest.from_addr.clone(),
+                        latest.to.clone(),
+                        latest.subject.clone(),
+                        latest.preview.clone(),
+                        latest.date.clone(),
+                        latest.timestamp,
+                        unread,
+                        starred,
+                        has_attachments,
+                        latest_dmarc,
+                        has_list_hint,
+                        members,
+                    ));
+                }
+                (
+                    w.account_key.clone(),
+                    w.connected,
+                    w.syncing,
+                    inbox_unread,
+                    built,
+                )
+            };
+
+            if let Some(acc) = self.accounts.iter_mut().find(|a| a.id == account_key) {
+                acc.connected = connected;
+                acc.syncing = syncing;
+                acc.unread = inbox_unread;
             }
 
-            let mut groups: HashMap<String, Vec<(FolderKind, String, &CoreMessage)>> =
-                HashMap::new();
-            for ((fid, _), m) in &w.messages {
-                let Some(folder) = w.folders.iter().find(|f| f.id == *fid) else {
-                    continue;
-                };
-                let fkind = map_core_folder_kind(folder.kind, &folder.name);
-                let key = thread_key_for_message(w.account_id, m);
-                groups
-                    .entry(key)
-                    .or_default()
-                    .push((fkind, folder.path.clone(), m));
-            }
-
-            for (key, mut msgs) in groups {
-                msgs.sort_by_key(|(_, _, m)| m.timestamp);
-                let Some((latest_kind, latest_path, latest)) = msgs.last().cloned() else {
-                    continue;
-                };
+            for (
+                key,
+                latest_kind,
+                latest_path,
+                latest_uid,
+                from_name,
+                from_addr,
+                to_raw,
+                subject_raw,
+                preview,
+                date,
+                timestamp,
+                unread,
+                starred,
+                has_attachments,
+                latest_dmarc,
+                has_list_hint,
+                members,
+            ) in grouped
+            {
                 let is_junk = latest_kind == FolderKind::Spam;
-                let latest_check = w.checks.get(&(latest_path.clone(), latest.uid));
-                let latest_dmarc = map_trust(latest_check.map(|c| c.trust));
-                let has_list_hint = latest_check.is_some_and(|c| c.unsubscribe.is_some());
-                let known = self
-                    .known_senders
-                    .contains(&normalize_email(&latest.from_addr));
+                let known = self.known_senders.contains(&normalize_email(&from_addr));
                 let split = self
                     .triage
-                    .classify_split(&latest.from_addr, &latest.from_name, known, has_list_hint)
+                    .classify_split(&from_addr, &from_name, known, has_list_hint)
                     .unwrap_or(SplitKind::All);
-                let unread = msgs.iter().any(|(_, _, m)| m.unread);
-                let starred = msgs.iter().any(|(_, _, m)| m.starred);
-                let has_attachments = msgs.iter().any(|(_, _, m)| m.has_attachment);
-                let last_idx = msgs.len().saturating_sub(1);
-
-                let items: Vec<MessageItem> = msgs
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (fk, path, m))| {
-                        let raw_body = w
-                            .bodies
-                            .get(&(path.clone(), m.uid))
-                            .map(String::as_str)
-                            .unwrap_or(m.body.as_str());
-                        let check = w.checks.get(&(path.clone(), m.uid));
-                        let unsub = check.and_then(|c| c.unsubscribe.as_ref());
-                        let (html, text) = if raw_body.contains('<') {
-                            (Some(raw_body.to_owned()), readable_text(raw_body))
-                        } else if !raw_body.trim().is_empty() {
-                            (None, raw_body.to_owned())
-                        } else {
-                            (None, m.preview.clone())
-                        };
-                        let atts = w
-                            .attachments
-                            .get(&(path.clone(), m.uid))
-                            .cloned()
-                            .unwrap_or_default();
-                        MessageItem {
-                            uid: m.uid,
-                            message_id: m.message_id.clone(),
-                            sender_name: if m.from_name.is_empty() {
-                                m.from_addr.clone()
-                            } else {
-                                m.from_name.clone()
-                            },
-                            sender_email: m.from_addr.clone(),
-                            to: split_addrs(&m.to),
-                            cc: split_addrs(&m.cc),
-                            subject: m.subject.clone(),
-                            date: m.date.clone(),
-                            html,
-                            text,
-                            dmarc: map_trust(check.map(|c| c.trust)),
-                            is_junk: *fk == FolderKind::Spam,
-                            attachments: atts,
-                            unsubscribe_url: unsub
-                                .and_then(|u| u.one_click.clone().or_else(|| u.web.clone())),
-                            unsubscribe_mailto: unsub.and_then(|u| u.mailto.clone()),
-                            one_click_unsubscribe: unsub.is_some_and(|u| u.one_click.is_some()),
-                            collapsed: i != last_idx,
-                        }
-                    })
-                    .collect();
-
-                let sender_name = if latest.from_name.is_empty() {
-                    latest.from_addr.clone()
+                let avatar_path = self.avatar_path_for(&from_addr);
+                if latest_dmarc == DmarcStatus::Pass && avatar_path.is_none() {
+                    logo_candidates.push(from_addr.clone());
+                }
+                let sender_name = if from_name.is_empty() {
+                    from_addr.clone()
                 } else {
-                    latest.from_name.clone()
+                    from_name
                 };
-                let images_allowed = self.triage.images_allowed(
-                    &latest.from_addr,
-                    latest_dmarc,
-                    is_junk,
-                    self.prefs.auto_load_images,
-                );
                 let row = ThreadRow {
                     id: key.clone(),
-                    account_id: w.account_key.clone(),
+                    account_id: account_key.clone(),
                     folder_id: latest_path.clone(),
-                    uid: latest.uid,
-                    sender_name: sender_name.clone(),
-                    sender_email: latest.from_addr.clone(),
-                    recipients_label: if latest.to.trim().is_empty() {
+                    uid: latest_uid,
+                    sender_name,
+                    sender_email: from_addr,
+                    recipients_label: if to_raw.trim().is_empty() {
                         "Me".into()
                     } else {
-                        latest.to.clone()
+                        to_raw
                     },
-                    subject: if latest.subject.trim().is_empty() {
+                    subject: if subject_raw.trim().is_empty() {
                         "(no subject)".into()
                     } else {
-                        latest.subject.clone()
+                        subject_raw
                     },
-                    snippet: latest.preview.clone(),
-                    timestamp: latest.date.clone(),
+                    snippet: preview,
+                    timestamp: date,
                     unread,
                     starred,
                     has_attachments,
-                    message_count: items.len(),
+                    message_count: members.len(),
                     split,
                     dmarc: latest_dmarc,
-                    snoozed_until: self.triage.snoozed_label(&key, unix_now()),
+                    snoozed_until: self.triage.snoozed_label(&key, now),
                     needs_reply: unread && split == SplitKind::People,
+                    avatar_path,
+                    date_group: date_group_label(timestamp, now),
+                    timestamp_secs: timestamp,
                 };
-                let detail = ThreadDetail {
-                    thread_id: key,
-                    subject: row.subject.clone(),
-                    sender_name,
-                    sender_email: latest.from_addr.clone(),
-                    sender_domain: domain_of(&latest.from_addr),
-                    dmarc: latest_dmarc,
-                    messages: items,
-                    recent_from_sender: Vec::new(),
-                    images_allowed,
-                };
+                let collapsed_overrides = prev_collapsed.get(&key).cloned().unwrap_or_default();
                 threads.push(StoredThread {
                     row,
-                    detail,
+                    detail: None,
+                    members,
+                    collapsed_overrides,
                     folder_kind: latest_kind,
-                    sort_ts: latest.timestamp,
+                    sort_ts: timestamp,
                     has_list_hint,
-                    account_num: w.account_id,
+                    account_num: wid,
                     folder_path: latest_path,
                     is_junk,
                 });
             }
         }
 
-        // Preserve any optimistic outgoing send still waiting on Undo Send.
+        for email in logo_candidates {
+            self.queue_logo_fetch_if_needed(&email);
+        }
+
+        // Preserve any optimistic outgoing send metadata still waiting on Undo Send.
         if let Some((
             _,
             PendingUndo::Send {
                 draft,
                 thread_id,
-                message_uid,
+                created_thread,
                 ..
             },
         )) = &self.pending_undo
-            && let Some(t) = threads.iter_mut().find(|t| t.row.id == *thread_id)
-            && !t.detail.messages.iter().any(|m| m.uid == *message_uid)
         {
-            t.detail
-                .messages
-                .push(optimistic_message(draft, *message_uid));
-            t.row.message_count = t.detail.messages.len();
-            t.row.snippet = snippet_of(&draft.body);
-            t.row.needs_reply = false;
+            if !*created_thread
+                && let Some(t) = threads.iter_mut().find(|t| t.row.id == *thread_id)
+            {
+                t.row.message_count = t.members.len() + 1;
+                t.row.snippet = snippet_of(&draft.body);
+                t.row.needs_reply = false;
+            }
         }
 
         threads.sort_by(|a, b| b.sort_ts.cmp(&a.sort_ts));
-        let mut by_sender: HashMap<String, Vec<(String, String)>> = HashMap::new();
-        for t in &threads {
-            let key = normalize_email(&t.row.sender_email);
-            if !key.is_empty() {
-                by_sender
-                    .entry(key)
-                    .or_default()
-                    .push((t.row.id.clone(), t.row.subject.clone()));
-            }
-        }
-        for t in &mut threads {
-            let key = normalize_email(&t.row.sender_email);
-            if let Some(entries) = by_sender.get(&key) {
-                t.detail.recent_from_sender = entries
-                    .iter()
-                    .filter(|(id, _)| id != &t.row.id)
-                    .take(4)
-                    .map(|(_, subj)| subj.clone())
-                    .collect();
-            }
-        }
         self.all_threads = threads;
+    }
+
+    pub fn avatar_path_for(&mut self, email: &str) -> Option<PathBuf> {
+        let key = normalize_email(email);
+        if key.is_empty() {
+            return None;
+        }
+        if let Some(cached) = self.avatar_cache.get(&key) {
+            return cached.clone();
+        }
+        let found = avatars::cached_avatar_path(&key);
+        self.avatar_cache.insert(key, found.clone());
+        found
+    }
+
+    fn queue_logo_fetch_if_needed(&mut self, email: &str) {
+        let Some(tx) = &self.logo_fetch_tx else {
+            return;
+        };
+        let Some(org) = avatars::organization_domain(email) else {
+            return;
+        };
+        if avatars::is_shared_domain(&org) || !self.logo_fetch_queued.insert(org) {
+            return;
+        }
+        let _ = tx.send(email.to_owned());
     }
 
     fn reclassify_all_threads(&mut self) {
@@ -784,12 +1022,14 @@ impl MailStore {
             if due_reminders.contains(&t.row.id) {
                 t.row.needs_reply = true;
             }
-            t.detail.images_allowed = self.triage.images_allowed(
-                &t.row.sender_email,
-                t.row.dmarc,
-                t.is_junk,
-                self.prefs.auto_load_images,
-            );
+            if let Some(detail) = t.detail.as_mut() {
+                detail.images_allowed = self.triage.images_allowed(
+                    &t.row.sender_email,
+                    t.row.dmarc,
+                    t.is_junk,
+                    self.prefs.auto_load_images,
+                );
+            }
         }
     }
 
@@ -935,13 +1175,14 @@ impl MailStore {
         }
 
         // Rebuild materialized visible thread list.
-        let mut rows: Vec<(i64, ThreadRow)> = self
+        let mut rows: Vec<(bool, i64, ThreadRow)> = self
             .all_threads
             .iter()
             .filter(|t| {
                 self.matches_account(t)
                     && self.matches_folder(t, &self.active_folder, now, &due_reminders)
                     && self.matches_query(t)
+                    && self.matches_filter(t)
                     && (self.active_split == SplitKind::All
                         || (self.active_folder == FolderKind::Inbox
                             && t.row.split == self.active_split
@@ -950,33 +1191,217 @@ impl MailStore {
                                 .blocked
                                 .contains(&normalize_email(&t.row.sender_email))))
             })
-            .map(|t| (t.sort_ts, t.row.clone()))
+            .map(|t| {
+                let mut row = t.row.clone();
+                row.date_group = date_group_label(row.timestamp_secs, now);
+                (t.row.unread, t.sort_ts, row)
+            })
             .collect();
-        rows.sort_by(|a, b| b.0.cmp(&a.0));
-        self.visible_threads = rows.into_iter().map(|(_, r)| r).collect();
+        match self.sort_mode {
+            SortMode::Newest => rows.sort_by(|a, b| b.1.cmp(&a.1)),
+            SortMode::UnreadFirst => rows.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1))),
+        }
+        self.visible_threads = rows.into_iter().map(|(_, _, r)| r).collect();
+    }
+
+    fn matches_filter(&self, t: &StoredThread) -> bool {
+        match self.filter_mode {
+            FilterMode::All => true,
+            FilterMode::Unread => t.row.unread,
+            FilterMode::Starred => t.row.starred,
+            FilterMode::Attachments => t.row.has_attachments,
+        }
     }
 
     fn refresh_active_detail(&mut self) {
-        let Some(id) = self.selected_thread_id.as_deref() else {
+        let Some(id) = self.selected_thread_id.clone() else {
             self.active_detail = None;
             return;
         };
-        let mut detail = self
-            .all_threads
-            .iter()
-            .find(|t| t.row.id == id)
-            .map(|t| t.detail.clone());
-        if let Some(d) = detail.as_mut()
-            && let Some(t) = self.all_threads.iter().find(|t| t.row.id == id)
-        {
-            d.images_allowed = self.triage.images_allowed(
-                &d.sender_email,
-                d.dmarc,
-                t.is_junk,
+
+        let Some(idx) = self.all_threads.iter().position(|t| t.row.id == id) else {
+            self.active_detail = None;
+            return;
+        };
+
+        // Demo / pre-built threads keep `detail: Some(...)`.
+        if let Some(mut detail) = self.all_threads[idx].detail.clone() {
+            let is_junk = self.all_threads[idx].is_junk;
+            detail.images_allowed = self.triage.images_allowed(
+                &detail.sender_email,
+                detail.dmarc,
+                is_junk,
                 self.prefs.auto_load_images,
             );
+            detail.avatar_path = self.avatar_path_for(&detail.sender_email);
+            for msg in &mut detail.messages {
+                msg.avatar_path = self.avatar_path_for(&msg.sender_email);
+            }
+            self.active_detail = Some(detail);
+            return;
         }
-        self.active_detail = detail;
+
+        // Live mode: lazily build ThreadDetail ONLY for this single open thread.
+        let (acc_num, subject, sender_name, sender_email, dmarc, is_junk, members, collapsed_ov) = {
+            let t = &self.all_threads[idx];
+            (
+                t.account_num,
+                t.row.subject.clone(),
+                t.row.sender_name.clone(),
+                t.row.sender_email.clone(),
+                t.row.dmarc,
+                t.is_junk,
+                t.members.clone(),
+                t.collapsed_overrides.clone(),
+            )
+        };
+
+        let last_idx = members.len().saturating_sub(1);
+        let mut raw_items: Vec<(MessageItem, String)> = Vec::with_capacity(members.len());
+
+        for (i, (fid, path, uid)) in members.iter().enumerate() {
+            // Pull body/check from worker memory or fall back to fast indexed SQLite lookup.
+            let (msg_opt, cached_body, cached_check, atts) = {
+                let Some(w) = self.workers.get(&acc_num) else {
+                    continue;
+                };
+                let msg_opt = w.messages.get(&(*fid, *uid)).cloned();
+                let cached_body = w.bodies.get(&(path.clone(), *uid)).cloned();
+                let cached_check = w.checks.get(&(path.clone(), *uid)).cloned();
+                let atts = w
+                    .attachments
+                    .get(&(path.clone(), *uid))
+                    .cloned()
+                    .unwrap_or_default();
+                (msg_opt, cached_body, cached_check, atts)
+            };
+            let Some(m) = msg_opt else {
+                continue;
+            };
+            let body_str = if let Some(b) = cached_body {
+                b
+            } else if let Some(b) = self
+                .read_cache
+                .as_ref()
+                .and_then(|c| c.load_body(acc_num, path, *uid))
+            {
+                if let Some(w) = self.workers.get_mut(&acc_num) {
+                    w.bodies.insert((path.clone(), *uid), b.clone());
+                }
+                b
+            } else {
+                m.body.clone()
+            };
+            let check = if let Some(c) = cached_check {
+                Some(c)
+            } else if let Some(c) = self
+                .read_cache
+                .as_ref()
+                .and_then(|c| c.load_sender_check(acc_num, path, *uid))
+            {
+                if let Some(w) = self.workers.get_mut(&acc_num) {
+                    w.checks.insert((path.clone(), *uid), c.clone());
+                }
+                Some(c)
+            } else {
+                None
+            };
+            let unsub = check.as_ref().and_then(|c| c.unsubscribe.as_ref());
+            let (html, text, clean_markdown) = if body_str.contains('<') {
+                (
+                    Some(body_str.clone()),
+                    plain_reader_text(&body_str),
+                    clean_markdown_from_html(&body_str),
+                )
+            } else if !body_str.trim().is_empty() {
+                (None, body_str.clone(), body_str)
+            } else {
+                (None, m.preview.clone(), m.preview.clone())
+            };
+            let msg_sender = m.from_addr.clone();
+            let collapsed = collapsed_ov.get(uid).copied().unwrap_or(i != last_idx);
+            let item = MessageItem {
+                uid: m.uid,
+                message_id: m.message_id,
+                sender_name: if m.from_name.is_empty() {
+                    m.from_addr.clone()
+                } else {
+                    m.from_name
+                },
+                sender_email: m.from_addr,
+                to: split_addrs(&m.to),
+                cc: split_addrs(&m.cc),
+                subject: m.subject,
+                date: m.date,
+                html,
+                text,
+                clean_markdown,
+                dmarc: map_trust(check.as_ref().map(|c| c.trust)),
+                is_junk,
+                attachments: atts,
+                unsubscribe_url: unsub
+                    .and_then(|u| u.one_click.clone().or_else(|| u.web.clone())),
+                unsubscribe_mailto: unsub.and_then(|u| u.mailto.clone()),
+                one_click_unsubscribe: unsub.is_some_and(|u| u.one_click.is_some()),
+                collapsed,
+                avatar_path: None,
+            };
+            raw_items.push((item, msg_sender));
+        }
+
+        let mut items: Vec<MessageItem> = Vec::with_capacity(raw_items.len());
+        for (mut item, msg_sender) in raw_items {
+            item.avatar_path = self.avatar_path_for(&msg_sender);
+            items.push(item);
+        }
+
+        // Include any optimistic outgoing reply waiting on Undo Send.
+        if let Some((
+            _,
+            PendingUndo::Send {
+                draft,
+                thread_id,
+                message_uid,
+                ..
+            },
+        )) = &self.pending_undo
+            && *thread_id == id
+            && !items.iter().any(|m| m.uid == *message_uid)
+        {
+            for m in &mut items {
+                m.collapsed = true;
+            }
+            items.push(optimistic_message(draft, *message_uid));
+        }
+
+        let norm_sender = normalize_email(&sender_email);
+        let recent_from_sender: Vec<String> = if norm_sender.is_empty() {
+            Vec::new()
+        } else {
+            self.all_threads
+                .iter()
+                .filter(|t| t.row.id != id && normalize_email(&t.row.sender_email) == norm_sender)
+                .take(4)
+                .map(|t| t.row.subject.clone())
+                .collect()
+        };
+
+        let images_allowed =
+            self.triage
+                .images_allowed(&sender_email, dmarc, is_junk, self.prefs.auto_load_images);
+        let avatar_path = self.avatar_path_for(&sender_email);
+        self.active_detail = Some(ThreadDetail {
+            thread_id: id,
+            subject,
+            sender_name,
+            sender_email: sender_email.clone(),
+            sender_domain: domain_of(&sender_email),
+            dmarc,
+            messages: items,
+            recent_from_sender,
+            images_allowed,
+            avatar_path,
+        });
     }
 
     fn save_triage(&self) {
@@ -986,7 +1411,7 @@ impl MailStore {
     }
 
     fn save_prefs(&self) {
-        if !cfg!(test) {
+        if !cfg!(test) && !self.demo {
             let _ = preferences::save(&self.prefs);
         }
     }
@@ -1103,15 +1528,39 @@ impl MailStore {
 
     pub fn select_folder(&mut self, folder: FolderKind) {
         if !self.demo {
-            let targets: Vec<(u32, u32, String)> = self
+            let targets: Vec<(u32, u32, String, bool)> = self
                 .workers
                 .values()
                 .filter_map(|w| {
-                    w.folder_by_store_kind(&folder)
-                        .map(|f| (w.account_id, f.id, f.path.clone()))
+                    w.folder_by_store_kind(&folder).map(|f| {
+                        let has_cached = w.messages.keys().any(|(fid, _)| *fid == f.id);
+                        (w.account_id, f.id, f.path.clone(), has_cached)
+                    })
                 })
                 .collect();
-            for (acc_id, fid, path) in targets {
+            for (acc_id, fid, path, has_cached) in targets {
+                // Hydrate cached SQLite rows off-thread immediately if not loaded yet.
+                if !has_cached
+                    && let Some(cache_tx) = self.cache_tx.clone()
+                    && let Some(reader) = self
+                        .read_cache
+                        .as_ref()
+                        .and_then(|c| c.read_connection().ok())
+                {
+                    let path_bg = path.clone();
+                    let _ = std::thread::Builder::new()
+                        .name(format!("megamail-folder-{acc_id}"))
+                        .spawn(move || {
+                            let (messages, checks) =
+                                load_cached_folder_slice(&reader, acc_id, &path_bg, fid);
+                            let _ = cache_tx.send(CacheBootstrap::FolderMessages {
+                                account_id: acc_id,
+                                folder_id: fid,
+                                messages,
+                                checks,
+                            });
+                        });
+                }
                 if let Some(w) = self.workers.get(&acc_id) {
                     w.send(MailRequest::LoadMessages {
                         folder_id: fid,
@@ -1127,6 +1576,38 @@ impl MailStore {
         self.recompute_views();
         let next = self.visible_threads.first().map(|t| t.id.clone());
         self.select_thread(next);
+    }
+
+    pub fn filter_mode(&self) -> FilterMode {
+        self.filter_mode
+    }
+
+    pub fn set_filter_mode(&mut self, mode: FilterMode) {
+        if self.filter_mode == mode {
+            return;
+        }
+        self.filter_mode = mode;
+        self.recompute_views();
+        if self
+            .selected_thread_id
+            .as_deref()
+            .is_some_and(|id| !self.visible_threads.iter().any(|t| t.id == id))
+        {
+            let next = self.visible_threads.first().map(|t| t.id.clone());
+            self.select_thread(next);
+        }
+    }
+
+    pub fn sort_mode(&self) -> SortMode {
+        self.sort_mode
+    }
+
+    pub fn set_sort_mode(&mut self, mode: SortMode) {
+        if self.sort_mode == mode {
+            return;
+        }
+        self.sort_mode = mode;
+        self.recompute_views();
     }
 
     pub fn active_split(&self) -> SplitKind {
@@ -1197,27 +1678,57 @@ impl MailStore {
             return;
         };
 
-        // Auto-fetch bodies in live mode as soon as a thread is opened.
+        // Resolve bodies from fast indexed SQLite cache first, then request any remaining over IMAP.
         if !self.demo
-            && let Some(t) = self.all_threads.iter().find(|t| t.row.id == tid)
-            && let Some(w) = self.workers.get(&t.account_num)
-        {
-            let missing: Vec<(u32, u32)> = t
-                .detail
-                .messages
+            && let Some((acc_num, folder_path, member_refs)) = self
+                .all_threads
                 .iter()
-                .filter(|m| !w.bodies.contains_key(&(t.folder_path.clone(), m.uid)))
-                .filter_map(|m| {
-                    w.messages
-                        .values()
-                        .find(|cm| cm.uid == m.uid)
-                        .map(|cm| (cm.id, m.uid))
-                })
-                .collect();
-            if !missing.is_empty() {
+                .find(|t| t.row.id == tid)
+                .map(|t| (t.account_num, t.folder_path.clone(), t.members.clone()))
+        {
+            let mut missing: Vec<(u32, u32)> = Vec::new();
+            for (fid, path, uid) in member_refs {
+                let in_mem = self
+                    .workers
+                    .get(&acc_num)
+                    .is_some_and(|w| w.bodies.contains_key(&(path.clone(), uid)));
+                if !in_mem {
+                    if let Some(body) = self
+                        .read_cache
+                        .as_ref()
+                        .and_then(|c| c.load_body(acc_num, &path, uid))
+                    {
+                        if let Some(w) = self.workers.get_mut(&acc_num) {
+                            w.bodies.insert((path.clone(), uid), body);
+                        }
+                    } else if let Some(msg_id) = self
+                        .workers
+                        .get(&acc_num)
+                        .and_then(|w| w.messages.get(&(fid, uid)).map(|cm| cm.id))
+                    {
+                        missing.push((msg_id, uid));
+                    }
+                }
+                let check_in_mem = self
+                    .workers
+                    .get(&acc_num)
+                    .is_some_and(|w| w.checks.contains_key(&(path.clone(), uid)));
+                if !check_in_mem
+                    && let Some(check) = self
+                        .read_cache
+                        .as_ref()
+                        .and_then(|c| c.load_sender_check(acc_num, &path, uid))
+                    && let Some(w) = self.workers.get_mut(&acc_num)
+                {
+                    w.checks.insert((path, uid), check);
+                }
+            }
+            if !missing.is_empty()
+                && let Some(w) = self.workers.get(&acc_num)
+            {
                 w.send(MailRequest::LoadBodies {
                     items: missing,
-                    path: t.folder_path.clone(),
+                    path: folder_path,
                 });
             }
         }
@@ -1269,10 +1780,20 @@ impl MailStore {
         let Some(tid) = self.selected_thread_id.clone() else {
             return;
         };
-        if let Some(t) = self.all_threads.iter_mut().find(|t| t.row.id == tid)
-            && let Some(msg) = t.detail.messages.get_mut(idx)
-        {
-            msg.collapsed = !msg.collapsed;
+        if let Some(t) = self.all_threads.iter_mut().find(|t| t.row.id == tid) {
+            if let Some(detail) = t.detail.as_mut() {
+                if let Some(msg) = detail.messages.get_mut(idx) {
+                    msg.collapsed = !msg.collapsed;
+                }
+            } else if let Some(&(_, _, uid)) = t.members.get(idx) {
+                let last_idx = t.members.len().saturating_sub(1);
+                let current = t
+                    .collapsed_overrides
+                    .get(&uid)
+                    .copied()
+                    .unwrap_or(idx != last_idx);
+                t.collapsed_overrides.insert(uid, !current);
+            }
         }
         self.refresh_active_detail();
     }
@@ -1297,13 +1818,24 @@ impl MailStore {
         let prev_path = self.all_threads[idx].folder_path.clone();
         let acc_num = self.all_threads[idx].account_num;
         let uids = thread_uids_in_folder(&self.workers, &self.all_threads[idx]);
-        let msg_ids: Vec<String> = self.all_threads[idx]
-            .detail
-            .messages
-            .iter()
-            .filter(|m| !m.message_id.is_empty())
-            .map(|m| m.message_id.clone())
-            .collect();
+        let msg_ids: Vec<String> = if let Some(detail) = &self.all_threads[idx].detail {
+            detail
+                .messages
+                .iter()
+                .filter(|m| !m.message_id.is_empty())
+                .map(|m| m.message_id.clone())
+                .collect()
+        } else if let Some(w) = self.workers.get(&acc_num) {
+            self.all_threads[idx]
+                .members
+                .iter()
+                .filter_map(|(fid, _, uid)| w.messages.get(&(*fid, *uid)))
+                .filter(|m| !m.message_id.is_empty())
+                .map(|m| m.message_id.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         let dest_path = if self.demo {
             dest_kind.label().to_ascii_lowercase()
@@ -1753,10 +2285,20 @@ impl MailStore {
         }
 
         let target_thread_id = draft.in_reply_to.as_deref().and_then(|irt| {
-            self.all_threads
-                .iter()
-                .find(|t| t.detail.messages.iter().any(|m| m.message_id == irt))
-                .map(|t| t.row.id.clone())
+            self.all_threads.iter().find_map(|t| {
+                let matched = if let Some(detail) = &t.detail {
+                    detail.messages.iter().any(|m| m.message_id == irt)
+                } else {
+                    self.workers.get(&t.account_num).is_some_and(|w| {
+                        t.members.iter().any(|(fid, _, uid)| {
+                            w.messages
+                                .get(&(*fid, *uid))
+                                .is_some_and(|m| m.message_id == irt)
+                        })
+                    })
+                };
+                matched.then(|| t.row.id.clone())
+            })
         });
 
         let undo_label = match draft.send_later {
@@ -1788,11 +2330,15 @@ impl MailStore {
             let previous_count = t.row.message_count;
 
             let out_item = optimistic_message(&draft, msg_uid);
-            for m in &mut t.detail.messages {
-                m.collapsed = true;
+            if let Some(detail) = t.detail.as_mut() {
+                for m in &mut detail.messages {
+                    m.collapsed = true;
+                }
+                detail.messages.push(out_item);
+                t.row.message_count = detail.messages.len();
+            } else {
+                t.row.message_count = t.members.len() + 1;
             }
-            t.detail.messages.push(out_item);
-            t.row.message_count = t.detail.messages.len();
             t.row.snippet = snippet_of(&draft.body);
             t.row.needs_reply = false;
             t.row.timestamp = match draft.send_later {
@@ -1855,6 +2401,9 @@ impl MailStore {
                 dmarc: DmarcStatus::Pass,
                 snoozed_until: None,
                 needs_reply: false,
+                avatar_path: None,
+                date_group: date_group_label(now, now),
+                timestamp_secs: now,
             };
             let detail = ThreadDetail {
                 thread_id: new_tid.clone(),
@@ -1866,12 +2415,15 @@ impl MailStore {
                 messages: vec![out_item],
                 recent_from_sender: Vec::new(),
                 images_allowed: true,
+                avatar_path: None,
             };
             self.all_threads.insert(
                 0,
                 StoredThread {
                     row,
-                    detail,
+                    detail: Some(detail),
+                    members: Vec::new(),
+                    collapsed_overrides: HashMap::new(),
                     folder_kind: FolderKind::Sent,
                     sort_ts: now,
                     has_list_hint: false,
@@ -1921,9 +2473,11 @@ impl MailStore {
                     self.all_threads.retain(|t| t.row.id != thread_id);
                 } else if let Some(t) = self.all_threads.iter_mut().find(|t| t.row.id == thread_id)
                 {
-                    t.detail.messages.retain(|m| m.uid != message_uid);
-                    if let Some(last) = t.detail.messages.last_mut() {
-                        last.collapsed = false;
+                    if let Some(detail) = t.detail.as_mut() {
+                        detail.messages.retain(|m| m.uid != message_uid);
+                        if let Some(last) = detail.messages.last_mut() {
+                            last.collapsed = false;
+                        }
                     }
                     t.row.snippet = previous_snippet;
                     t.row.needs_reply = previous_needs_reply;
@@ -2477,6 +3031,24 @@ fn snippet_of(body: &str) -> String {
     out
 }
 
+fn load_cached_folder_slice(
+    cache: &Cache,
+    account_id: u32,
+    folder_path: &str,
+    folder_id: u32,
+) -> (Vec<CoreMessage>, HashMap<(String, u32), SenderCheck>) {
+    let mut messages = cache.load_messages(account_id, folder_path, folder_id);
+    messages.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+    messages.truncate(INITIAL_CACHE_LIMIT);
+    let mut checks = HashMap::new();
+    for m in &messages {
+        if let Some(check) = cache.load_sender_check(account_id, folder_path, m.uid) {
+            checks.insert((folder_path.to_owned(), m.uid), check);
+        }
+    }
+    (messages, checks)
+}
+
 fn thread_uids_in_folder(workers: &HashMap<u32, WorkerHandle>, t: &StoredThread) -> Vec<u32> {
     let mut uids = Vec::new();
     if let Some(w) = workers.get(&t.account_num) {
@@ -2485,17 +3057,25 @@ fn thread_uids_in_folder(workers: &HashMap<u32, WorkerHandle>, t: &StoredThread)
             .iter()
             .find(|f| f.path == t.folder_path)
             .map(|f| f.id);
-        for m in &t.detail.messages {
-            let in_folder = match target_fid {
-                Some(fid) => w.messages.contains_key(&(fid, m.uid)),
-                None => false,
-            };
-            if in_folder && !uids.contains(&m.uid) {
-                uids.push(m.uid);
+        if let Some(detail) = &t.detail {
+            for m in &detail.messages {
+                let in_folder = match target_fid {
+                    Some(fid) => w.messages.contains_key(&(fid, m.uid)),
+                    None => false,
+                };
+                if in_folder && !uids.contains(&m.uid) {
+                    uids.push(m.uid);
+                }
+            }
+        } else {
+            for (fid, _, uid) in &t.members {
+                if Some(*fid) == target_fid && !uids.contains(uid) {
+                    uids.push(*uid);
+                }
             }
         }
-    } else {
-        for m in &t.detail.messages {
+    } else if let Some(detail) = &t.detail {
+        for m in &detail.messages {
             if !uids.contains(&m.uid) {
                 uids.push(m.uid);
             }
@@ -2523,6 +3103,7 @@ fn optimistic_message(draft: &ComposeDraft, uid: u32) -> MessageItem {
         date,
         html: None,
         text: draft.body.clone(),
+        clean_markdown: draft.body.clone(),
         dmarc: DmarcStatus::Pass,
         is_junk: false,
         attachments: Vec::new(),
@@ -2530,6 +3111,7 @@ fn optimistic_message(draft: &ComposeDraft, uid: u32) -> MessageItem {
         unsubscribe_mailto: None,
         one_click_unsubscribe: false,
         collapsed: false,
+        avatar_path: None,
     }
 }
 
@@ -2687,5 +3269,50 @@ mod tests {
         let email = detail.sender_email.clone();
         store.allow_images_for_sender(&email);
         assert!(store.active_detail().unwrap().images_allowed);
+    }
+
+    #[test]
+    fn filter_sort_and_date_groups() {
+        let mut store = MailStore::new(true);
+        assert_eq!(store.filter_mode(), FilterMode::All);
+        assert_eq!(store.sort_mode(), SortMode::Newest);
+
+        // Date groups span Today, Yesterday, This Week, and Earlier in demo mode.
+        let groups: HashSet<String> = store
+            .visible_threads()
+            .iter()
+            .map(|t| t.date_group.clone())
+            .collect();
+        assert!(groups.contains("Today"));
+        assert!(groups.contains("Yesterday"));
+        assert!(groups.contains("This Week"));
+        assert!(groups.contains("Earlier"));
+
+        // Filter: Unread
+        store.set_filter_mode(FilterMode::Unread);
+        assert!(!store.visible_threads().is_empty());
+        assert!(store.visible_threads().iter().all(|t| t.unread));
+
+        // Filter: Starred
+        store.set_filter_mode(FilterMode::Starred);
+        assert!(!store.visible_threads().is_empty());
+        assert!(store.visible_threads().iter().all(|t| t.starred));
+
+        // Filter: Attachments
+        store.set_filter_mode(FilterMode::Attachments);
+        assert!(!store.visible_threads().is_empty());
+        assert!(store.visible_threads().iter().all(|t| t.has_attachments));
+
+        // Sort: UnreadFirst puts all unread rows ahead of read rows.
+        store.set_filter_mode(FilterMode::All);
+        store.set_sort_mode(SortMode::UnreadFirst);
+        let mut seen_read = false;
+        for row in store.visible_threads() {
+            if !row.unread {
+                seen_read = true;
+            } else {
+                assert!(!seen_read, "unread thread appeared after a read thread");
+            }
+        }
     }
 }

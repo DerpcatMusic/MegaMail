@@ -11,6 +11,7 @@ use gpui_kit::{
 use crate::store::{ComposeDraft, SendLaterPreset};
 use crate::ui::atoms::{action_btn, container_card, hairline_h};
 use crate::ui::icons;
+use crate::ui::motion;
 use crate::ui::tokens::{
     ButtonTone, RADIUS_MD, RADIUS_PILL, S2Tokens, SP_6, SP_8, SP_12, SP_16, SurfaceLayer,
     TYPE_BODY_S, TYPE_DETAIL, TYPE_TITLE_M, WEIGHT_BOLD, WEIGHT_MEDIUM,
@@ -39,6 +40,7 @@ pub struct ComposerView {
     remind_if_no_reply: bool,
     error_message: Option<String>,
     override_dark: Option<bool>,
+    reduced_motion: bool,
 }
 
 impl EventEmitter<ComposerEvent> for ComposerView {}
@@ -47,6 +49,7 @@ impl ComposerView {
     pub fn new(
         draft: ComposeDraft,
         override_dark: Option<bool>,
+        reduced_motion: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -107,6 +110,7 @@ impl ComposerView {
             remind_if_no_reply: draft.remind_if_no_reply,
             error_message: None,
             override_dark,
+            reduced_motion,
         }
     }
 
@@ -193,6 +197,8 @@ impl Render for ComposerView {
             "New Message"
         };
 
+        let reduced = motion::prefers_reduced(self.reduced_motion, cx);
+
         div()
             .id("composer-backdrop")
             .absolute()
@@ -204,7 +210,7 @@ impl Render for ComposerView {
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_click(cx.listener(|_, _, _, cx| cx.emit(ComposerEvent::Discard)))
-            .child(
+            .child(motion::reveal_modal(
                 container_card(&tokens, SurfaceLayer::Elevated)
                     .id("composer-modal")
                     .w(px(680.0))
@@ -498,6 +504,8 @@ impl Render for ComposerView {
                                 )
                             }),
                     ),
-            )
+                "composer-modal-reveal",
+                reduced,
+            ))
     }
 }

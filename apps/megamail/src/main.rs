@@ -97,7 +97,7 @@ fn main() {
         let window_options = WindowOptions {
             window_bounds: Some(WindowBounds::centered(
                 None,
-                size(px(1360.0), px(860.0)),
+                size(px(1280.0), px(820.0)),
                 cx,
             )),
             ..Default::default()

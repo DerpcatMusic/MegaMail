@@ -1,10 +1,15 @@
 //! Adobe Spectrum 2 atomic UI primitives built on GPUI Kit.
 
-use gpui_kit::component::IconName;
+use std::path::Path;
+
+use gpui_kit::component::avatar::Avatar;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::kbd::Kbd;
+use gpui_kit::component::{IconName, Sizable as _, Size};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, Div, ElementId, InteractiveElement as _, ParentElement as _, Stateful,
-    StatefulInteractiveElement as _, Styled as _, Window, div, hsla, px,
+    App, Div, ElementId, ImageSource, InteractiveElement as _, IntoElement, ParentElement as _,
+    Stateful, StatefulInteractiveElement as _, Styled as _, Window, div, hsla, px,
 };
 
 use crate::ui::icons::icon as render_icon;
@@ -50,11 +55,6 @@ pub fn container_card(tokens: &S2Tokens, layer: SurfaceLayer) -> Div {
 /// 1px horizontal Spectrum hairline divider.
 pub fn hairline_h(tokens: &S2Tokens) -> Div {
     div().w_full().h(px(1.0)).bg(tokens.border).flex_shrink_0()
-}
-
-/// 1px vertical Spectrum hairline divider.
-pub fn hairline_v(tokens: &S2Tokens) -> Div {
-    div().h_full().w(px(1.0)).bg(tokens.border).flex_shrink_0()
 }
 
 /// Spectrum 2 action button enforcing neutral-by-default attention hierarchy.
@@ -151,6 +151,33 @@ pub fn action_btn(
         })
 }
 
+/// Idiomatic GPUI Kit 1.1 button mapped to Spectrum 2 attention hierarchy.
+///
+/// Returns [`Button`] directly so callers can chain `.dropdown_caret(true)`,
+/// `.dropdown_menu(...)`, `.selected(...)`, `.on_click(...)`, `.xsmall()`, etc.
+pub fn kit_btn(
+    id: impl Into<ElementId>,
+    tone: ButtonTone,
+    icon: Option<IconName>,
+    label: Option<&str>,
+    tooltip: Option<&str>,
+) -> Button {
+    let base = Button::new(id);
+    let styled = match tone {
+        ButtonTone::Quiet => base.ghost(),
+        ButtonTone::Secondary => base.outline(),
+        ButtonTone::Primary => base.outline(),
+        ButtonTone::Accent => base.primary(),
+        ButtonTone::Negative => base.danger(),
+    };
+    styled
+        .small()
+        .compact()
+        .when_some(icon, |b, ic| b.icon(ic))
+        .when_some(label, |b, text| b.label(text.to_owned()))
+        .when_some(tooltip, |b, tip| b.tooltip(tip.to_owned()))
+}
+
 /// Side navigation rail item with neutral selected state and optional collapsed mode.
 #[allow(clippy::too_many_arguments)]
 pub fn nav_item(
@@ -217,106 +244,67 @@ pub fn nav_item(
         })
 }
 
-/// Compact split-inbox tab with a 2px high-contrast neutral indicator bar when selected.
-pub fn split_tab(
-    id: impl Into<ElementId>,
+/// Idiomatic GPUI Kit 1.1 circular avatar supporting real cached PFP/brand PNGs
+/// with automatic initials fallback and a subtle 1px neutral border.
+pub fn sender_avatar(
     tokens: &S2Tokens,
-    label: &str,
-    count: usize,
-    selected: bool,
-    on_click: impl Fn(&mut Window, &mut App) + 'static,
-) -> Stateful<Div> {
-    let clear = hsla(0.0, 0.0, 0.0, 0.0);
-    let fg = if selected {
-        tokens.text_primary
+    name: &str,
+    email: &str,
+    avatar_path: Option<&Path>,
+    size_px: f32,
+) -> impl IntoElement {
+    let display_name = if !name.trim().is_empty() {
+        name.trim()
+    } else if !email.trim().is_empty() {
+        email.trim()
     } else {
-        tokens.text_muted
+        "?"
     };
-    let bar = if selected { tokens.gray_800 } else { clear };
-    let hover_bg = tokens.hover_bg;
 
-    div()
-        .id(id)
-        .h(px(34.0))
-        .px(px(SP_8))
-        .flex()
-        .flex_col()
-        .justify_between()
-        .cursor_pointer()
-        .rounded_t(px(RADIUS_SM))
-        .hover(move |s| s.bg(hover_bg))
-        .child(
-            div()
-                .flex_1()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(SP_6))
-                .text_size(px(TYPE_BODY_S))
-                .font_weight(if selected { WEIGHT_BOLD } else { WEIGHT_MEDIUM })
-                .text_color(fg)
-                .child(label.to_owned())
-                .when(count > 0, |el| {
-                    el.child(
-                        div()
-                            .px(px(SP_4))
-                            .rounded(px(RADIUS_PILL))
-                            .bg(tokens.gray_100)
-                            .text_size(px(TYPE_DETAIL))
-                            .font_weight(WEIGHT_MEDIUM)
-                            .text_color(tokens.text_secondary)
-                            .child(count.to_string()),
-                    )
-                }),
-        )
-        .child(div().w_full().h(px(2.0)).bg(bar))
-        .on_click(move |_ev, window, cx| {
-            cx.stop_propagation();
-            on_click(window, cx);
+    Avatar::new()
+        .with_size(Size::Size(px(size_px)))
+        .name(display_name.to_owned())
+        .bg(tokens.gray_100)
+        .border_color(tokens.border)
+        .when_some(avatar_path, |av, path| {
+            av.src(ImageSource::from(path.to_path_buf()))
         })
 }
 
-/// Deterministic circular sender initials avatar anchored to Spectrum's soft/neutral scale.
-pub fn sender_avatar(tokens: &S2Tokens, name: &str, email: &str, size_px: f32) -> Div {
-    let source = if !name.trim().is_empty() {
-        name.trim()
-    } else {
-        email.trim()
-    };
-    let mut initials = String::new();
-    for word in source.split_whitespace().take(2) {
-        if let Some(ch) = word.chars().next() {
-            initials.extend(ch.to_uppercase());
-        }
-    }
-    if initials.is_empty() {
-        initials.push('?');
-    }
-    let hash = email.bytes().fold(0u32, |acc, b| {
-        acc.wrapping_mul(31).wrapping_add(u32::from(b))
-    });
-    let (bg, fg) = match hash % 4 {
-        0 => (tokens.accent_soft, tokens.informative),
-        1 => (tokens.positive_soft, tokens.positive),
-        2 => (tokens.notice_soft, tokens.notice),
-        _ => (tokens.gray_100, tokens.text_primary),
-    };
-
+/// Spectrum 2 inbox date section header (`Today`, `Yesterday`, `This Week`, `Earlier`).
+pub fn date_group_header(tokens: &S2Tokens, label: &str, count: usize) -> Div {
     div()
-        .w(px(size_px))
-        .h(px(size_px))
-        .flex_shrink_0()
-        .rounded(px(RADIUS_PILL))
-        .bg(bg)
-        .border_1()
+        .w_full()
+        .h(px(28.0))
+        .px(px(SP_12))
+        .bg(tokens.surface(SurfaceLayer::Layer1))
+        .border_b_1()
         .border_color(tokens.border)
         .flex()
+        .flex_row()
         .items_center()
-        .justify_center()
-        .text_size(px((size_px * 0.38).round().max(10.0)))
-        .font_weight(WEIGHT_BOLD)
-        .text_color(fg)
-        .child(initials)
+        .justify_between()
+        .flex_shrink_0()
+        .child(
+            div()
+                .text_size(px(TYPE_DETAIL))
+                .font_weight(WEIGHT_BOLD)
+                .text_color(tokens.text_muted)
+                .child(label.to_uppercase()),
+        )
+        .when(count > 0, |el| {
+            el.child(
+                div()
+                    .px(px(SP_6))
+                    .py(px(1.0))
+                    .rounded(px(RADIUS_PILL))
+                    .bg(tokens.gray_100)
+                    .text_size(px(TYPE_DETAIL))
+                    .font_weight(WEIGHT_MEDIUM)
+                    .text_color(tokens.text_secondary)
+                    .child(count.to_string()),
+            )
+        })
 }
 
 /// Semantic sender-trust pill badge using Spectrum 2 status tokens.
@@ -375,20 +363,20 @@ pub fn status_dot(tokens: &S2Tokens, unread: bool) -> Div {
         .when(unread, |el| el.bg(tokens.accent))
 }
 
-/// Compact inline keyboard shortcut chip.
+/// Compact inline keyboard shortcut chip backed by GPUI Kit `Kbd`.
 pub fn kbd_hint(tokens: &S2Tokens, keys: &str) -> Div {
-    div()
-        .px(px(SP_4))
-        .py(px(1.0))
-        .rounded(px(RADIUS_SM))
-        .bg(tokens.gray_100)
-        .border_1()
-        .border_color(tokens.border)
-        .text_size(px(TYPE_DETAIL))
-        .font_weight(WEIGHT_MEDIUM)
-        .text_color(tokens.text_secondary)
-        .flex_shrink_0()
-        .child(keys.to_owned())
+    div().flex_shrink_0().child(
+        Kbd::label(keys.to_owned())
+            .px(px(SP_4))
+            .py(px(1.0))
+            .rounded(px(RADIUS_SM))
+            .bg(tokens.gray_100)
+            .border_1()
+            .border_color(tokens.border)
+            .text_size(px(TYPE_DETAIL))
+            .font_weight(WEIGHT_MEDIUM)
+            .text_color(tokens.text_secondary),
+    )
 }
 
 /// Subtle uppercase section label for navigation and settings groups.

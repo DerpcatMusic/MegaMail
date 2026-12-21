@@ -217,3 +217,23 @@ pub fn sort_asc() -> IconName {
 pub fn sort_desc() -> IconName {
     IconName::SortDescending
 }
+#[inline]
+pub fn filter() -> IconName {
+    IconName::Settings2
+}
+#[inline]
+pub fn sort() -> IconName {
+    IconName::ChevronsUpDown
+}
+#[inline]
+pub fn sliders() -> IconName {
+    IconName::Settings2
+}
+#[inline]
+pub fn layout() -> IconName {
+    IconName::LayoutDashboard
+}
+#[inline]
+pub fn sparkles() -> IconName {
+    IconName::Asterisk
+}

@@ -481,7 +481,30 @@ pub fn open_external_url(url: &str) -> Result<(), String> {
         .map_err(|e| format!("Could not open browser: {e}"))
 }
 
-/// Convert HTML mail to readable plain text (used by Text/Clean modes and MCP).
+/// Bucket label for date-grouped thread lists (`Today`, `Yesterday`, `This Week`, `Earlier`).
+pub fn date_group_label(ts: i64, now: i64) -> String {
+    if ts <= 0 {
+        return "Earlier".to_owned();
+    }
+    let (Some(msg_dt), Some(now_dt)) = (
+        Local.timestamp_opt(ts, 0).single(),
+        Local.timestamp_opt(now, 0).single(),
+    ) else {
+        return "Earlier".to_owned();
+    };
+    let days = (now_dt.date_naive() - msg_dt.date_naive()).num_days();
+    if days <= 0 {
+        "Today".to_owned()
+    } else if days == 1 {
+        "Yesterday".to_owned()
+    } else if days < 7 {
+        "This Week".to_owned()
+    } else {
+        "Earlier".to_owned()
+    }
+}
+
+/// Convert HTML mail to readable plain text with link URLs (used by MCP).
 pub fn readable_text(html: &str) -> String {
     if !html.contains('<') {
         return html.trim().to_owned();
@@ -493,19 +516,292 @@ pub fn readable_text(html: &str) -> String {
         .allow_width_overflow()
         .link_footnotes(true)
         .string_from_read(html.as_bytes(), 400)
-        .map(|text| {
-            let mut out = String::with_capacity(text.len());
-            let mut blank = 0;
-            for line in text.lines().map(str::trim_end) {
-                blank = if line.is_empty() { blank + 1 } else { 0 };
-                if blank <= 1 {
-                    out.push_str(line);
-                    out.push('\n');
-                }
-            }
-            out.trim().to_owned()
-        })
+        .map(|text| collapse_blank_lines(&text))
         .unwrap_or_else(|_| html.trim().to_owned())
+}
+
+/// Convert HTML mail to clean human-readable plain text for Text mode
+/// (strips hidden preheaders/styles and suppresses `[1]` link footnote clutter).
+pub fn plain_reader_text(html: &str) -> String {
+    if !html.contains('<') {
+        return collapse_blank_lines(html);
+    }
+    let cleaned = strip_html_noise(html);
+    if !cleaned.contains('<') {
+        return collapse_blank_lines(&cleaned);
+    }
+    html2text::config::plain_no_decorate()
+        .use_doc_css()
+        .no_table_borders()
+        .no_link_wrapping()
+        .allow_width_overflow()
+        .link_footnotes(false)
+        .string_from_read(cleaned.as_bytes(), 400)
+        .map(|text| {
+            let tidy = text.replace("[ [", "[").replace("] ]", "]");
+            collapse_blank_lines(&tidy)
+        })
+        .unwrap_or_else(|_| collapse_blank_lines(&cleaned))
+}
+
+/// Convert HTML mail into crisp, readable Markdown for Clean mode:
+/// strips `<head>`, `<style>`, `<script>`, comments, and hidden preheader blocks,
+/// keeps headings/lists/bold/italic/inline links without `[1]` reference footnotes,
+/// and drops excessively long tracking redirect URLs (> 180 chars).
+pub fn clean_markdown_from_html(html: &str) -> String {
+    if !html.contains('<') {
+        return collapse_blank_lines(html);
+    }
+    let cleaned = strip_html_noise(html);
+    if !cleaned.contains('<') {
+        return collapse_blank_lines(&cleaned);
+    }
+    let rendered = html2text::config::rich()
+        .use_doc_css()
+        .no_table_borders()
+        .no_link_wrapping()
+        .allow_width_overflow()
+        .link_footnotes(false)
+        .coloured(cleaned.as_bytes(), 400, |tags, text| {
+            format_markdown_span(tags, text)
+        })
+        .unwrap_or_else(|_| readable_text(&cleaned));
+    clean_markdown_lines(&rendered)
+}
+
+fn format_markdown_span(tags: &[html2text::render::RichAnnotation], raw: &str) -> String {
+    use html2text::render::RichAnnotation;
+    if raw.is_empty() {
+        return String::new();
+    }
+    if tags.iter().any(|t| matches!(t, RichAnnotation::Image(_))) {
+        let trimmed = raw.trim();
+        // Drop empty/pixel/boilerplate image alt text in Clean reader mode.
+        if trimmed.is_empty() || trimmed.len() <= 2 {
+            return String::new();
+        }
+    }
+    let link = tags.iter().find_map(|t| match t {
+        RichAnnotation::Link(url) => Some(url.as_str()),
+        _ => None,
+    });
+    let is_code = tags.iter().any(|t| matches!(t, RichAnnotation::Code));
+    let is_strong = tags.iter().any(|t| matches!(t, RichAnnotation::Strong));
+    let is_em = tags.iter().any(|t| matches!(t, RichAnnotation::Emphasis));
+    let is_strike = tags.iter().any(|t| matches!(t, RichAnnotation::Strikeout));
+
+    let lead_ws_len = raw.len() - raw.trim_start().len();
+    let trail_ws_len = raw.len() - raw.trim_end().len();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return raw.to_owned();
+    }
+    let lead = &raw[..lead_ws_len];
+    let trail = &raw[raw.len() - trail_ws_len..];
+
+    let mut out = trimmed.to_owned();
+    if is_code {
+        out = format!("`{out}`");
+    } else if is_strong {
+        out = format!("**{out}**");
+    } else if is_em {
+        out = format!("*{out}*");
+    } else if is_strike {
+        out = format!("~~{out}~~");
+    }
+
+    if let Some(url) = link {
+        let url = url.trim();
+        let usable_url = url.len() <= 180
+            && (url.starts_with("https://")
+                || url.starts_with("http://")
+                || url.starts_with("mailto:"));
+        if usable_url && trimmed != url && !trimmed.contains("](") {
+            out = format!("[{out}]({url})");
+        }
+    }
+
+    format!("{lead}{out}{trail}")
+}
+
+fn strip_html_noise(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let bytes = html.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            // HTML comments <!-- ... -->
+            if html[i..].starts_with("<!--") {
+                if let Some(end) = html[i + 4..].find("-->") {
+                    i += 4 + end + 3;
+                    continue;
+                }
+                break;
+            }
+            if let Some(tag_end_rel) = html[i..].find('>') {
+                let tag_end = i + tag_end_rel;
+                let tag_inner = html[i + 1..tag_end].trim();
+                let is_closing = tag_inner.starts_with('/');
+                let is_self_closing = tag_inner.ends_with('/');
+                let tag_name = tag_inner
+                    .trim_start_matches('/')
+                    .split(|c: char| c.is_ascii_whitespace() || c == '/')
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+
+                if !is_closing
+                    && matches!(
+                        tag_name.as_str(),
+                        "head" | "style" | "script" | "noscript" | "svg"
+                    )
+                {
+                    if !is_self_closing {
+                        i = skip_until_close_tag(html, tag_end + 1, &tag_name);
+                    } else {
+                        i = tag_end + 1;
+                    }
+                    continue;
+                }
+
+                // Skip hidden preheader elements (display:none, visibility:hidden, mso-hide:all).
+                if !is_closing
+                    && !is_self_closing
+                    && matches!(tag_name.as_str(), "div" | "span" | "p" | "td" | "table")
+                    && is_hidden_inline_style(tag_inner)
+                {
+                    i = skip_until_close_tag(html, tag_end + 1, &tag_name);
+                    continue;
+                }
+
+                out.push_str(&html[i..=tag_end]);
+                i = tag_end + 1;
+                continue;
+            }
+        }
+        let ch = html[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_hidden_inline_style(tag_inner: &str) -> bool {
+    let lower = tag_inner.to_ascii_lowercase();
+    let compact: String = lower.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    compact.contains("display:none")
+        || compact.contains("visibility:hidden")
+        || compact.contains("mso-hide:all")
+        || compact.contains("max-height:0;")
+        || compact.contains("max-height:0px")
+}
+
+fn skip_until_close_tag(html: &str, mut i: usize, target: &str) -> usize {
+    let lower = html.to_ascii_lowercase();
+    let open_prefix = format!("<{target}");
+    let close_prefix = format!("</{target}");
+    let mut depth = 1usize;
+
+    while i < lower.len() && depth > 0 {
+        let next_lt = match lower[i..].find('<') {
+            Some(rel) => i + rel,
+            None => return html.len(),
+        };
+        let rest = &lower[next_lt..];
+        if rest.starts_with(&close_prefix) {
+            let after = rest.as_bytes().get(close_prefix.len()).copied();
+            if matches!(after, Some(b'>' | b' ' | b'\t' | b'\n' | b'\r')) {
+                depth = depth.saturating_sub(1);
+                if let Some(gt) = rest.find('>') {
+                    i = next_lt + gt + 1;
+                    continue;
+                }
+                return html.len();
+            }
+        } else if rest.starts_with(&open_prefix) {
+            let after = rest.as_bytes().get(open_prefix.len()).copied();
+            if matches!(after, Some(b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/'))
+                && let Some(gt) = rest.find('>')
+            {
+                let self_close = rest[..gt].trim_end().ends_with('/');
+                if !self_close {
+                    depth += 1;
+                }
+                i = next_lt + gt + 1;
+                continue;
+            }
+        }
+        i = next_lt + 1;
+    }
+    i
+}
+
+fn collapse_blank_lines(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut blank = 0;
+    for line in text.lines().map(str::trim_end) {
+        blank = if line.is_empty() { blank + 1 } else { 0 };
+        if blank <= 1 {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out.trim().to_owned()
+}
+
+fn is_zero_width_only(line: &str) -> bool {
+    line.chars().all(|c| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{200e}' | '\u{200f}' | '\u{feff}' | '\u{034f}'
+            )
+    })
+}
+
+fn is_footnote_def_line(trimmed: &str) -> bool {
+    let Some(rest) = trimmed.strip_prefix('[') else {
+        return false;
+    };
+    let Some((num, after)) = rest.split_once("]:") else {
+        return false;
+    };
+    !num.is_empty()
+        && num.chars().all(|c| c.is_ascii_digit())
+        && (after.trim().starts_with("http://")
+            || after.trim().starts_with("https://")
+            || after.trim().starts_with("mailto:"))
+}
+
+fn clean_markdown_lines(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut blank = 0;
+    for raw in text.lines() {
+        let line = raw.trim_end();
+        if is_zero_width_only(line) {
+            blank += 1;
+            if blank <= 1 && !out.is_empty() {
+                out.push('\n');
+            }
+            continue;
+        }
+        let trimmed = line.trim_start();
+        if is_footnote_def_line(trimmed) {
+            continue;
+        }
+        // Normalize html2text `* item` bullets to `- item` for consistent Markdown rendering.
+        let normalized = if let Some(rest) = trimmed.strip_prefix("* ") {
+            let indent = &line[..line.len() - trimmed.len()];
+            format!("{indent}- {rest}")
+        } else {
+            line.to_owned()
+        };
+        blank = 0;
+        out.push_str(&normalized);
+        out.push('\n');
+    }
+    out.trim().to_owned()
 }
 
 /// App-password provider metadata: `(provider_name, help_url, blocked_reason)`.
@@ -714,5 +1010,47 @@ mod tests {
         assert!(loaded.trusted_images.contains("shop@example.com"));
         assert_eq!(loaded.snoozed.get("thread-9"), Some(&1_900_000_000));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn date_group_buckets() {
+        let now = Local
+            .with_ymd_and_hms(2026, 12, 21, 15, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp();
+        assert_eq!(date_group_label(now - 60, now), "Today");
+        assert_eq!(date_group_label(now - 24 * 3600, now), "Yesterday");
+        assert_eq!(date_group_label(now - 3 * 86_400, now), "This Week");
+        assert_eq!(date_group_label(now - 8 * 86_400, now), "Earlier");
+        assert_eq!(date_group_label(0, now), "Earlier");
+    }
+
+    #[test]
+    fn clean_markdown_strips_noise_and_keeps_links() {
+        let tracking = format!("https://track.example.com/{}", "a".repeat(220));
+        let html = format!(
+            "<html><head><style>body{{color:red}}</style></head><body>\
+             <div style=\"display:none\">hidden preheader</div>\
+             <script>alert(1)</script>\
+             <h2>Hello World</h2>\
+             <p>Read <strong>important</strong> <a href=\"https://example.com/post\">notes</a> \
+             or <a href=\"{tracking}\">click here</a>.</p>\
+             <ul><li>First item</li><li>Second item</li></ul>\
+             </body></html>"
+        );
+        let md = clean_markdown_from_html(&html);
+        assert!(md.contains("Hello World"), "md was: {md}");
+        assert!(md.contains("**important**"), "md was: {md}");
+        assert!(
+            md.contains("[notes](https://example.com/post)"),
+            "md was: {md}"
+        );
+        assert!(md.contains("click here"), "md was: {md}");
+        assert!(!md.contains(&tracking), "tracking URL leaked: {md}");
+        assert!(!md.contains("hidden preheader"), "preheader leaked: {md}");
+        assert!(!md.contains("color:red"), "style leaked: {md}");
+        assert!(!md.contains("alert(1)"), "script leaked: {md}");
+        assert!(md.contains("- First item"), "md was: {md}");
     }
 }

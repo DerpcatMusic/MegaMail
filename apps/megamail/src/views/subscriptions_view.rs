@@ -232,6 +232,7 @@ impl Render for SubscriptionsView {
                             &tokens,
                             &item.sender_name,
                             &item.sender_email,
+                            None,
                             30.0,
                         ))
                         .child(

@@ -14,15 +14,22 @@ use gpui_kit::{
 use gpui_webview::WebView;
 
 use crate::store::ReaderMode;
-use crate::ui::tokens::{RADIUS_MD, S2Tokens, SP_12, SP_16, SurfaceLayer, TYPE_BODY, TYPE_BODY_S};
+use crate::ui::tokens::{RADIUS_MD, S2Tokens, SP_16, SurfaceLayer, TYPE_BODY, TYPE_BODY_S};
 use crate::views::open_external_url;
 
-/// Reusable retained email-body view hosting an optional native `WebView`.
+/// Reusable retained email-body view hosting a lazily created native `WebView`.
+///
+/// The native GTK3/X11 child window is **never** constructed during `HtmlPane::new()`,
+/// preventing an unpositioned WebView from covering the application window and locking
+/// out pointer/keyboard input. It is created lazily only when `ReaderMode::Original` is
+/// active with HTML content and no modal, popover, or dropdown overlay is open, and is
+/// hidden immediately whenever any of those preconditions cease to hold.
 pub struct HtmlPane {
     webview: Option<Entity<WebView>>,
     webview_failed: bool,
     html_raw: Option<String>,
     text_body: String,
+    clean_markdown: String,
     mode: ReaderMode,
     images_allowed: bool,
     dark_mode: bool,
@@ -32,22 +39,13 @@ pub struct HtmlPane {
 }
 
 impl HtmlPane {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let (webview, webview_failed) = match Self::try_build_webview(window, cx) {
-            Ok(wv) => (Some(wv), false),
-            Err(err) => {
-                tracing::warn!(
-                    "gpui-webview unavailable, falling back to native TextView: {err}"
-                );
-                (None, true)
-            }
-        };
-
+    pub fn new() -> Self {
         Self {
-            webview,
-            webview_failed,
+            webview: None,
+            webview_failed: false,
             html_raw: None,
             text_body: String::new(),
+            clean_markdown: String::new(),
             mode: ReaderMode::Original,
             images_allowed: true,
             dark_mode: false,
@@ -62,6 +60,7 @@ impl HtmlPane {
         cx: &mut Context<Self>,
     ) -> Result<Entity<WebView>, wry::Error> {
         let builder = wry::WebViewBuilder::new()
+            .with_visible(false)
             .with_navigation_handler(|url| {
                 if url == "about:blank" || url.starts_with("data:") {
                     return true;
@@ -74,16 +73,42 @@ impl HtmlPane {
                 wry::NewWindowResponse::Deny
             });
 
-        let wv = WebView::build(builder, window, cx)?;
+        let mut wv = WebView::build(builder, window, cx)?;
+        // Immediately hide before layout so the native X11/GTK3 surface can never
+        // flash full-window or intercept clicks prior to `WebViewElement::prepaint`.
+        wv.hide();
         Ok(cx.new(|_| wv))
     }
 
-    /// Update the message body, reader mode, image trust, and theme.
+    /// Lazily construct the native `WebView` only when `Original` HTML rendering is
+    /// actively needed and no overlay or dropdown is open.
+    fn ensure_webview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.webview.is_some() || self.webview_failed || !self.wants_webview() {
+            return;
+        }
+        match Self::try_build_webview(window, cx) {
+            Ok(wv) => {
+                self.webview = Some(wv);
+                self.last_loaded_key = 0;
+                self.last_theme_dark = None;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "gpui-webview unavailable, falling back to native TextView: {err}"
+                );
+                self.webview_failed = true;
+            }
+        }
+    }
+
+    /// Update the message body, clean markdown, reader mode, image trust, and theme.
     /// Reloads the native WebView only when the effective document actually changes.
+    #[allow(clippy::too_many_arguments)]
     pub fn set_content(
         &mut self,
         html: Option<String>,
         text: String,
+        clean_markdown: String,
         mode: ReaderMode,
         images_allowed: bool,
         dark_mode: bool,
@@ -91,12 +116,14 @@ impl HtmlPane {
     ) {
         let content_changed = self.html_raw != html
             || self.text_body != text
+            || self.clean_markdown != clean_markdown
             || self.mode != mode
             || self.images_allowed != images_allowed
             || self.dark_mode != dark_mode;
 
         self.html_raw = html;
         self.text_body = text;
+        self.clean_markdown = clean_markdown;
         self.mode = mode;
         self.images_allowed = images_allowed;
         self.dark_mode = dark_mode;
@@ -107,7 +134,8 @@ impl HtmlPane {
         }
     }
 
-    /// Hide or restore the native WebView surface when floating modals are open.
+    /// Hide or restore the native WebView surface when floating modals, popovers, or
+    /// dropdown menus are open.
     pub fn set_overlay_hidden(&mut self, hidden: bool, cx: &mut Context<Self>) {
         if self.overlay_hidden == hidden {
             return;
@@ -117,13 +145,17 @@ impl HtmlPane {
         cx.notify();
     }
 
-    /// True if native WebView should currently be visible and painting HTML.
-    fn uses_webview(&self) -> bool {
+    /// True when the pane wants a native WebView to render the current email.
+    fn wants_webview(&self) -> bool {
         self.mode == ReaderMode::Original
             && !self.webview_failed
-            && self.webview.is_some()
             && self.html_raw.is_some()
             && !self.overlay_hidden
+    }
+
+    /// True if an already-constructed native WebView should currently be visible.
+    fn uses_webview(&self) -> bool {
+        self.wants_webview() && self.webview.is_some()
     }
 
     fn sync_visibility(&self, cx: &mut Context<Self>) {
@@ -157,48 +189,57 @@ impl HtmlPane {
             self.last_theme_dark = Some(self.dark_mode);
         }
 
-        self.sync_visibility(cx);
-
-        if self.mode != ReaderMode::Original {
+        if self.mode != ReaderMode::Original || self.html_raw.is_none() || self.overlay_hidden {
+            webview.update(cx, |wv, _| wv.hide());
             return;
         }
 
-        let Some(raw_html) = self.html_raw.as_deref() else {
-            return;
-        };
-
-        let doc = wrap_email_html(raw_html, self.images_allowed, self.dark_mode);
-        let hash = fnv1a64(doc.as_bytes());
-        if hash != self.last_loaded_key {
-            self.last_loaded_key = hash;
-            webview.update(cx, |wv, _| {
-                let _ = wv.raw().load_html(&doc);
-            });
-        }
-    }
-
-    fn clean_markdown(&self) -> String {
-        if let Some(raw_html) = &self.html_raw {
-            if let Ok(converted) = html2text::from_read(raw_html.as_bytes(), 92) {
-                if !converted.trim().is_empty() {
-                    return converted;
-                }
+        if let Some(raw_html) = self.html_raw.as_deref() {
+            let doc = wrap_email_html(raw_html, self.images_allowed, self.dark_mode);
+            let hash = fnv1a64(doc.as_bytes());
+            if hash != self.last_loaded_key {
+                self.last_loaded_key = hash;
+                webview.update(cx, |wv, _| {
+                    let _ = wv.raw().load_html(&doc);
+                });
             }
         }
-        self.text_body.clone()
+
+        self.sync_visibility(cx);
+    }
+
+    fn effective_clean_markdown(&self) -> String {
+        if !self.clean_markdown.trim().is_empty() {
+            return self.clean_markdown.clone();
+        }
+        if !self.text_body.trim().is_empty() {
+            return self.text_body.clone();
+        }
+        "(No message body)".to_owned()
     }
 }
 
 impl Render for HtmlPane {
-    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = S2Tokens::from_window(window, Some(self.dark_mode));
+
+        if self.wants_webview() {
+            self.ensure_webview(window, cx);
+            self.sync_webview(cx);
+        } else {
+            self.sync_visibility(cx);
+        }
 
         if self.uses_webview() {
             if let Some(webview) = &self.webview {
+                // `WebViewElement` requests `Size::full()`. Inside an `overflow_y_scroll()`
+                // ancestor, a flex-only height collapses to 0px and causes `set_geometry()`
+                // to hide the native WebView. Give it a definite viewport-derived height.
+                let webview_h = (window.viewport_size().height - px(290.0))
+                    .clamp(px(320.0), px(760.0));
                 return div()
                     .w_full()
-                    .min_h(px(360.0))
-                    .flex_1()
+                    .h(webview_h)
                     .rounded(px(RADIUS_MD))
                     .overflow_hidden()
                     .bg(tokens.surface(SurfaceLayer::Layer2))
@@ -209,36 +250,52 @@ impl Render for HtmlPane {
         match self.mode {
             ReaderMode::Original => {
                 if let Some(raw_html) = &self.html_raw {
+                    // When the native WebView is temporarily hidden behind a dropdown/modal
+                    // or unavailable on this platform, render crisp native HTML/Markdown so
+                    // the reading pane stays legible without flashing blank.
                     let sanitized = sanitize_email_html(raw_html);
                     div()
                         .w_full()
-                        .p(px(SP_12))
+                        .min_h(px(360.0))
+                        .p(px(SP_16))
                         .rounded(px(RADIUS_MD))
                         .bg(tokens.surface(SurfaceLayer::Layer2))
-                        .text_color(tokens.text_primary)
-                        .text_size(px(TYPE_BODY))
                         .child(
-                            TextView::html("email-html-fallback", sanitized)
-                                .selectable(true)
-                                .scrollable(false),
+                            div()
+                                .w_full()
+                                .max_w(px(720.0))
+                                .mx_auto()
+                                .text_color(tokens.text_primary)
+                                .text_size(px(TYPE_BODY))
+                                .child(
+                                    TextView::html("email-html-fallback", sanitized)
+                                        .selectable(true)
+                                        .scrollable(false),
+                                ),
                         )
                 } else {
                     render_plain_text(&tokens, &self.text_body)
                 }
             }
             ReaderMode::Clean => {
-                let md = self.clean_markdown();
+                let md = self.effective_clean_markdown();
                 div()
                     .w_full()
                     .p(px(SP_16))
                     .rounded(px(RADIUS_MD))
                     .bg(tokens.surface(SurfaceLayer::Layer2))
-                    .text_color(tokens.text_primary)
-                    .text_size(px(TYPE_BODY))
                     .child(
-                        TextView::markdown("email-clean-md", md)
-                            .selectable(true)
-                            .scrollable(false),
+                        div()
+                            .w_full()
+                            .max_w(px(720.0))
+                            .mx_auto()
+                            .text_color(tokens.text_primary)
+                            .text_size(px(TYPE_BODY))
+                            .child(
+                                TextView::markdown("email-clean-md", md)
+                                    .selectable(true)
+                                    .scrollable(false),
+                            ),
                     )
             }
             ReaderMode::Text => render_plain_text(&tokens, &self.text_body),
@@ -252,20 +309,24 @@ fn render_plain_text(tokens: &S2Tokens, body: &str) -> gpui_kit::Div {
     } else {
         body.to_owned()
     };
-    let mut col = div()
+    let mut lines_col = div()
         .w_full()
+        .max_w(px(720.0))
+        .mx_auto()
         .flex()
         .flex_col()
-        .gap(px(SP_12 / 2.0))
-        .p(px(SP_16))
-        .rounded(px(RADIUS_MD))
-        .bg(tokens.surface(SurfaceLayer::Layer2))
+        .gap(px(2.0))
         .text_color(tokens.text_primary)
-        .text_size(px(TYPE_BODY_S));
+        .text_size(px(TYPE_BODY_S))
+        .line_height(px(21.0));
 
     for line in display.lines() {
+        if line.trim().is_empty() {
+            lines_col = lines_col.child(div().w_full().h(px(8.0)));
+            continue;
+        }
         let is_quote = line.trim_start().starts_with('>');
-        col = col.child(
+        lines_col = lines_col.child(
             div()
                 .w_full()
                 .text_color(if is_quote {
@@ -273,17 +334,22 @@ fn render_plain_text(tokens: &S2Tokens, body: &str) -> gpui_kit::Div {
                 } else {
                     tokens.text_primary
                 })
-                .child(if line.is_empty() {
-                    " ".to_owned()
-                } else {
-                    line.to_owned()
-                }),
+                .child(line.to_owned()),
         );
     }
-    col
+    div()
+        .w_full()
+        .p(px(SP_16))
+        .rounded(px(RADIUS_MD))
+        .bg(tokens.surface(SurfaceLayer::Layer2))
+        .child(lines_col)
 }
 
 /// Wrap incoming email HTML with a strict CSP and Spectrum 2 responsive stylesheet.
+///
+/// Simple semantic HTML emails inherit Spectrum 2 dark mode naturally. Branded or
+/// table-laid-out HTML emails that author their own backgrounds/colors render on a
+/// crisp light paper canvas so brand logos and dark typography never turn invisible.
 pub fn wrap_email_html(raw: &str, images_allowed: bool, dark_mode: bool) -> String {
     let cleaned = sanitize_email_html(raw);
     let img_src = if images_allowed {
@@ -294,20 +360,23 @@ pub fn wrap_email_html(raw: &str, images_allowed: bool, dark_mode: bool) -> Stri
     let csp = format!(
         "default-src 'none'; style-src 'unsafe-inline'; img-src {img_src}; font-src data:;"
     );
-    let (bg, fg, muted, border, link, scheme) = if dark_mode {
+
+    let lower = cleaned.to_ascii_lowercase();
+    let has_authored_layout = lower.contains("<table")
+        || lower.contains("bgcolor")
+        || lower.contains("background-color")
+        || lower.contains("background:")
+        || lower.contains("<style");
+    let effective_dark = dark_mode && !has_authored_layout;
+
+    let (bg, card_bg, fg, muted, border, link, thumb, scheme) = if effective_dark {
         (
-            "#242424", "#EBEBEB", "#9A9A9A", "#393939", "#4F92FF", "dark",
+            "#242424", "#2C2C2C", "#EBEBEB", "#9A9A9A", "#393939", "#4F92FF", "#494949", "dark",
         )
     } else {
         (
-            "#FFFFFF", "#292929", "#6B6B6B", "#E1E1E1", "#1473E6", "light",
+            "#FFFFFF", "#F8F8F8", "#1D1D1F", "#636363", "#E1E1E1", "#1473E6", "#C6C6C6", "light",
         )
-    };
-    let dark_override = if dark_mode {
-        "body, table, td, div { background-color: transparent !important; color: inherit; } \
-         img { opacity: 0.94; }"
-    } else {
-        ""
     };
 
     format!(
@@ -317,18 +386,28 @@ pub fn wrap_email_html(raw: &str, images_allowed: bool, dark_mode: bool) -> Stri
          <meta http-equiv=\"Content-Security-Policy\" content=\"{csp}\">\
          <style>\
          :root {{ color-scheme: {scheme}; }}\
-         html, body {{ margin: 0; padding: 14px 16px; background: {bg}; color: {fg}; \
+         * {{ box-sizing: border-box; }}\
+         html, body {{ margin: 0; padding: 16px 20px; background: {bg}; color: {fg}; \
            font-family: -apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', system-ui, sans-serif; \
-           font-size: 14px; line-height: 1.55; word-break: break-word; overflow-wrap: anywhere; }}\
+           font-size: 14px; line-height: 1.58; word-break: break-word; overflow-wrap: anywhere; \
+           -webkit-font-smoothing: antialiased; }}\
+         body > * {{ max-width: 100%; }}\
+         p {{ margin: 0 0 10px 0; }}\
+         h1, h2, h3, h4 {{ margin: 16px 0 8px 0; line-height: 1.3; font-weight: 600; }}\
          img {{ max-width: 100%; height: auto; border-radius: 6px; }}\
          a {{ color: {link}; text-decoration: none; }}\
          a:hover {{ text-decoration: underline; }}\
-         blockquote {{ margin: 10px 0; padding: 4px 12px; border-left: 2px solid {border}; color: {muted}; }}\
-         pre, code {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; }}\
-         pre {{ padding: 10px 12px; border-radius: 8px; overflow-x: auto; border: 1px solid {border}; }}\
+         blockquote {{ margin: 12px 0; padding: 6px 14px; border-left: 3px solid {border}; \
+           background: {card_bg}; border-radius: 0 6px 6px 0; color: {muted}; }}\
+         pre, code {{ font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; }}\
+         code {{ padding: 1px 5px; border-radius: 4px; background: {card_bg}; }}\
+         pre {{ padding: 12px 14px; border-radius: 8px; overflow-x: auto; background: {card_bg}; border: 1px solid {border}; }}\
+         pre code {{ padding: 0; background: transparent; }}\
          table {{ max-width: 100%; border-collapse: collapse; }}\
          hr {{ border: 0; border-top: 1px solid {border}; margin: 16px 0; }}\
-         {dark_override}\
+         ::-webkit-scrollbar {{ width: 8px; height: 8px; }}\
+         ::-webkit-scrollbar-track {{ background: transparent; }}\
+         ::-webkit-scrollbar-thumb {{ background: {thumb}; border-radius: 4px; }}\
          </style></head><body>{cleaned}</body></html>"
     )
 }
@@ -631,5 +710,22 @@ mod tests {
         let allowed = wrap_email_html("<p>Hi</p>", true, true);
         assert!(allowed.contains("img-src data: cid: https: http:;"));
         assert!(allowed.contains("color-scheme: dark"));
+        // Branded table/card emails preserve light paper canvas so dark-on-white stays crisp
+        let branded = wrap_email_html("<table bgcolor=\"#ffffff\"><tr><td>Hi</td></tr></table>", true, true);
+        assert!(branded.contains("color-scheme: light"));
+    }
+
+    #[test]
+    fn html_pane_starts_without_eager_webview_and_prefers_clean_markdown() {
+        let mut pane = HtmlPane::new();
+        assert!(pane.webview.is_none());
+        assert!(!pane.uses_webview());
+        assert!(!pane.wants_webview());
+
+        pane.text_body = "plain fallback".to_owned();
+        assert_eq!(pane.effective_clean_markdown(), "plain fallback");
+
+        pane.clean_markdown = "# Crisp Heading\n\nClean body".to_owned();
+        assert_eq!(pane.effective_clean_markdown(), "# Crisp Heading\n\nClean body");
     }
 }

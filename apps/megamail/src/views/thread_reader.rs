@@ -1,21 +1,30 @@
-//! Spectrum 2 Thread Reader (`Layer2`) with collapsible message stack, WebView HTML pane,
-//! DMARC trust banner, Snooze presets, and toggleable Sender Context panel.
+//! Spectrum 2 Thread Reader (`Layer2`) with idiomatic one-row toolbar (Snooze dropdown,
+//! segmented `TabBar` reader modes, More `...` menu), real PFP/logo avatars, draggable
+//! Sender Profile split (`h_resizable`), smooth GPU reveal motion, and non-locking `HtmlPane`.
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash as _, Hasher as _};
+
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel};
+use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::{Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
-    div, px,
+    ParentElement as _, Pixels, Render, StatefulInteractiveElement as _, Styled as _, Subscription,
+    Window, div, px,
 };
 
 use crate::store::{
     DmarcStatus, LayoutMode, MailStore, MessageItem, ReaderMode, SnoozePreset, ThreadDetail,
 };
 use crate::ui::atoms::{
-    action_btn, container_card, empty_state, hairline_h, hairline_v, section_header, sender_avatar,
-    surface, trust_badge,
+    container_card, empty_state, hairline_h, kit_btn, section_header, sender_avatar, surface,
+    trust_badge,
 };
 use crate::ui::icons;
+use crate::ui::motion;
 use crate::ui::tokens::{
     ButtonTone, RADIUS_MD, RADIUS_PILL, S2Tokens, SP_4, SP_6, SP_8, SP_12, SP_16, SurfaceLayer,
     TYPE_BODY_S, TYPE_DETAIL, TYPE_HEADING, TYPE_TITLE_S, WEIGHT_BOLD, WEIGHT_MEDIUM,
@@ -33,37 +42,69 @@ pub enum ReaderEvent {
         forward: bool,
     },
     Unsubscribe,
+    DropdownOpenChanged(bool),
 }
 
-const SENDER_PANEL_WIDTH_PX: f32 = 220.0;
+const READER_MODES: [ReaderMode; 3] = [ReaderMode::Original, ReaderMode::Clean, ReaderMode::Text];
 
 pub struct ThreadReaderView {
     store: Entity<MailStore>,
     html_pane: Entity<HtmlPane>,
-    show_snooze_menu: bool,
+    sender_split_state: Entity<ResizableState>,
+    overlay_hidden: bool,
+    open_dropdowns: usize,
     _obs: Subscription,
 }
 
 impl EventEmitter<ReaderEvent> for ThreadReaderView {}
 
 impl ThreadReaderView {
-    pub fn new(store: Entity<MailStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let html_pane = cx.new(|cx| HtmlPane::new(window, cx));
+    pub fn new(store: Entity<MailStore>, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let html_pane = cx.new(|_| HtmlPane::new());
+        let sender_split_state = cx.new(|_| ResizableState::default());
         let obs = cx.observe(&store, |_, _, cx| cx.notify());
         Self {
             store,
             html_pane,
-            show_snooze_menu: false,
+            sender_split_state,
+            overlay_hidden: false,
+            open_dropdowns: 0,
             _obs: obs,
         }
     }
 
-    /// Hide or restore the native WebView when floating overlays (palette/modals) are open.
-    pub fn set_overlay_hidden(&mut self, hidden: bool, cx: &mut Context<Self>) {
+    fn sync_html_overlay(&self, cx: &mut Context<Self>) {
+        let hidden = self.overlay_hidden || self.open_dropdowns > 0;
         self.html_pane.update(cx, |pane, cx| {
             pane.set_overlay_hidden(hidden, cx);
         });
     }
+
+    /// Hide or restore the native WebView when floating overlays (palette/modals) are open.
+    pub fn set_overlay_hidden(&mut self, hidden: bool, cx: &mut Context<Self>) {
+        if self.overlay_hidden == hidden {
+            return;
+        }
+        self.overlay_hidden = hidden;
+        self.sync_html_overlay(cx);
+    }
+
+    /// Temporarily hide or restore the native WebView when a reader dropdown menu opens/closes.
+    pub fn set_dropdown_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if open {
+            self.open_dropdowns = self.open_dropdowns.saturating_add(1);
+        } else {
+            self.open_dropdowns = self.open_dropdowns.saturating_sub(1);
+        }
+        self.sync_html_overlay(cx);
+        cx.emit(ReaderEvent::DropdownOpenChanged(open));
+    }
+}
+
+fn thread_id_hash(id: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    id.hash(&mut h);
+    h.finish()
 }
 
 impl Render for ThreadReaderView {
@@ -72,16 +113,25 @@ impl Render for ThreadReaderView {
         let prefs = store.prefs().clone();
         let tokens = S2Tokens::from_window(window, prefs.dark_mode);
         let is_dark = tokens.mode == crate::ui::tokens::ThemeMode::Dark;
+        let reduced = motion::prefers_reduced(prefs.reduced_motion, cx);
         let detail = store.active_detail().cloned();
-        let selected_starred = store
+        let selected_row = store
             .selected_thread_id()
-            .and_then(|id| store.visible_threads().iter().find(|t| t.id == id))
-            .map(|t| t.starred)
-            .unwrap_or(false);
+            .and_then(|id| store.visible_threads().iter().find(|t| t.id == id));
+        let selected_starred = selected_row.map(|t| t.starred).unwrap_or(false);
+        let selected_unread = selected_row.map(|t| t.unread).unwrap_or(false);
 
         let Some(detail) = detail else {
             self.html_pane.update(cx, |pane, cx| {
-                pane.set_content(None, String::new(), prefs.reader_mode, false, is_dark, cx);
+                pane.set_content(
+                    None,
+                    String::new(),
+                    String::new(),
+                    prefs.reader_mode,
+                    false,
+                    is_dark,
+                    cx,
+                );
             });
             return surface(&tokens, SurfaceLayer::Layer2)
                 .size_full()
@@ -106,6 +156,7 @@ impl Render for ThreadReaderView {
                 pane.set_content(
                     msg.html.clone(),
                     msg.text.clone(),
+                    msg.clean_markdown.clone(),
                     prefs.reader_mode,
                     detail.images_allowed,
                     is_dark,
@@ -122,7 +173,8 @@ impl Render for ThreadReaderView {
             .iter()
             .any(|m| m.unsubscribe_url.is_some() || m.unsubscribe_mailto.is_some());
 
-        // Clean one-row reader toolbar
+        // Clean one-row reader toolbar with idiomatic GPUI Kit buttons, Snooze dropdown,
+        // segmented Reader Mode TabBar, and More (...) menu.
         let toolbar = div()
             .w_full()
             .h(px(44.0))
@@ -140,60 +192,55 @@ impl Render for ThreadReaderView {
                     .gap(px(SP_4))
                     .when(show_back, |el| {
                         let re = reader_entity.clone();
-                        el.child(action_btn(
-                            "reader-back",
-                            &tokens,
-                            ButtonTone::Quiet,
-                            Some(icons::back()),
-                            Some("Back"),
-                            Some("Esc"),
-                            false,
-                            move |_, cx| {
+                        el.child(
+                            kit_btn(
+                                "reader-back",
+                                ButtonTone::Quiet,
+                                Some(icons::back()),
+                                Some("Back"),
+                                Some("Back to list (Esc)"),
+                            )
+                            .on_click(move |_, _, cx| {
                                 re.update(cx, |_, cx| cx.emit(ReaderEvent::BackToList));
-                            },
-                        ))
-                    })
-                    .child({
-                        let sh = store_handle.clone();
-                        action_btn(
-                            "reader-archive",
-                            &tokens,
-                            ButtonTone::Quiet,
-                            Some(icons::archive()),
-                            Some("Archive"),
-                            Some("E"),
-                            false,
-                            move |_, cx| {
-                                sh.update(cx, |s, cx| {
-                                    s.archive_selected();
-                                    cx.notify();
-                                });
-                            },
+                            }),
                         )
                     })
                     .child({
                         let sh = store_handle.clone();
-                        action_btn(
+                        kit_btn(
+                            "reader-archive",
+                            ButtonTone::Quiet,
+                            Some(icons::archive()),
+                            None,
+                            Some("Archive (E)"),
+                        )
+                        .on_click(move |_, _, cx| {
+                            sh.update(cx, |s, cx| {
+                                s.archive_selected();
+                                cx.notify();
+                            });
+                        })
+                    })
+                    .child({
+                        let sh = store_handle.clone();
+                        kit_btn(
                             "reader-trash",
-                            &tokens,
                             ButtonTone::Quiet,
                             Some(icons::trash()),
                             None,
-                            Some("#"),
-                            false,
-                            move |_, cx| {
-                                sh.update(cx, |s, cx| {
-                                    s.trash_selected();
-                                    cx.notify();
-                                });
-                            },
+                            Some("Move to Trash (#)"),
                         )
+                        .on_click(move |_, _, cx| {
+                            sh.update(cx, |s, cx| {
+                                s.trash_selected();
+                                cx.notify();
+                            });
+                        })
                     })
                     .child({
                         let sh = store_handle.clone();
-                        action_btn(
+                        kit_btn(
                             "reader-star",
-                            &tokens,
                             ButtonTone::Quiet,
                             Some(if selected_starred {
                                 icons::star_filled()
@@ -201,127 +248,224 @@ impl Render for ThreadReaderView {
                                 icons::star()
                             }),
                             None,
-                            Some("S"),
-                            selected_starred,
-                            move |_, cx| {
-                                sh.update(cx, |s, cx| {
-                                    s.toggle_star_selected();
-                                    cx.notify();
-                                });
-                            },
+                            Some(if selected_starred {
+                                "Unstar (S)"
+                            } else {
+                                "Star (S)"
+                            }),
                         )
+                        .selected(selected_starred)
+                        .on_click(move |_, _, cx| {
+                            sh.update(cx, |s, cx| {
+                                s.toggle_star_selected();
+                                cx.notify();
+                            });
+                        })
                     })
                     .child({
-                        let re = reader_entity.clone();
-                        action_btn(
+                        let sh = store_handle.clone();
+                        kit_btn(
+                            "reader-unread",
+                            ButtonTone::Quiet,
+                            Some(if selected_unread {
+                                icons::eye()
+                            } else {
+                                icons::eye_off()
+                            }),
+                            None,
+                            Some(if selected_unread {
+                                "Mark as read (U)"
+                            } else {
+                                "Mark as unread (U)"
+                            }),
+                        )
+                        .on_click(move |_, _, cx| {
+                            sh.update(cx, |s, cx| {
+                                s.toggle_read_selected();
+                                cx.notify();
+                            });
+                        })
+                    })
+                    // Snooze Dropdown (compact icon + caret so toolbar never clips on narrow splits)
+                    .child({
+                        let sh = store_handle.clone();
+                        let re_dd = reader_entity.clone();
+                        kit_btn(
                             "reader-snooze",
-                            &tokens,
                             ButtonTone::Quiet,
                             Some(icons::clock()),
-                            Some("Snooze"),
                             None,
-                            self.show_snooze_menu,
-                            move |_, cx| {
-                                re.update(cx, |this, cx| {
-                                    this.show_snooze_menu = !this.show_snooze_menu;
-                                    cx.notify();
-                                });
-                            },
+                            Some("Snooze conversation"),
                         )
-                    })
-                    .when(has_unsub, |el| {
-                        let re = reader_entity.clone();
-                        el.child(action_btn(
-                            "reader-unsub",
-                            &tokens,
-                            ButtonTone::Secondary,
-                            Some(icons::bell()),
-                            Some("Unsubscribe"),
-                            Some("Ctrl+U"),
-                            false,
-                            move |_, cx| {
-                                re.update(cx, |_, cx| cx.emit(ReaderEvent::Unsubscribe));
-                            },
-                        ))
+                        .dropdown_caret(true)
+                        .dropdown_menu(move |mut menu, _window, _cx| {
+                            for preset in SnoozePreset::ALL {
+                                let sh_p = sh.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(preset.label())
+                                        .icon(icons::clock())
+                                        .on_click(move |_, _, cx| {
+                                            sh_p.update(cx, |s, cx| {
+                                                s.snooze_selected(preset);
+                                                cx.notify();
+                                            });
+                                        }),
+                                );
+                            }
+                            menu
+                        })
+                        .on_open_change(move |open, _, cx| {
+                            re_dd.update(cx, |this, cx| {
+                                this.set_dropdown_open(*open, cx);
+                            });
+                        })
                     }),
             )
-            // Right cluster: Reader mode segmented control (Original | Clean | Text) + Sender panel toggle
+            // Right cluster: Idiomatic Segmented TabBar (Original | Clean | Text) + Sender Panel + More (...) Dropdown
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(SP_8))
-                    .child(reader_mode_segmented(
-                        &tokens,
-                        prefs.reader_mode,
-                        store_handle.clone(),
-                    ))
+                    .gap(px(SP_4))
                     .child({
                         let sh = store_handle.clone();
-                        action_btn(
-                            "reader-sender-panel-toggle",
-                            &tokens,
+                        TabBar::new("reader-mode-tabs")
+                            .segmented()
+                            .xsmall()
+                            .selected_index(prefs.reader_mode as usize)
+                            .on_click(move |&idx, _, cx| {
+                                if let Some(&mode) = READER_MODES.get(idx) {
+                                    sh.update(cx, |s, cx| {
+                                        s.set_reader_mode(mode);
+                                        cx.notify();
+                                    });
+                                }
+                            })
+                            .children(READER_MODES.into_iter().map(|m| Tab::new().label(m.label())))
+                    })
+                    .child({
+                        let sh = store_handle.clone();
+                        let show_sender = prefs.show_sender_panel;
+                        kit_btn(
+                            "reader-sender-toggle",
                             ButtonTone::Quiet,
                             Some(icons::user()),
                             None,
-                            None,
-                            prefs.show_sender_panel,
-                            move |_, cx| {
-                                sh.update(cx, |s, cx| {
-                                    s.toggle_sender_panel();
-                                    cx.notify();
-                                });
-                            },
+                            Some("Toggle sender profile panel"),
                         )
+                        .selected(show_sender)
+                        .on_click(move |_, _, cx| {
+                            sh.update(cx, |s, cx| {
+                                s.toggle_sender_panel();
+                                cx.notify();
+                            });
+                        })
+                    })
+                    .child({
+                        let sh_panel = store_handle.clone();
+                        let sh_clean = store_handle.clone();
+                        let sh_text = store_handle.clone();
+                        let sh_orig = store_handle.clone();
+                        let sh_trust = store_handle.clone();
+                        let re_unsub = reader_entity.clone();
+                        let re_dd = reader_entity.clone();
+                        let sender_email_trust = detail.sender_email.clone();
+                        let show_sender = prefs.show_sender_panel;
+                        let active_mode = prefs.reader_mode;
+                        let images_allowed = detail.images_allowed;
+
+                        kit_btn(
+                            "reader-more",
+                            ButtonTone::Quiet,
+                            Some(icons::more()),
+                            None,
+                            Some("More actions"),
+                        )
+                        .dropdown_menu(move |mut menu, _window, _cx| {
+                            let re_u = re_unsub.clone();
+                            menu = menu
+                                .item(
+                                    PopupMenuItem::new("Unsubscribe (Ctrl+U)")
+                                        .icon(icons::bell())
+                                        .disabled(!has_unsub)
+                                        .on_click(move |_, _, cx| {
+                                            re_u.update(cx, |_, cx| {
+                                                cx.emit(ReaderEvent::Unsubscribe);
+                                            });
+                                        }),
+                                )
+                                .item({
+                                    let sh = sh_panel.clone();
+                                    PopupMenuItem::new("Sender Profile Panel")
+                                        .icon(icons::user())
+                                        .checked(show_sender)
+                                        .on_click(move |_, _, cx| {
+                                            sh.update(cx, |s, cx| {
+                                                s.toggle_sender_panel();
+                                                cx.notify();
+                                            });
+                                        })
+                                })
+                                .separator()
+                                .item({
+                                    let sh = sh_orig.clone();
+                                    PopupMenuItem::new("View Original HTML")
+                                        .checked(active_mode == ReaderMode::Original)
+                                        .on_click(move |_, _, cx| {
+                                            sh.update(cx, |s, cx| {
+                                                s.set_reader_mode(ReaderMode::Original);
+                                                cx.notify();
+                                            });
+                                        })
+                                })
+                                .item({
+                                    let sh = sh_clean.clone();
+                                    PopupMenuItem::new("View Clean Markdown")
+                                        .checked(active_mode == ReaderMode::Clean)
+                                        .on_click(move |_, _, cx| {
+                                            sh.update(cx, |s, cx| {
+                                                s.set_reader_mode(ReaderMode::Clean);
+                                                cx.notify();
+                                            });
+                                        })
+                                })
+                                .item({
+                                    let sh = sh_text.clone();
+                                    PopupMenuItem::new("View Plain Text")
+                                        .checked(active_mode == ReaderMode::Text)
+                                        .on_click(move |_, _, cx| {
+                                            sh.update(cx, |s, cx| {
+                                                s.set_reader_mode(ReaderMode::Text);
+                                                cx.notify();
+                                            });
+                                        })
+                                });
+
+                            if !images_allowed {
+                                let sh = sh_trust.clone();
+                                let email = sender_email_trust.clone();
+                                menu = menu.separator().item(
+                                    PopupMenuItem::new("Trust Sender Images")
+                                        .icon(icons::eye())
+                                        .on_click(move |_, _, cx| {
+                                            sh.update(cx, |s, cx| {
+                                                s.allow_images_for_sender(&email);
+                                                cx.notify();
+                                            });
+                                        }),
+                                );
+                            }
+                            menu
+                        })
+                        .on_open_change(move |open, _, cx| {
+                            re_dd.update(cx, |this, cx| {
+                                this.set_dropdown_open(*open, cx);
+                            });
+                        })
                     }),
             );
-
-        // Snooze presets strip (inline popover row when opened)
-        let snooze_bar = if self.show_snooze_menu {
-            let mut bar = div()
-                .w_full()
-                .px(px(SP_16))
-                .py(px(SP_6))
-                .bg(tokens.surface(SurfaceLayer::Layer1))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(SP_6))
-                .child(
-                    div()
-                        .text_size(px(TYPE_DETAIL))
-                        .font_weight(WEIGHT_MEDIUM)
-                        .text_color(tokens.text_muted)
-                        .child("Snooze until:"),
-                );
-            for preset in SnoozePreset::ALL {
-                let sh = store_handle.clone();
-                let re = reader_entity.clone();
-                bar = bar.child(action_btn(
-                    ("snooze-preset", preset as usize),
-                    &tokens,
-                    ButtonTone::Secondary,
-                    None,
-                    Some(preset.label()),
-                    None,
-                    false,
-                    move |_, cx| {
-                        sh.update(cx, |s, cx| {
-                            s.snooze_selected(preset);
-                            cx.notify();
-                        });
-                        re.update(cx, |this, cx| {
-                            this.show_snooze_menu = false;
-                            cx.notify();
-                        });
-                    },
-                ));
-            }
-            Some(bar)
-        } else {
-            None
-        };
 
         // DMARC warning / untrusted images banner
         let dmarc_warning = matches!(detail.dmarc, DmarcStatus::Fail | DmarcStatus::Suspicious)
@@ -375,36 +519,30 @@ impl Render for ThreadReaderView {
                             ),
                     )
                     .when(!detail.images_allowed, |el| {
-                        el.child(action_btn(
-                            "trust-sender-images",
-                            &tokens,
-                            ButtonTone::Secondary,
-                            Some(icons::eye()),
-                            Some("Trust & load images"),
-                            None,
-                            false,
-                            move |_, cx| {
+                        el.child(
+                            kit_btn(
+                                "trust-sender-images",
+                                ButtonTone::Secondary,
+                                Some(icons::eye()),
+                                Some("Trust & load images"),
+                                Some("Allow remote images from this sender"),
+                            )
+                            .on_click(move |_, _, cx| {
                                 sh.update(cx, |s, cx| {
                                     s.allow_images_for_sender(&sender_email);
                                     cx.notify();
                                 });
-                            },
-                        ))
+                            }),
+                        )
                     }),
             )
         } else {
             None
         };
 
-        // Message stack
-        let mut msg_stack = div()
-            .id("reader-message-stack")
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .overflow_y_scroll()
-            .px(px(SP_16))
-            .py(px(SP_16))
+        // Message stack wrapped in GPU upward reveal transition when switching conversations
+        let mut msg_inner = div()
+            .w_full()
             .flex()
             .flex_col()
             .gap(px(SP_12))
@@ -420,18 +558,19 @@ impl Render for ThreadReaderView {
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .text_size(px(TYPE_HEADING))
                             .font_weight(WEIGHT_BOLD)
                             .text_color(tokens.text_primary)
                             .child(detail.subject.clone()),
                     )
-                    .child(trust_badge(&tokens, dmarc_to_trust(detail.dmarc))),
+                    .child(div().flex_shrink_0().child(trust_badge(&tokens, dmarc_to_trust(detail.dmarc)))),
             )
             .when_some(warning_banner, |el, banner| el.child(banner));
 
         for (idx, msg) in detail.messages.iter().enumerate() {
             if msg.collapsed {
-                msg_stack = msg_stack.child(render_collapsed_message(
+                msg_inner = msg_inner.child(render_collapsed_message(
                     idx,
                     msg,
                     &tokens,
@@ -439,7 +578,7 @@ impl Render for ThreadReaderView {
                 ));
             } else {
                 let is_primary = primary_msg_idx == Some(idx);
-                msg_stack = msg_stack.child(render_expanded_message(
+                msg_inner = msg_inner.child(render_expanded_message(
                     idx,
                     msg,
                     is_primary,
@@ -451,85 +590,49 @@ impl Render for ThreadReaderView {
             }
         }
 
-        // Main content row (Message stack + optional right-hand SenderContextPane)
-        let content_row = div()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .flex()
-            .flex_row()
-            .child(msg_stack)
-            .when(prefs.show_sender_panel, |el| {
-                el.child(hairline_v(&tokens))
-                    .child(render_sender_context_pane(&tokens, &detail))
-            });
+        let reveal_id = ("reader-reveal", thread_id_hash(&detail.thread_id));
+        let msg_stack = div()
+            .id("reader-message-stack")
+            .size_full()
+            .overflow_y_scroll()
+            .px(px(SP_16))
+            .py(px(SP_16))
+            .child(motion::reveal_up(msg_inner, reveal_id, reduced));
+
+        // Main content row: draggable h_resizable when Sender Profile Pane is visible
+        let content_row: gpui_kit::AnyElement = if prefs.show_sender_panel {
+            h_resizable("reader-sender-split")
+                .with_state(&self.sender_split_state)
+                .child(
+                    resizable_panel()
+                        .size_range(px(320.0)..Pixels::MAX)
+                        .child(msg_stack),
+                )
+                .child(
+                    resizable_panel()
+                        .size(px(240.0))
+                        .size_range(px(200.0)..px(320.0))
+                        .fixed()
+                        .flex_none()
+                        .child(render_sender_context_pane(
+                            &tokens,
+                            &detail,
+                            store_handle.clone(),
+                        )),
+                )
+                .into_any_element()
+        } else {
+            msg_stack.into_any_element()
+        };
 
         surface(&tokens, SurfaceLayer::Layer2)
             .size_full()
             .flex()
             .flex_col()
             .child(toolbar)
-            .when_some(snooze_bar, |el, bar| {
-                el.child(hairline_h(&tokens)).child(bar)
-            })
             .child(hairline_h(&tokens))
-            .child(content_row)
+            .child(div().flex_1().min_h_0().w_full().child(content_row))
     }
-}
-
-fn reader_mode_segmented(
-    tokens: &S2Tokens,
-    active_mode: ReaderMode,
-    store: Entity<MailStore>,
-) -> gpui_kit::Div {
-    let mut seg = div()
-        .h(px(28.0))
-        .p(px(2.0))
-        .rounded(px(RADIUS_MD))
-        .bg(tokens.surface(SurfaceLayer::Layer1))
-        .border_1()
-        .border_color(tokens.border)
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(2.0));
-
-    for mode in [ReaderMode::Original, ReaderMode::Clean, ReaderMode::Text] {
-        let selected = active_mode == mode;
-        let sh = store.clone();
-        let hover_bg = tokens.hover_bg;
-        seg = seg.child(
-            div()
-                .id(("reader-mode", mode as usize))
-                .h(px(22.0))
-                .px(px(SP_8))
-                .rounded(px(RADIUS_MD - 2.0))
-                .flex()
-                .items_center()
-                .text_size(px(TYPE_DETAIL))
-                .font_weight(if selected { WEIGHT_BOLD } else { WEIGHT_MEDIUM })
-                .bg(if selected {
-                    tokens.selected_bg
-                } else {
-                    tokens.surface(SurfaceLayer::Layer1)
-                })
-                .text_color(if selected {
-                    tokens.selected_fg
-                } else {
-                    tokens.text_secondary
-                })
-                .cursor_pointer()
-                .when(!selected, |el| el.hover(move |s| s.bg(hover_bg)))
-                .on_click(move |_, _, cx| {
-                    sh.update(cx, |s, cx| {
-                        s.set_reader_mode(mode);
-                        cx.notify();
-                    });
-                })
-                .child(mode.label()),
-        );
-    }
-    seg
 }
 
 fn render_collapsed_message(
@@ -573,6 +676,7 @@ fn render_collapsed_message(
             tokens,
             &msg.sender_name,
             &msg.sender_email,
+            msg.avatar_path.as_deref(),
             22.0,
         ))
         .child(
@@ -628,7 +732,8 @@ fn render_expanded_message(
     let body_el: gpui_kit::AnyElement = if is_primary {
         div()
             .w_full()
-            .min_h(px(280.0))
+            .flex()
+            .flex_col()
             .child(html_pane.clone())
             .into_any_element()
     } else {
@@ -717,28 +822,36 @@ fn render_expanded_message(
                 })
                 .child(
                     div()
+                        .flex_1()
                         .flex()
                         .flex_row()
                         .items_center()
                         .gap(px(SP_8))
+                        .min_w_0()
                         .child(sender_avatar(
                             tokens,
                             &msg.sender_name,
                             &msg.sender_email,
+                            msg.avatar_path.as_deref(),
                             32.0,
                         ))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .flex_col()
                                 .child(
                                     div()
+                                        .w_full()
                                         .flex()
                                         .flex_row()
                                         .items_center()
                                         .gap(px(SP_6))
+                                        .min_w_0()
                                         .child(
                                             div()
+                                                .flex_shrink_0()
                                                 .text_size(px(TYPE_TITLE_S))
                                                 .font_weight(WEIGHT_BOLD)
                                                 .text_color(tokens.text_primary)
@@ -750,6 +863,9 @@ fn render_expanded_message(
                                         )
                                         .child(
                                             div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
                                                 .text_size(px(TYPE_DETAIL))
                                                 .text_color(tokens.text_muted)
                                                 .child(format!("<{}>", msg.sender_email)),
@@ -757,6 +873,7 @@ fn render_expanded_message(
                                 )
                                 .child(
                                     div()
+                                        .truncate()
                                         .text_size(px(TYPE_DETAIL))
                                         .text_color(tokens.text_muted)
                                         .child(format!("To {recipients}")),
@@ -765,6 +882,7 @@ fn render_expanded_message(
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
                         .text_size(px(TYPE_DETAIL))
                         .text_color(tokens.text_muted)
                         .child(msg.date.clone()),
@@ -782,15 +900,15 @@ fn render_expanded_message(
                 .flex_row()
                 .items_center()
                 .gap(px(SP_6))
-                .child(action_btn(
-                    ("msg-reply", idx),
-                    tokens,
-                    ButtonTone::Secondary,
-                    Some(icons::reply()),
-                    Some("Reply"),
-                    Some("R"),
-                    false,
-                    move |_, cx| {
+                .child(
+                    kit_btn(
+                        ("msg-reply", idx),
+                        ButtonTone::Secondary,
+                        Some(icons::reply()),
+                        Some("Reply"),
+                        Some("Reply to sender (R)"),
+                    )
+                    .on_click(move |_, _, cx| {
                         let m = msg_reply.clone();
                         re1.update(cx, |_, cx| {
                             cx.emit(ReaderEvent::Reply {
@@ -799,17 +917,17 @@ fn render_expanded_message(
                                 forward: false,
                             });
                         });
-                    },
-                ))
-                .child(action_btn(
-                    ("msg-reply-all", idx),
-                    tokens,
-                    ButtonTone::Quiet,
-                    Some(icons::reply()),
-                    Some("Reply All"),
-                    Some("A"),
-                    false,
-                    move |_, cx| {
+                    }),
+                )
+                .child(
+                    kit_btn(
+                        ("msg-reply-all", idx),
+                        ButtonTone::Quiet,
+                        Some(icons::reply()),
+                        Some("Reply All"),
+                        Some("Reply to all recipients (A)"),
+                    )
+                    .on_click(move |_, _, cx| {
                         let m = msg_reply_all.clone();
                         re2.update(cx, |_, cx| {
                             cx.emit(ReaderEvent::Reply {
@@ -818,17 +936,17 @@ fn render_expanded_message(
                                 forward: false,
                             });
                         });
-                    },
-                ))
-                .child(action_btn(
-                    ("msg-forward", idx),
-                    tokens,
-                    ButtonTone::Quiet,
-                    Some(icons::forward()),
-                    Some("Forward"),
-                    Some("F"),
-                    false,
-                    move |_, cx| {
+                    }),
+                )
+                .child(
+                    kit_btn(
+                        ("msg-forward", idx),
+                        ButtonTone::Quiet,
+                        Some(icons::forward()),
+                        Some("Forward"),
+                        Some("Forward message (F)"),
+                    )
+                    .on_click(move |_, _, cx| {
                         let m = msg_forward.clone();
                         re3.update(cx, |_, cx| {
                             cx.emit(ReaderEvent::Reply {
@@ -837,12 +955,17 @@ fn render_expanded_message(
                                 forward: true,
                             });
                         });
-                    },
-                )),
+                    }),
+                ),
         )
 }
 
-fn render_sender_context_pane(tokens: &S2Tokens, detail: &ThreadDetail) -> gpui_kit::Div {
+fn render_sender_context_pane(
+    tokens: &S2Tokens,
+    detail: &ThreadDetail,
+    store: Entity<MailStore>,
+) -> gpui_kit::Div {
+    let hover_bg = tokens.hover_bg;
     let mut recent = div().w_full().flex().flex_col().gap(px(SP_6));
     if detail.recent_from_sender.is_empty() {
         recent = recent.child(
@@ -852,30 +975,52 @@ fn render_sender_context_pane(tokens: &S2Tokens, detail: &ThreadDetail) -> gpui_
                 .child("No other recent threads."),
         );
     } else {
-        for subject in &detail.recent_from_sender {
+        for (idx, subject) in detail.recent_from_sender.iter().enumerate() {
+            let subj_click = subject.clone();
+            let sh = store.clone();
             recent = recent.child(
                 div()
+                    .id(("sender-recent-thread", idx))
                     .w_full()
                     .px(px(SP_8))
                     .py(px(SP_6))
                     .rounded(px(RADIUS_MD))
-                    .bg(tokens.surface(SurfaceLayer::Layer1))
+                    .bg(tokens.surface(SurfaceLayer::Layer2))
+                    .border_1()
+                    .border_color(tokens.border)
                     .text_size(px(TYPE_DETAIL))
                     .text_color(tokens.text_secondary)
                     .truncate()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_click(move |_, _, cx| {
+                        sh.update(cx, |s, cx| {
+                            if let Some(tid) = s
+                                .visible_threads()
+                                .iter()
+                                .find(|t| t.subject == subj_click)
+                                .map(|t| t.id.clone())
+                            {
+                                s.select_thread(Some(tid));
+                            } else {
+                                s.set_search_query(subj_click.clone());
+                            }
+                            cx.notify();
+                        });
+                    })
                     .child(subject.clone()),
             );
         }
     }
 
     surface(tokens, SurfaceLayer::Layer1)
-        .w(px(SENDER_PANEL_WIDTH_PX))
+        .w_full()
         .h_full()
-        .flex_shrink_0()
         .p(px(SP_12))
         .flex()
         .flex_col()
         .gap(px(SP_12))
+        .overflow_hidden()
         .child(
             div()
                 .w_full()
@@ -888,10 +1033,13 @@ fn render_sender_context_pane(tokens: &S2Tokens, detail: &ThreadDetail) -> gpui_
                     tokens,
                     &detail.sender_name,
                     &detail.sender_email,
-                    48.0,
+                    detail.avatar_path.as_deref(),
+                    56.0,
                 ))
                 .child(
                     div()
+                        .max_w_full()
+                        .truncate()
                         .text_size(px(TYPE_TITLE_S))
                         .font_weight(WEIGHT_BOLD)
                         .text_color(tokens.text_primary)
@@ -903,12 +1051,16 @@ fn render_sender_context_pane(tokens: &S2Tokens, detail: &ThreadDetail) -> gpui_
                 )
                 .child(
                     div()
+                        .max_w_full()
+                        .truncate()
                         .text_size(px(TYPE_DETAIL))
                         .text_color(tokens.text_muted)
                         .child(detail.sender_email.clone()),
                 )
                 .child(
                     div()
+                        .max_w_full()
+                        .truncate()
                         .text_size(px(TYPE_DETAIL))
                         .text_color(tokens.text_muted)
                         .child(detail.sender_domain.clone()),
@@ -917,5 +1069,13 @@ fn render_sender_context_pane(tokens: &S2Tokens, detail: &ThreadDetail) -> gpui_
         )
         .child(hairline_h(tokens))
         .child(section_header(tokens, "Recent Threads"))
-        .child(recent)
+        .child(
+            div()
+                .id("sender-recent-scroll")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_y_scroll()
+                .child(recent),
+        )
 }

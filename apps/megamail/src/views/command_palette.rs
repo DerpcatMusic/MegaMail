@@ -12,9 +12,9 @@ use gpui_kit::{
 use crate::store::{FolderKind, SnoozePreset};
 use crate::ui::atoms::{container_card, hairline_h, kbd_hint};
 use crate::ui::icons;
+use crate::ui::motion;
 use crate::ui::tokens::{
-    RADIUS_MD, S2Tokens, SP_4, SP_6, SP_8, SP_12, SurfaceLayer, TYPE_BODY_S, TYPE_DETAIL,
-    WEIGHT_MEDIUM,
+    RADIUS_MD, S2Tokens, SP_4, SP_8, SP_12, SurfaceLayer, TYPE_BODY_S, TYPE_DETAIL, WEIGHT_MEDIUM,
 };
 
 /// Command triggered from the palette.
@@ -246,7 +246,7 @@ fn catalog() -> Vec<PaletteItem> {
             cmd: PaletteCommand::ToggleNav,
         },
         PaletteItem {
-            title: "Toggle Light / Dark appearance",
+            title: "Toggle Light / Dark theme",
             group: "View",
             kbd: None,
             icon: icons::palette(),
@@ -290,13 +290,19 @@ pub struct CommandPaletteView {
     filtered: Vec<usize>,
     selected_idx: usize,
     override_dark: Option<bool>,
+    reduced_motion: bool,
     _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<PaletteEvent> for CommandPaletteView {}
 
 impl CommandPaletteView {
-    pub fn new(override_dark: Option<bool>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        override_dark: Option<bool>,
+        reduced_motion: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let query_input = cx
             .new(|cx| InputState::new(window, cx).placeholder("Type a command or search actions…"));
         let all_items = catalog();
@@ -327,6 +333,7 @@ impl CommandPaletteView {
             filtered,
             selected_idx: 0,
             override_dark,
+            reduced_motion,
             _subscriptions: vec![sub],
         }
     }
@@ -396,12 +403,12 @@ impl Render for CommandPaletteView {
         let mut list = div()
             .id("palette-list")
             .w_full()
-            .max_h(px(340.0))
+            .max_h(px(330.0))
             .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap(px(SP_4 / 2.0))
-            .p(px(SP_6));
+            .p(px(SP_4));
 
         if self.filtered.is_empty() {
             list = list.child(
@@ -474,6 +481,37 @@ impl Render for CommandPaletteView {
             }
         }
 
+        let reduced = motion::prefers_reduced(self.reduced_motion, cx);
+        let card = container_card(&tokens, SurfaceLayer::Elevated)
+            .id("palette-dialog")
+            .w(px(540.0))
+            .p_0()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .w_full()
+                    .px(px(SP_12))
+                    .py(px(SP_8))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(SP_8))
+                    .child(icons::icon(icons::search(), 15.0, tokens.text_muted))
+                    .child(
+                        div().flex_1().child(
+                            Input::new(&self.query_input)
+                                .appearance(false)
+                                .bordered(false),
+                        ),
+                    )
+                    .child(kbd_hint(&tokens, "Esc")),
+            )
+            .child(hairline_h(&tokens))
+            .child(list);
+
         div()
             .id("palette-backdrop")
             .absolute()
@@ -486,36 +524,6 @@ impl Render for CommandPaletteView {
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_click(cx.listener(|_, _, _, cx| cx.emit(PaletteEvent::Close)))
-            .child(
-                container_card(&tokens, SurfaceLayer::Elevated)
-                    .id("palette-dialog")
-                    .w(px(540.0))
-                    .p_0()
-                    .overflow_hidden()
-                    .flex()
-                    .flex_col()
-                    .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(
-                        div()
-                            .w_full()
-                            .px(px(SP_12))
-                            .py(px(SP_8))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(SP_8))
-                            .child(icons::icon(icons::search(), 15.0, tokens.text_muted))
-                            .child(
-                                div().flex_1().child(
-                                    Input::new(&self.query_input)
-                                        .appearance(false)
-                                        .bordered(false),
-                                ),
-                            )
-                            .child(kbd_hint(&tokens, "Esc")),
-                    )
-                    .child(hairline_h(&tokens))
-                    .child(list),
-            )
+            .child(motion::reveal_modal(card, "palette-modal-reveal", reduced))
     }
 }

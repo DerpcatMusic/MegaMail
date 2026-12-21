@@ -9,6 +9,7 @@ use gpui_kit::{
 use crate::store::{LayoutMode, MailStore, ReaderMode};
 use crate::ui::atoms::{action_btn, container_card, hairline_h, kbd_hint, section_header};
 use crate::ui::icons;
+use crate::ui::motion;
 use crate::ui::tokens::{
     ButtonTone, RADIUS_MD, S2Tokens, SP_4, SP_6, SP_8, SP_12, SP_16, SurfaceLayer, TYPE_BODY_S,
     TYPE_DETAIL, TYPE_TITLE_M, WEIGHT_BOLD, WEIGHT_MEDIUM,
@@ -229,6 +230,8 @@ impl Render for SettingsModal {
             );
         }
 
+        let reduced = motion::prefers_reduced(prefs.reduced_motion, cx);
+
         div()
             .id("settings-backdrop")
             .absolute()
@@ -240,7 +243,7 @@ impl Render for SettingsModal {
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::Close)))
-            .child(
+            .child(motion::reveal_modal(
                 container_card(&tokens, SurfaceLayer::Elevated)
                     .id("settings-dialog")
                     .w(px(580.0))
@@ -401,6 +404,8 @@ impl Render for SettingsModal {
                             .child(section_header(&tokens, "Keyboard Shortcuts"))
                             .child(kbd_grid),
                     ),
-            )
+                "settings-modal-reveal",
+                reduced,
+            ))
     }
 }
