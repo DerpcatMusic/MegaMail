@@ -22,6 +22,7 @@ pub enum NavEvent {
     Compose,
     OpenAgentDraft(String),
     FolderSelected,
+    OpenFiles,
     OpenSubscriptions,
     OpenSettings,
     OpenAddAccount,
@@ -30,6 +31,7 @@ pub enum NavEvent {
 pub struct NavRailView {
     store: Entity<MailStore>,
     subscriptions_active: bool,
+    files_active: bool,
     labels_expanded: bool,
     _obs: Subscription,
 }
@@ -42,6 +44,7 @@ impl NavRailView {
         Self {
             store,
             subscriptions_active: false,
+            files_active: false,
             labels_expanded: false,
             _obs: obs,
         }
@@ -50,6 +53,19 @@ impl NavRailView {
     pub fn set_subscriptions_active(&mut self, active: bool, cx: &mut Context<Self>) {
         if self.subscriptions_active != active {
             self.subscriptions_active = active;
+            if active {
+                self.files_active = false;
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn set_files_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        if self.files_active != active {
+            self.files_active = active;
+            if active {
+                self.subscriptions_active = false;
+            }
             cx.notify();
         }
     }
@@ -59,6 +75,7 @@ fn folder_icon(kind: &FolderKind) -> IconName {
     match kind {
         FolderKind::Inbox => icons::inbox(),
         FolderKind::Important => icons::sparkles(),
+        FolderKind::PaperTrail => icons::file_text(),
         FolderKind::Starred => icons::star(),
         FolderKind::Snoozed => icons::clock(),
         FolderKind::Sent => icons::send(),
@@ -298,9 +315,10 @@ impl Render for NavRailView {
             .enumerate()
             .partition(|(_, f)| !matches!(f.kind, FolderKind::Custom(_)));
 
+        let selected_any_tool = self.subscriptions_active || self.files_active;
         for (idx, folder) in core_folders {
             let kind = folder.kind.clone();
-            let selected = !self.subscriptions_active && active_folder == kind;
+            let selected = !selected_any_tool && active_folder == kind;
             let sh_f = store_handle.clone();
             let r_f = rail.clone();
             folder_col = folder_col.child(nav_item(
@@ -318,6 +336,7 @@ impl Render for NavRailView {
                     });
                     r_f.update(cx, |this, cx| {
                         this.subscriptions_active = false;
+                        this.files_active = false;
                         cx.emit(NavEvent::FolderSelected);
                     });
                 },
@@ -421,10 +440,32 @@ impl Render for NavRailView {
             }
         }
 
-        // Tools section: Subscriptions (Mass Unsubscriber) via idiomatic GPUI Kit Button
+        // Tools section: Files (Attachment Gallery) + Subscriptions (Mass Unsubscriber)
         folder_col = folder_col.child(div().py(px(SP_6)).child(hairline_h(&tokens)));
         if !collapsed {
             folder_col = folder_col.child(section_header(&tokens, "Manage"));
+        }
+        {
+            let r_files = rail.clone();
+            folder_col = folder_col.child(
+                kit_btn(
+                    "nav-files",
+                    ButtonTone::Quiet,
+                    Some(icons::attachment()),
+                    if collapsed { None } else { Some("Files") },
+                    Some("Browse attachments across all emails"),
+                )
+                .w_full()
+                .selected(self.files_active)
+                .on_click(move |_, _, cx| {
+                    r_files.update(cx, |this, cx| {
+                        this.files_active = true;
+                        this.subscriptions_active = false;
+                        cx.emit(NavEvent::OpenFiles);
+                        cx.notify();
+                    });
+                }),
+            );
         }
         {
             let r_s = rail.clone();
@@ -446,6 +487,7 @@ impl Render for NavRailView {
                 .on_click(move |_, _, cx| {
                     r_s.update(cx, |this, cx| {
                         this.subscriptions_active = true;
+                        this.files_active = false;
                         cx.emit(NavEvent::OpenSubscriptions);
                         cx.notify();
                     });

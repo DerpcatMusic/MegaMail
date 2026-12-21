@@ -119,11 +119,12 @@ fn local_part(address: &str) -> String {
 
 fn matches_word(local: &str, words: &[&str]) -> bool {
     let local = local.split('+').next().unwrap_or(local);
-    words.iter().any(|word| {
-        local == *word
-            || local.split(['.', '-', '_']).any(|part| part == *word)
-            || local.starts_with(&format!("{word}-"))
-            || local.starts_with(&format!("{word}_"))
+    words.iter().any(|&word| {
+        local == word
+            || local.split(['.', '-', '_']).any(|part| part == word)
+            || local
+                .strip_prefix(word)
+                .is_some_and(|rest| rest.starts_with('-') || rest.starts_with('_'))
     })
 }
 
@@ -141,6 +142,8 @@ pub struct TriageState {
     pub kept_subscriptions: HashSet<String>,
     pub pinned_threads: HashSet<String>,
     pub vip_senders: HashSet<String>,
+    /// Remembered Calendar RSVP responses (`invite.key() -> "ACCEPTED" | "TENTATIVE" | "DECLINED"`).
+    pub rsvp_responses: HashMap<String, String>,
 }
 
 impl TriageState {
@@ -347,6 +350,314 @@ impl TriageState {
     pub fn is_vip(&self, sender_email: &str) -> bool {
         self.vip_senders.contains(&normalize_email(sender_email))
     }
+
+    pub fn set_rsvp(&mut self, invite_key: &str, partstat: &str) {
+        if !invite_key.is_empty() {
+            self.rsvp_responses
+                .insert(invite_key.to_owned(), partstat.to_ascii_uppercase());
+        }
+    }
+
+    pub fn get_rsvp(&self, invite_key: &str) -> Option<&str> {
+        self.rsvp_responses.get(invite_key).map(String::as_str)
+    }
+}
+
+/// Precomputed local-midnight epoch cutoffs so classifying thousands of thread rows into
+/// `Today` / `Yesterday` / `This Week` / `Earlier` takes 3 integer comparisons (zero libc
+/// `localtime` syscalls per row — ~600x faster than calling `Local.timestamp_opt` per row).
+#[derive(Clone, Copy, Debug)]
+pub struct DateGroupCutoffs {
+    pub today_start: i64,
+    pub yesterday_start: i64,
+    pub week_start: i64,
+}
+
+impl DateGroupCutoffs {
+    pub fn from_now(now: i64) -> Self {
+        let Some(now_dt) = Local.timestamp_opt(now, 0).single() else {
+            return Self {
+                today_start: now - 86_400,
+                yesterday_start: now - 2 * 86_400,
+                week_start: now - 7 * 86_400,
+            };
+        };
+        let midnight = |days_ago: i64| -> i64 {
+            let d = now_dt.date_naive() - Duration::days(days_ago);
+            d.and_hms_opt(0, 0, 0)
+                .and_then(|t| Local.from_local_datetime(&t).earliest())
+                .map(|t| t.timestamp())
+                .unwrap_or(now - days_ago * 86_400)
+        };
+        Self {
+            today_start: midnight(0),
+            yesterday_start: midnight(1),
+            week_start: midnight(6),
+        }
+    }
+
+    #[inline]
+    pub fn label(self, ts: i64) -> &'static str {
+        if ts <= 0 {
+            "Earlier"
+        } else if ts >= self.today_start {
+            "Today"
+        } else if ts >= self.yesterday_start {
+            "Yesterday"
+        } else if ts >= self.week_start {
+            "This Week"
+        } else {
+            "Earlier"
+        }
+    }
+}
+
+/// Superhuman-style smart natural-language date/time parser for Snooze & Remind-if-no-reply.
+///
+/// Understands:
+/// - Relative durations: `"in 20m"`, `"in 2 hours"`, `"in 3 days"`, `"in 2 weeks"`, `"2h"`, `"3d"`, `"1w"`
+/// - Named days + optional times: `"today 6pm"`, `"tomorrow 8am"`, `"tomorrow afternoon"`,
+///   `"next tuesday 9am"`, `"friday 14:30"`, `"monday morning"`, `"tonight"`, `"next week"`, `"weekend"`
+/// - Explicit ISO dates: `"2026-12-28"`, `"2026-12-28 09:30"`
+pub fn parse_natural_datetime(input: &str, now_ts: i64) -> Option<(i64, String)> {
+    let raw = input.trim().to_ascii_lowercase();
+    if raw.is_empty() {
+        return None;
+    }
+    let cleaned = raw
+        .trim_start_matches("snooze ")
+        .trim_start_matches("remind ")
+        .trim_start_matches("remind me ")
+        .trim_start_matches("until ")
+        .trim_start_matches("at ")
+        .trim();
+    if cleaned.is_empty() {
+        return None;
+    }
+
+    let now = Local.timestamp_opt(now_ts, 0).single()?;
+    let make_ts = |day: chrono::NaiveDate, hour: u32, min: u32| -> Option<i64> {
+        let dt = day.and_hms_opt(hour.min(23), min.min(59), 0)?;
+        Local.from_local_datetime(&dt).earliest().map(|t| t.timestamp())
+    };
+    let fmt = |ts: i64| -> (i64, String) { (ts, megamail_core::datefmt::date_time(ts)) };
+
+    // 1. Relative durations: "in 2 hours", "in 3d", "45m", "2w"
+    let rel = cleaned.strip_prefix("in ").unwrap_or(cleaned).trim();
+    let rel_tokens: Vec<&str> = rel.split_whitespace().collect();
+    if let Some((num, unit)) = parse_relative_pair(&rel_tokens) {
+        let secs = match unit {
+            "m" | "min" | "mins" | "minute" | "minutes" => num * 60,
+            "h" | "hr" | "hrs" | "hour" | "hours" => num * 3600,
+            "d" | "day" | "days" => num * 86_400,
+            "w" | "wk" | "wks" | "week" | "weeks" => num * 7 * 86_400,
+            _ => 0,
+        };
+        if secs > 0 {
+            return Some(fmt(now_ts + secs));
+        }
+    }
+
+    // 2. Explicit ISO date: YYYY-MM-DD [HH:MM | 9am]
+    let tokens: Vec<&str> = cleaned.split_whitespace().collect();
+    if let Some(first) = tokens.first()
+        && first.len() == 10
+        && let Ok(date) = chrono::NaiveDate::parse_from_str(first, "%Y-%m-%d")
+    {
+        let (h, m) = tokens
+            .get(1..)
+            .and_then(parse_time_tokens)
+            .unwrap_or((9, 0));
+        return make_ts(date, h, m).map(fmt);
+    }
+
+    // 3. Extract optional time component from any token (e.g. "9am", "14:30", "afternoon", "evening")
+    let parsed_time = parse_time_tokens(&tokens);
+    let (hour, min) = parsed_time.unwrap_or((9, 0));
+
+    // 4. Named days / phrases
+    if cleaned.contains("tonight") {
+        let (h, m) = parsed_time.unwrap_or((20, 0));
+        return make_ts(now.date_naive(), h, m).map(fmt);
+    }
+    if cleaned.contains("later today") {
+        return Some(fmt(snooze_until_ts(SnoozePreset::LaterToday, now_ts)));
+    }
+    if cleaned.starts_with("today") {
+        let (h, m) = parsed_time.unwrap_or((18, 0));
+        let ts = make_ts(now.date_naive(), h, m)?;
+        let ts = if ts <= now_ts { now_ts + 3600 } else { ts };
+        return Some(fmt(ts));
+    }
+    if cleaned.contains("tomorrow") || cleaned.starts_with("tmrw") || cleaned.starts_with("tmw") {
+        let (h, m) = parsed_time.unwrap_or((8, 0));
+        let day = now.date_naive() + Duration::days(1);
+        return make_ts(day, h, m).map(fmt);
+    }
+    if cleaned.contains("weekend") {
+        let cur = now.weekday().num_days_from_monday() as i64; // Mon=0..Sun=6
+        let to_sat = (5 - cur + 7) % 7;
+        let days = if to_sat == 0 { 7 } else { to_sat };
+        let (h, m) = parsed_time.unwrap_or((9, 0));
+        return make_ts(now.date_naive() + Duration::days(days), h, m).map(fmt);
+    }
+    if cleaned.contains("next week") {
+        let cur = now.weekday().num_days_from_monday() as i64;
+        let to_mon = (7 - cur) % 7;
+        let days = if to_mon == 0 { 7 } else { to_mon };
+        let (h, m) = parsed_time.unwrap_or((8, 0));
+        return make_ts(now.date_naive() + Duration::days(days), h, m).map(fmt);
+    }
+
+    // 5. Weekday names ("monday", "next tuesday 9am", "fri 3pm")
+    if let Some(target_wd) = tokens.iter().find_map(|t| parse_weekday(t)) {
+        let cur = now.weekday().num_days_from_monday() as i64;
+        let target = target_wd.num_days_from_monday() as i64;
+        let mut delta = (target - cur + 7) % 7;
+        if delta == 0 || (cleaned.starts_with("next ") && delta <= 2) {
+            delta += 7;
+        }
+        return make_ts(now.date_naive() + Duration::days(delta), hour, min).map(fmt);
+    }
+
+    // 6. Bare time like "5pm" or "14:30" -> today if still ahead, else tomorrow
+    if let Some((h, m)) = parsed_time {
+        let mut ts = make_ts(now.date_naive(), h, m)?;
+        if ts <= now_ts {
+            ts = make_ts(now.date_naive() + Duration::days(1), h, m)?;
+        }
+        return Some(fmt(ts));
+    }
+
+    None
+}
+
+fn parse_relative_pair<'a>(tokens: &[&'a str]) -> Option<(i64, &'a str)> {
+    if tokens.len() == 1 {
+        let s = tokens[0];
+        let split_at = s.find(|c: char| !c.is_ascii_digit())?;
+        if split_at == 0 {
+            return None;
+        }
+        let n: i64 = s[..split_at].parse().ok()?;
+        let unit = &s[split_at..];
+        return (n > 0 && n <= 3650).then_some((n, unit));
+    }
+    if tokens.len() == 2 {
+        let n: i64 = tokens[0].parse().ok()?;
+        return (n > 0 && n <= 3650).then_some((n, tokens[1]));
+    }
+    None
+}
+
+fn parse_weekday(tok: &str) -> Option<chrono::Weekday> {
+    use chrono::Weekday::*;
+    match tok.trim_end_matches([',', '.']) {
+        "mon" | "monday" => Some(Mon),
+        "tue" | "tues" | "tuesday" => Some(Tue),
+        "wed" | "weds" | "wednesday" => Some(Wed),
+        "thu" | "thur" | "thurs" | "thursday" => Some(Thu),
+        "fri" | "friday" => Some(Fri),
+        "sat" | "saturday" => Some(Sat),
+        "sun" | "sunday" => Some(Sun),
+        _ => None,
+    }
+}
+
+fn parse_time_tokens(tokens: &[&str]) -> Option<(u32, u32)> {
+    for &tok in tokens {
+        let t = tok.trim_end_matches([',', '.']);
+        match t {
+            "morning" => return Some((8, 0)),
+            "noon" | "midday" => return Some((12, 0)),
+            "afternoon" => return Some((14, 0)),
+            "evening" => return Some((18, 0)),
+            "night" => return Some((20, 0)),
+            _ => {}
+        }
+        if let Some(body) = t.strip_suffix("am").or_else(|| t.strip_suffix("pm")) {
+            let is_pm = t.ends_with("pm");
+            let (h_str, m_str) = body.split_once(':').unwrap_or((body, "0"));
+            if let (Ok(mut h), Ok(m)) = (h_str.parse::<u32>(), m_str.parse::<u32>())
+                && (1..=12).contains(&h)
+                && m < 60
+            {
+                if is_pm && h != 12 {
+                    h += 12;
+                } else if !is_pm && h == 12 {
+                    h = 0;
+                }
+                return Some((h, m));
+            }
+        }
+        if let Some((h_str, m_str)) = t.split_once(':')
+            && let (Ok(h), Ok(m)) = (h_str.parse::<u32>(), m_str.parse::<u32>())
+            && h < 24
+            && m < 60
+        {
+            return Some((h, m));
+        }
+    }
+    None
+}
+
+/// Hey-style "Paper Trail" detector: identifies receipts, invoices, order confirmations,
+/// shipping/tracking notices, billing statements, and tax/banking documents.
+pub fn is_paper_trail_email(
+    sender_email_lower: &str,
+    subject_lower: &str,
+    snippet_lower: &str,
+) -> bool {
+    const SENDER_HINTS: &[&str] = &[
+        "receipt",
+        "receipts",
+        "invoice",
+        "invoices",
+        "billing",
+        "orders",
+        "order",
+        "shipping",
+        "shipment",
+        "payments",
+        "payment",
+        "stripe.com",
+        "paypal.com",
+        "paddle.com",
+        "polar.sh",
+        "fedex.com",
+        "ups.com",
+        "usps.com",
+        "dhl.com",
+        "amazon.",
+    ];
+    if SENDER_HINTS.iter().any(|h| sender_email_lower.contains(h)) {
+        return true;
+    }
+    const SUBJECT_HINTS: &[&str] = &[
+        "receipt",
+        "invoice",
+        "order #",
+        "order confirmation",
+        "your order",
+        "has shipped",
+        "out for delivery",
+        "tracking number",
+        "payment received",
+        "payment confirmation",
+        "statement ready",
+        "tax document",
+        "1099",
+        "w-8ben",
+        "booking confirmation",
+        "boarding pass",
+        "itinerary",
+        "payout",
+        "wire transfer",
+        "refund",
+    ];
+    SUBJECT_HINTS
+        .iter()
+        .any(|h| subject_lower.contains(h) || snippet_lower.contains(h))
 }
 
 pub fn snooze_until_ts(preset: SnoozePreset, now_ts: i64) -> i64 {

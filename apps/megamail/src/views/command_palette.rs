@@ -9,7 +9,8 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
 
-use crate::store::{Density, FolderKind, SnoozePreset, ThemePreset, UiScale, UserPrefs};
+use crate::store::triage::{parse_natural_datetime, unix_now};
+use crate::store::{Density, FolderKind, SnoozePreset, SortMode, ThemePreset, UiScale, UserPrefs};
 use crate::ui::atoms::{container_card, hairline_h, kbd_hint};
 use crate::ui::icons;
 use crate::ui::motion;
@@ -33,10 +34,15 @@ pub enum PaletteCommand {
     ToggleVip,
     ToggleRead,
     Snooze(SnoozePreset),
+    SnoozeNatural(String),
+    RemindNatural(String),
+    SortBy(SortMode),
+    SweepSender { keep_latest: bool, trash: bool },
     Unsubscribe,
     ScreenerAllow,
     ScreenerBlock,
     OpenFolder(FolderKind),
+    OpenFiles,
     OpenSubscriptions,
     CycleLayout,
     CycleReaderMode,
@@ -224,6 +230,47 @@ fn catalog() -> Vec<PaletteItem> {
             kbd: None,
             icon: icons::sparkles(),
             cmd: PaletteCommand::OpenFolder(FolderKind::Important),
+        },
+        PaletteItem {
+            title: "Go to Paper Trail (Receipts & Orders)",
+            group: "Navigate",
+            kbd: None,
+            icon: icons::file_text(),
+            cmd: PaletteCommand::OpenFolder(FolderKind::PaperTrail),
+        },
+        PaletteItem {
+            title: "Open Files (Attachment Gallery)",
+            group: "Navigate",
+            kbd: None,
+            icon: icons::attachment(),
+            cmd: PaletteCommand::OpenFiles,
+        },
+        PaletteItem {
+            title: "Sort: Group by sender",
+            group: "View",
+            kbd: None,
+            icon: icons::user(),
+            cmd: PaletteCommand::SortBy(SortMode::GroupBySender),
+        },
+        PaletteItem {
+            title: "Sweep: Archive all from selected sender",
+            group: "Triage",
+            kbd: None,
+            icon: icons::archive(),
+            cmd: PaletteCommand::SweepSender {
+                keep_latest: false,
+                trash: false,
+            },
+        },
+        PaletteItem {
+            title: "Sweep: Keep latest & archive older from sender",
+            group: "Triage",
+            kbd: None,
+            icon: icons::archive(),
+            cmd: PaletteCommand::SweepSender {
+                keep_latest: true,
+                trash: false,
+            },
         },
         PaletteItem {
             title: "Go to All Mail",
@@ -414,6 +461,7 @@ pub struct CommandPaletteView {
     focus_handle: FocusHandle,
     query_input: Entity<InputState>,
     all_items: Vec<PaletteItem>,
+    dynamic_items: Vec<(String, &'static str, IconName, PaletteCommand)>,
     filtered: Vec<usize>,
     selected_idx: usize,
     executed: bool,
@@ -456,6 +504,7 @@ impl CommandPaletteView {
             focus_handle: cx.focus_handle(),
             query_input,
             all_items,
+            dynamic_items: Vec::new(),
             filtered,
             selected_idx: 0,
             executed: false,
@@ -466,6 +515,29 @@ impl CommandPaletteView {
 
     fn apply_filter(&mut self, query: &str) {
         let needle = query.trim().to_ascii_lowercase();
+        self.dynamic_items.clear();
+        if let Some((_, nice)) = parse_natural_datetime(&needle, unix_now()) {
+            let is_remind_first = needle.starts_with("remind");
+            let snooze_entry = (
+                format!("Snooze thread until {nice}"),
+                "Smart Date",
+                icons::clock(),
+                PaletteCommand::SnoozeNatural(needle.clone()),
+            );
+            let remind_entry = (
+                format!("Remind if no reply by {nice}"),
+                "Smart Date",
+                icons::bell(),
+                PaletteCommand::RemindNatural(needle.clone()),
+            );
+            if is_remind_first {
+                self.dynamic_items.push(remind_entry);
+                self.dynamic_items.push(snooze_entry);
+            } else {
+                self.dynamic_items.push(snooze_entry);
+                self.dynamic_items.push(remind_entry);
+            }
+        }
         if needle.is_empty() {
             self.filtered = (0..self.all_items.len()).collect();
         } else {
@@ -483,11 +555,21 @@ impl CommandPaletteView {
         self.selected_idx = 0;
     }
 
+    fn total_visible(&self) -> usize {
+        self.dynamic_items.len() + self.filtered.len()
+    }
+
     fn execute_selected(&mut self, cx: &mut Context<Self>) {
         if self.executed {
             return;
         }
-        if let Some(&item_idx) = self.filtered.get(self.selected_idx) {
+        if let Some((_, _, _, cmd)) = self.dynamic_items.get(self.selected_idx) {
+            self.executed = true;
+            cx.emit(PaletteEvent::Execute(cmd.clone()));
+            return;
+        }
+        let static_pos = self.selected_idx.saturating_sub(self.dynamic_items.len());
+        if let Some(&item_idx) = self.filtered.get(static_pos) {
             self.executed = true;
             let cmd = self.all_items[item_idx].cmd.clone();
             cx.emit(PaletteEvent::Execute(cmd));
@@ -495,18 +577,19 @@ impl CommandPaletteView {
     }
 
     fn on_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let total = self.total_visible();
         match ev.keystroke.key.as_str() {
             "escape" => cx.emit(PaletteEvent::Close),
             "down" => {
-                if !self.filtered.is_empty() {
-                    self.selected_idx = (self.selected_idx + 1) % self.filtered.len();
+                if total > 0 {
+                    self.selected_idx = (self.selected_idx + 1) % total;
                     cx.notify();
                 }
             }
             "up" => {
-                if !self.filtered.is_empty() {
+                if total > 0 {
                     self.selected_idx = if self.selected_idx == 0 {
-                        self.filtered.len() - 1
+                        total - 1
                     } else {
                         self.selected_idx - 1
                     };
@@ -540,7 +623,7 @@ impl Render for CommandPaletteView {
             .gap(px(SP_4 / 2.0))
             .p(px(SP_4));
 
-        if self.filtered.is_empty() {
+        if self.dynamic_items.is_empty() && self.filtered.is_empty() {
             list = list.child(
                 div()
                     .w_full()
@@ -550,12 +633,66 @@ impl Render for CommandPaletteView {
                     .justify_center()
                     .text_size(px(TYPE_BODY_S))
                     .text_color(tokens.text_muted)
-                    .child("No matching commands"),
+                    .child("No matching commands (tip: try 'snooze next tuesday 9am')"),
             );
         } else {
+            for (pos, (title, group, icon, cmd)) in self.dynamic_items.iter().enumerate() {
+                let selected = pos == self.selected_idx;
+                let cmd = cmd.clone();
+                let entity_click = entity.clone();
+                list = list.child(
+                    div()
+                        .id(("palette-dyn-row", pos))
+                        .w_full()
+                        .h(px(34.0))
+                        .px(px(SP_8))
+                        .rounded(px(RADIUS_MD))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(SP_8))
+                        .cursor_pointer()
+                        .when(selected, |el| {
+                            el.bg(tokens.selected_bg).text_color(tokens.selected_fg)
+                        })
+                        .when(!selected, |el| {
+                            el.text_color(tokens.text_primary)
+                                .hover(move |s| s.bg(tokens.hover_bg))
+                        })
+                        .on_click(move |_, _, cx| {
+                            entity_click.update(cx, |_, cx| {
+                                cx.emit(PaletteEvent::Execute(cmd.clone()));
+                            });
+                        })
+                        .child(icons::icon(
+                            icon.clone(),
+                            14.0,
+                            if selected {
+                                tokens.selected_fg
+                            } else {
+                                tokens.accent
+                            },
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .truncate()
+                                .text_size(px(TYPE_BODY_S))
+                                .font_weight(WEIGHT_MEDIUM)
+                                .child(title.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(TYPE_DETAIL))
+                                .text_color(tokens.accent)
+                                .child(*group),
+                        ),
+                );
+            }
+            let dyn_offset = self.dynamic_items.len();
             for (pos, &idx) in self.filtered.iter().enumerate() {
                 let item = &self.all_items[idx];
-                let selected = pos == self.selected_idx;
+                let selected = (pos + dyn_offset) == self.selected_idx;
                 let cmd = item.cmd.clone();
                 let entity_click = entity.clone();
 

@@ -22,6 +22,7 @@ use crate::ui::tokens::{
 };
 use crate::views::command_palette::{CommandPaletteView, PaletteCommand, PaletteEvent};
 use crate::views::composer::{ComposerEvent, ComposerView};
+use crate::views::files_view::{FilesEvent, FilesView};
 use crate::views::nav_rail::{NavEvent, NavRailView};
 use crate::views::settings_modal::{SettingsEvent, SettingsModal};
 use crate::views::setup_modal::{SetupEvent, SetupModal};
@@ -65,6 +66,7 @@ pub struct WorkspaceView {
     right_split_state: Entity<ResizableState>,
     below_split_state: Entity<ResizableState>,
     subscriptions_view: Option<Entity<SubscriptionsView>>,
+    files_view: Option<Entity<FilesView>>,
     overlay: Option<ActiveOverlay>,
     full_showing_reader: bool,
     _poll_task: Task<()>,
@@ -103,9 +105,11 @@ impl WorkspaceView {
                 }
                 NavEvent::FolderSelected => {
                     this.subscriptions_view = None;
+                    this.files_view = None;
                     this.full_showing_reader = false;
                     cx.notify();
                 }
+                NavEvent::OpenFiles => this.open_files(window, cx),
                 NavEvent::OpenSubscriptions => this.open_subscriptions(window, cx),
                 NavEvent::OpenSettings => this.open_settings(window, cx),
                 NavEvent::OpenAddAccount => this.open_setup(window, cx),
@@ -235,6 +239,7 @@ impl WorkspaceView {
             right_split_state,
             below_split_state,
             subscriptions_view: None,
+            files_view: None,
             overlay: None,
             full_showing_reader: false,
             _poll_task: poll_task,
@@ -345,6 +350,7 @@ impl WorkspaceView {
     }
 
     fn open_subscriptions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.files_view = None;
         let subs_view = cx.new(|cx| SubscriptionsView::new(self.store.clone(), cx));
         cx.subscribe_in(
             &subs_view,
@@ -362,6 +368,38 @@ impl WorkspaceView {
         self.subscriptions_view = Some(subs_view);
         self.nav_rail
             .update(cx, |rail, cx| rail.set_subscriptions_active(true, cx));
+        cx.notify();
+    }
+
+    fn open_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.subscriptions_view = None;
+        let fv = cx.new(|cx| FilesView::new(self.store.clone(), window, cx));
+        cx.subscribe_in(&fv, window, |this, _, ev: &FilesEvent, _, cx| match ev {
+            FilesEvent::Close => {
+                this.files_view = None;
+                this.nav_rail
+                    .update(cx, |rail, cx| rail.set_files_active(false, cx));
+                cx.notify();
+            }
+            FilesEvent::OpenThread(tid) => {
+                let tid = tid.clone();
+                this.files_view = None;
+                this.nav_rail
+                    .update(cx, |rail, cx| rail.set_files_active(false, cx));
+                this.store.update(cx, |s, cx| {
+                    s.open_thread_from_gallery(&tid);
+                    cx.notify();
+                });
+                if this.store.read(cx).prefs().layout == LayoutMode::Full {
+                    this.full_showing_reader = true;
+                }
+                cx.notify();
+            }
+        })
+        .detach();
+        self.files_view = Some(fv);
+        self.nav_rail
+            .update(cx, |rail, cx| rail.set_files_active(true, cx));
         cx.notify();
     }
 
@@ -457,6 +495,35 @@ impl WorkspaceView {
                 s.snooze_selected(preset);
                 cx.notify();
             }),
+            PaletteCommand::SnoozeNatural(expr) => self.store.update(cx, |s, cx| {
+                let _ = s.snooze_selected_natural(&expr);
+                cx.notify();
+            }),
+            PaletteCommand::RemindNatural(expr) => self.store.update(cx, |s, cx| {
+                let _ = s.remind_selected_natural(&expr);
+                cx.notify();
+            }),
+            PaletteCommand::SortBy(mode) => self.store.update(cx, |s, cx| {
+                s.set_sort_mode(mode);
+                cx.notify();
+            }),
+            PaletteCommand::SweepSender { keep_latest, trash } => {
+                let sender = self.store.read(cx).selected_thread_id().and_then(|id| {
+                    self.store
+                        .read(cx)
+                        .visible_threads()
+                        .iter()
+                        .find(|t| t.id == id)
+                        .map(|t| t.sender_email.clone())
+                });
+                if let Some(email) = sender {
+                    self.store.update(cx, |s, cx| {
+                        s.sweep_sender(&email, keep_latest, trash);
+                        cx.notify();
+                    });
+                }
+            }
+            PaletteCommand::OpenFiles => self.open_files(window, cx),
             PaletteCommand::Unsubscribe => self.store.update(cx, |s, cx| {
                 let _ = s.unsubscribe_selected();
                 cx.notify();
@@ -609,10 +676,13 @@ impl WorkspaceView {
                 s.clear_checked();
                 cx.notify();
             });
-        } else if self.subscriptions_view.is_some() {
+        } else if self.subscriptions_view.is_some() || self.files_view.is_some() {
             self.subscriptions_view = None;
-            self.nav_rail
-                .update(cx, |rail, cx| rail.set_subscriptions_active(false, cx));
+            self.files_view = None;
+            self.nav_rail.update(cx, |rail, cx| {
+                rail.set_subscriptions_active(false, cx);
+                rail.set_files_active(false, cx);
+            });
             cx.notify();
         } else if self.full_showing_reader {
             self.full_showing_reader = false;
@@ -742,6 +812,8 @@ impl Render for WorkspaceView {
                 .size_full()
                 .child(subs.clone())
                 .into_any_element()
+        } else if let Some(fv) = &self.files_view {
+            div().size_full().child(fv.clone()).into_any_element()
         } else {
             match prefs.layout {
                 LayoutMode::Full => {
