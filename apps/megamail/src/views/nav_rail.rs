@@ -20,6 +20,7 @@ use crate::ui::tokens::{
 #[derive(Clone, Debug)]
 pub enum NavEvent {
     Compose,
+    OpenAgentDraft(String),
     FolderSelected,
     OpenSubscriptions,
     OpenSettings,
@@ -85,6 +86,7 @@ impl Render for NavRailView {
             .iter()
             .filter(|s| !s.unsubscribed)
             .count();
+        let agent_drafts: Vec<_> = store.agent_drafts().to_vec();
         let is_demo = store.is_demo();
 
         let store_handle = self.store.clone();
@@ -372,6 +374,50 @@ impl Render for NavRailView {
                         },
                     ));
                 }
+            }
+        }
+
+        // AI Agent Review Drafts section (appears automatically when `megamail mcp` stages drafts)
+        if !agent_drafts.is_empty() {
+            folder_col = folder_col.child(div().py(px(SP_6)).child(hairline_h(&tokens)));
+            if !collapsed {
+                folder_col = folder_col.child(section_header(
+                    &tokens,
+                    &format!("Agent Drafts ({})", agent_drafts.len()),
+                ));
+            }
+            for (idx, ad) in agent_drafts.iter().take(if collapsed { 1 } else { 5 }).enumerate() {
+                let draft_id = ad.id.clone();
+                let r_ad = rail.clone();
+                let label = if !ad.subject.trim().is_empty() {
+                    ad.subject.trim().to_owned()
+                } else if !ad.mass_recipients.is_empty() {
+                    format!("Mass send ({})", ad.mass_recipients.len())
+                } else if !ad.to.trim().is_empty() {
+                    format!("To {}", ad.to.trim())
+                } else {
+                    "Agent review draft".to_owned()
+                };
+                let tip = if ad.note.trim().is_empty() {
+                    format!("Review AI draft: {label}")
+                } else {
+                    format!("{label} — {}", ad.note.trim())
+                };
+                folder_col = folder_col.child(
+                    kit_btn(
+                        ("nav-agent-draft", idx),
+                        ButtonTone::Secondary,
+                        Some(icons::sparkles()),
+                        if collapsed { None } else { Some(&label) },
+                        Some(&tip),
+                    )
+                    .w_full()
+                    .on_click(move |_, _, cx| {
+                        r_ad.update(cx, |_, cx| {
+                            cx.emit(NavEvent::OpenAgentDraft(draft_id.clone()));
+                        });
+                    }),
+                );
             }
         }
 

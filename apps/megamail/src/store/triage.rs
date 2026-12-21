@@ -139,6 +139,8 @@ pub struct TriageState {
     pub reminders: HashMap<String, i64>,
     pub unsubscribed: HashMap<String, i64>,
     pub kept_subscriptions: HashSet<String>,
+    pub pinned_threads: HashSet<String>,
+    pub vip_senders: HashSet<String>,
 }
 
 impl TriageState {
@@ -314,6 +316,36 @@ impl TriageState {
     pub fn is_unsubscribed(&self, sender_email: &str) -> bool {
         self.unsubscribed
             .contains_key(&normalize_email(sender_email))
+    }
+
+    pub fn toggle_pin(&mut self, thread_id: &str) -> bool {
+        if !self.pinned_threads.remove(thread_id) {
+            self.pinned_threads.insert(thread_id.to_owned());
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn is_pinned(&self, thread_id: &str) -> bool {
+        self.pinned_threads.contains(thread_id)
+    }
+
+    pub fn toggle_vip(&mut self, sender_email: &str) -> bool {
+        let key = normalize_email(sender_email);
+        if key.is_empty() {
+            return false;
+        }
+        if !self.vip_senders.remove(&key) {
+            self.vip_senders.insert(key);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn is_vip(&self, sender_email: &str) -> bool {
+        self.vip_senders.contains(&normalize_email(sender_email))
     }
 }
 

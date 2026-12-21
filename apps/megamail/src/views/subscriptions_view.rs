@@ -72,7 +72,8 @@ impl Render for SubscriptionsView {
         let store_handle = self.store.clone();
         let view = cx.entity();
 
-        let bulk_label = format!("Unsubscribe from {selected_count}");
+        let all_selected = active_count > 0 && selected_count == active_count;
+        let bulk_label = format!("Unsubscribe ({selected_count})");
 
         let header = div()
             .w_full()
@@ -122,33 +123,100 @@ impl Render for SubscriptionsView {
                             .child(format!("{active_count} active")),
                     ),
             )
-            .child(div().flex().flex_row().items_center().gap(px(SP_8)).when(
-                selected_count > 0,
-                |el| {
-                    let sh = store_handle.clone();
-                    let v = view.clone();
-                    el.child(action_btn(
-                        "subs-bulk-unsub",
-                        &tokens,
-                        ButtonTone::Primary,
-                        Some(icons::bell()),
-                        Some(&bulk_label),
-                        None,
-                        false,
-                        move |_, cx| {
-                            let msg = sh.update(cx, |s, cx| {
-                                let out = s.unsubscribe_selected_subscriptions();
-                                cx.notify();
-                                out
-                            });
-                            v.update(cx, |this, cx| {
-                                this.feedback = Some(msg);
-                                cx.notify();
-                            });
-                        },
-                    ))
-                },
-            ));
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(SP_6))
+                    .when(active_count > 0, |el| {
+                        let sh = store_handle.clone();
+                        let next_sel = !all_selected;
+                        el.child(action_btn(
+                            "subs-select-all",
+                            &tokens,
+                            ButtonTone::Quiet,
+                            Some(icons::check()),
+                            Some(if all_selected { "Clear" } else { "Select All" }),
+                            None,
+                            false,
+                            move |_, cx| {
+                                sh.update(cx, |s, cx| {
+                                    s.select_all_subscriptions(next_sel);
+                                    cx.notify();
+                                });
+                            },
+                        ))
+                    })
+                    .when(selected_count > 0, |el| {
+                        let sh_u = store_handle.clone();
+                        let v_u = view.clone();
+                        let sh_a = store_handle.clone();
+                        let v_a = view.clone();
+                        let sh_t = store_handle.clone();
+                        let v_t = view.clone();
+                        el.child(action_btn(
+                            "subs-bulk-unsub",
+                            &tokens,
+                            ButtonTone::Secondary,
+                            Some(icons::bell()),
+                            Some(&bulk_label),
+                            None,
+                            false,
+                            move |_, cx| {
+                                let msg = sh_u.update(cx, |s, cx| {
+                                    let out = s.unsubscribe_selected_subscriptions();
+                                    cx.notify();
+                                    out
+                                });
+                                v_u.update(cx, |this, cx| {
+                                    this.feedback = Some(msg);
+                                    cx.notify();
+                                });
+                            },
+                        ))
+                        .child(action_btn(
+                            "subs-bulk-archive",
+                            &tokens,
+                            ButtonTone::Primary,
+                            Some(icons::archive()),
+                            Some("Unsub & Archive"),
+                            None,
+                            false,
+                            move |_, cx| {
+                                let msg = sh_a.update(cx, |s, cx| {
+                                    let out = s.unsubscribe_and_cleanup_selected(false);
+                                    cx.notify();
+                                    out
+                                });
+                                v_a.update(cx, |this, cx| {
+                                    this.feedback = Some(msg);
+                                    cx.notify();
+                                });
+                            },
+                        ))
+                        .child(action_btn(
+                            "subs-bulk-trash",
+                            &tokens,
+                            ButtonTone::Negative,
+                            Some(icons::trash()),
+                            Some("Unsub & Trash"),
+                            None,
+                            false,
+                            move |_, cx| {
+                                let msg = sh_t.update(cx, |s, cx| {
+                                    let out = s.unsubscribe_and_cleanup_selected(true);
+                                    cx.notify();
+                                    out
+                                });
+                                v_t.update(cx, |this, cx| {
+                                    this.feedback = Some(msg);
+                                    cx.notify();
+                                });
+                            },
+                        ))
+                    }),
+            );
 
         let body: gpui_kit::AnyElement = if items.is_empty() {
             empty_state(

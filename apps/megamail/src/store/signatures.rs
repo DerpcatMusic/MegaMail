@@ -10,7 +10,268 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 const FILE: &str = "signatures.json";
+const SNIPPETS_FILE: &str = "snippets.json";
 const MAX_BYTES: u64 = 512 * 1024;
+
+/// Paragraph alignment for composed HTML emails.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TextAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+    Justify,
+}
+
+impl TextAlign {
+    pub const ALL: [TextAlign; 4] = [
+        TextAlign::Left,
+        TextAlign::Center,
+        TextAlign::Right,
+        TextAlign::Justify,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TextAlign::Left => "Left",
+            TextAlign::Center => "Center",
+            TextAlign::Right => "Right",
+            TextAlign::Justify => "Justify",
+        }
+    }
+
+    pub fn short(self) -> &'static str {
+        match self {
+            TextAlign::Left => "L",
+            TextAlign::Center => "C",
+            TextAlign::Right => "R",
+            TextAlign::Justify => "J",
+        }
+    }
+
+    pub fn css(self) -> &'static str {
+        match self {
+            TextAlign::Left => "left",
+            TextAlign::Center => "center",
+            TextAlign::Right => "right",
+            TextAlign::Justify => "justify",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "center" | "centre" => TextAlign::Center,
+            "right" => TextAlign::Right,
+            "justify" | "justified" => TextAlign::Justify,
+            _ => TextAlign::Left,
+        }
+    }
+}
+
+/// Email-safe typography presets for composed HTML emails.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ComposeFont {
+    #[default]
+    Sans,
+    Serif,
+    Mono,
+}
+
+impl ComposeFont {
+    pub fn label(self) -> &'static str {
+        match self {
+            ComposeFont::Sans => "Sans",
+            ComposeFont::Serif => "Serif",
+            ComposeFont::Mono => "Mono",
+        }
+    }
+
+    pub fn css_family(self) -> &'static str {
+        match self {
+            ComposeFont::Sans => "-apple-system,BlinkMacSystemFont,'Inter','Segoe UI',Roboto,Helvetica,Arial,sans-serif",
+            ComposeFont::Serif => "Georgia,'Iowan Old Style','Times New Roman',serif",
+            ComposeFont::Mono => "'JetBrains Mono','SFMono-Regular',Menlo,Consolas,monospace",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "serif" => ComposeFont::Serif,
+            "mono" | "monospace" => ComposeFont::Mono,
+            _ => ComposeFont::Sans,
+        }
+    }
+}
+
+/// Typography, alignment, and color options for rich HTML email serialization.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RichComposeOptions {
+    pub align: TextAlign,
+    pub font: ComposeFont,
+    pub font_size_px: u16,
+    pub text_color_hex: Option<String>,
+}
+
+impl Default for RichComposeOptions {
+    fn default() -> Self {
+        Self {
+            align: TextAlign::Left,
+            font: ComposeFont::Sans,
+            font_size_px: 15,
+            text_color_hex: None,
+        }
+    }
+}
+
+/// One individualized recipient in a mass mail-merge campaign.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MassRecipient {
+    pub email: String,
+    pub name: String,
+}
+
+impl MassRecipient {
+    pub fn first_name(&self) -> String {
+        let trimmed = self.name.trim();
+        if !trimmed.is_empty() {
+            return trimmed
+                .split_whitespace()
+                .next()
+                .unwrap_or(trimmed)
+                .to_owned();
+        }
+        self.email
+            .split('@')
+            .next()
+            .unwrap_or("there")
+            .split(['.', '_', '-'])
+            .next()
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                let mut ch = s.chars();
+                match ch.next() {
+                    Some(first) => format!("{}{}", first.to_uppercase(), ch.as_str()),
+                    None => "there".to_owned(),
+                }
+            })
+            .unwrap_or_else(|| "there".to_owned())
+    }
+}
+
+/// Parse newline- or semicolon-separated mass recipients (`email`, `email, Name`, `Name <email>`).
+pub fn parse_mass_recipients(raw: &str) -> Vec<MassRecipient> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for line in raw.lines().flat_map(|l| l.split(';')) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let (email, name) = if let (Some(lt), Some(gt)) = (trimmed.find('<'), trimmed.rfind('>'))
+            && lt < gt
+        {
+            (
+                trimmed[lt + 1..gt].trim().to_owned(),
+                trimmed[..lt].trim().trim_matches('"').to_owned(),
+            )
+        } else if let Some((a, b)) = trimmed.split_once(',') {
+            let a = a.trim().trim_matches('"');
+            let b = b.trim().trim_matches('"');
+            if a.contains('@') {
+                (a.to_owned(), b.to_owned())
+            } else if b.contains('@') {
+                (b.to_owned(), a.to_owned())
+            } else {
+                continue;
+            }
+        } else if trimmed.contains('@') {
+            (trimmed.to_owned(), String::new())
+        } else {
+            continue;
+        };
+        let key = email.to_ascii_lowercase();
+        if !email.contains('@') || !email.contains('.') || !seen.insert(key) {
+            continue;
+        }
+        out.push(MassRecipient { email, name });
+    }
+    out
+}
+
+/// Replace `{{name}}`, `{{first_name}}`, and `{{email}}` merge placeholders for one recipient.
+pub fn apply_merge_vars(template: &str, recipient: &MassRecipient) -> String {
+    let full_name = if recipient.name.trim().is_empty() {
+        recipient.first_name()
+    } else {
+        recipient.name.trim().to_owned()
+    };
+    template
+        .replace("{{name}}", &full_name)
+        .replace("{{first_name}}", &recipient.first_name())
+        .replace("{{email}}", recipient.email.trim())
+}
+
+/// Reusable quick reply / outreach snippet (Superhuman-style templates).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuickSnippet {
+    pub id: String,
+    pub name: String,
+    pub subject: String,
+    pub body: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SnippetStore {
+    pub snippets: Vec<QuickSnippet>,
+}
+
+impl SnippetStore {
+    pub fn load_or_seed() -> Self {
+        let path = megamail_core::config::config_base()
+            .unwrap_or_else(|| std::env::temp_dir().join("megamail"))
+            .join(SNIPPETS_FILE);
+        if let Ok(file) = std::fs::File::open(&path) {
+            let mut raw = String::new();
+            if file.take(MAX_BYTES).read_to_string(&mut raw).is_ok()
+                && let Ok(parsed) = serde_json::from_str::<Self>(&raw)
+                && !parsed.snippets.is_empty()
+            {
+                return parsed;
+            }
+        }
+        Self {
+            snippets: vec![
+                QuickSnippet {
+                    id: "snip-followup".into(),
+                    name: "Quick Follow-Up".into(),
+                    subject: "Following up".into(),
+                    body: "Hi {{first_name}},\n\nJust floating this back to the top of your inbox — let me know if you had a chance to take a look.\n\nBest,".into(),
+                },
+                QuickSnippet {
+                    id: "snip-call".into(),
+                    name: "Schedule Call".into(),
+                    subject: "Quick 15-min chat?".into(),
+                    body: "Hi {{first_name}},\n\nWould love to jump on a quick 15-minute call this week to align on next steps. What times work best for you?\n\nBest,".into(),
+                },
+                QuickSnippet {
+                    id: "snip-cta".into(),
+                    name: "Announcement + CTA".into(),
+                    subject: "New update".into(),
+                    body: "Hi {{first_name}},\n\n## Exciting News\n\nWe just shipped our latest update and wanted you to be the first to check it out.\n\n[btn: View Update](https://example.com)\n\nLet me know what you think!".into(),
+                },
+                QuickSnippet {
+                    id: "snip-support".into(),
+                    name: "Support Ack".into(),
+                    subject: "Re: Support Request".into(),
+                    body: "Hi {{first_name}},\n\nThanks for reaching out! We've received your message and are looking into it now — we'll get back to you shortly.\n\nBest,".into(),
+                },
+            ],
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SignatureStyle {
@@ -290,20 +551,48 @@ impl SignatureStore {
     }
 }
 
-/// Convert composer rich-markdown body + optional fancy signature into clean multipart HTML.
-pub fn compose_body_to_html(body: &str, signature: Option<&EmailSignature>) -> String {
-    let mut html = String::with_capacity(body.len() + 512);
-    html.push_str(
-        "<div style=\"font-family:-apple-system,BlinkMacSystemFont,'Inter','Segoe UI',sans-serif;font-size:14.5px;line-height:1.6;color:#18181B;\">",
-    );
+/// Convert composer body + typography/alignment/color options + optional fancy signature
+/// into email-client-safe inline-CSS HTML.
+pub fn compose_rich_to_html(
+    body: &str,
+    opts: &RichComposeOptions,
+    signature: Option<&EmailSignature>,
+) -> String {
+    let align_css = opts.align.css();
+    let font_css = opts.font.css_family();
+    let size_px = opts.font_size_px.clamp(11, 24);
+    let ink = opts
+        .text_color_hex
+        .as_deref()
+        .map(sanitize_hex)
+        .unwrap_or_else(|| "#18181B".to_owned());
+
+    let mut html = String::with_capacity(body.len() + 768);
+    html.push_str(&format!(
+        "<div style=\"font-family:{font_css};font-size:{size_px}px;line-height:1.65;color:{ink};text-align:{align_css};\">"
+    ));
 
     let mut in_ul = false;
+    let mut in_ol = false;
     let mut in_quote = false;
     let mut para_buf: Vec<String> = Vec::new();
 
+    let close_lists = |html: &mut String, in_ul: &mut bool, in_ol: &mut bool| {
+        if *in_ul {
+            html.push_str("</ul>");
+            *in_ul = false;
+        }
+        if *in_ol {
+            html.push_str("</ol>");
+            *in_ol = false;
+        }
+    };
+
     let flush_para = |buf: &mut Vec<String>, out: &mut String| {
         if !buf.is_empty() {
-            out.push_str("<p style=\"margin:0 0 10px 0;\">");
+            out.push_str(&format!(
+                "<p style=\"margin:0 0 10px 0;text-align:{align_css};\">"
+            ));
             out.push_str(&buf.join("<br>"));
             out.push_str("</p>");
             buf.clear();
@@ -314,10 +603,7 @@ pub fn compose_body_to_html(body: &str, signature: Option<&EmailSignature>) -> S
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             flush_para(&mut para_buf, &mut html);
-            if in_ul {
-                html.push_str("</ul>");
-                in_ul = false;
-            }
+            close_lists(&mut html, &mut in_ul, &mut in_ol);
             if in_quote {
                 html.push_str("</blockquote>");
                 in_quote = false;
@@ -326,10 +612,7 @@ pub fn compose_body_to_html(body: &str, signature: Option<&EmailSignature>) -> S
         }
         if trimmed == "---" || trimmed == "***" {
             flush_para(&mut para_buf, &mut html);
-            if in_ul {
-                html.push_str("</ul>");
-                in_ul = false;
-            }
+            close_lists(&mut html, &mut in_ul, &mut in_ol);
             if in_quote {
                 html.push_str("</blockquote>");
                 in_quote = false;
@@ -337,52 +620,96 @@ pub fn compose_body_to_html(body: &str, signature: Option<&EmailSignature>) -> S
             html.push_str("<hr style=\"border:0;border-top:1px solid #E4E4E7;margin:14px 0;\">");
             continue;
         }
+        if let Some((btn_label, btn_url)) = parse_cta_button_line(trimmed) {
+            flush_para(&mut para_buf, &mut html);
+            close_lists(&mut html, &mut in_ul, &mut in_ol);
+            let accent = signature
+                .map(|s| sanitize_hex(&s.accent_hex))
+                .unwrap_or_else(|| "#4F46E5".to_owned());
+            html.push_str(&format!(
+                "<div style=\"margin:14px 0;text-align:{align_css};\">\
+                 <a href=\"{btn_url}\" style=\"display:inline-block;padding:10px 20px;border-radius:8px;background-color:{accent};color:#FFFFFF;font-weight:600;text-decoration:none;\">{btn_label}</a>\
+                 </div>"
+            ));
+            continue;
+        }
+        if let Some((img_alt, img_src)) = parse_md_image_line(trimmed) {
+            flush_para(&mut para_buf, &mut html);
+            close_lists(&mut html, &mut in_ul, &mut in_ol);
+            html.push_str(&format!(
+                "<div style=\"margin:12px 0;text-align:{align_css};\">\
+                 <img src=\"{img_src}\" alt=\"{img_alt}\" style=\"max-width:100%;height:auto;border-radius:8px;\">\
+                 </div>"
+            ));
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("### ") {
+            flush_para(&mut para_buf, &mut html);
+            close_lists(&mut html, &mut in_ul, &mut in_ol);
+            html.push_str(&format!(
+                "<h4 style=\"margin:12px 0 4px 0;font-size:15px;font-weight:700;text-align:{align_css};\">{}</h4>",
+                render_inline_md(rest)
+            ));
+            continue;
+        }
         if let Some(rest) = trimmed.strip_prefix("## ") {
             flush_para(&mut para_buf, &mut html);
-            if in_ul {
-                html.push_str("</ul>");
-                in_ul = false;
-            }
+            close_lists(&mut html, &mut in_ul, &mut in_ol);
             html.push_str(&format!(
-                "<h3 style=\"margin:14px 0 6px 0;font-size:16px;font-weight:700;\">{}</h3>",
+                "<h3 style=\"margin:14px 0 6px 0;font-size:17px;font-weight:700;text-align:{align_css};\">{}</h3>",
                 render_inline_md(rest)
             ));
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix("# ") {
             flush_para(&mut para_buf, &mut html);
-            if in_ul {
-                html.push_str("</ul>");
-                in_ul = false;
-            }
+            close_lists(&mut html, &mut in_ul, &mut in_ol);
             html.push_str(&format!(
-                "<h2 style=\"margin:14px 0 8px 0;font-size:19px;font-weight:700;\">{}</h2>",
+                "<h2 style=\"margin:14px 0 8px 0;font-size:20px;font-weight:700;text-align:{align_css};\">{}</h2>",
                 render_inline_md(rest)
             ));
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
             flush_para(&mut para_buf, &mut html);
+            if in_ol {
+                html.push_str("</ol>");
+                in_ol = false;
+            }
             if in_quote {
                 html.push_str("</blockquote>");
                 in_quote = false;
             }
             if !in_ul {
-                html.push_str("<ul style=\"margin:0 0 10px 0;padding-left:20px;\">");
+                html.push_str("<ul style=\"margin:0 0 10px 0;padding-left:22px;text-align:left;\">");
                 in_ul = true;
+            }
+            html.push_str(&format!("<li>{}</li>", render_inline_md(rest)));
+            continue;
+        }
+        if let Some(rest) = strip_numbered_list_prefix(trimmed) {
+            flush_para(&mut para_buf, &mut html);
+            if in_ul {
+                html.push_str("</ul>");
+                in_ul = false;
+            }
+            if in_quote {
+                html.push_str("</blockquote>");
+                in_quote = false;
+            }
+            if !in_ol {
+                html.push_str("<ol style=\"margin:0 0 10px 0;padding-left:22px;text-align:left;\">");
+                in_ol = true;
             }
             html.push_str(&format!("<li>{}</li>", render_inline_md(rest)));
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix('>') {
             flush_para(&mut para_buf, &mut html);
-            if in_ul {
-                html.push_str("</ul>");
-                in_ul = false;
-            }
+            close_lists(&mut html, &mut in_ul, &mut in_ol);
             if !in_quote {
                 html.push_str(
-                    "<blockquote style=\"margin:8px 0;padding:4px 12px;border-left:3px solid #D4D4D8;color:#52525B;\">",
+                    "<blockquote style=\"margin:8px 0;padding:6px 12px;border-left:3px solid #D4D4D8;color:#52525B;background:#FAFAFA;\">",
                 );
                 in_quote = true;
             } else {
@@ -392,10 +719,7 @@ pub fn compose_body_to_html(body: &str, signature: Option<&EmailSignature>) -> S
             continue;
         }
 
-        if in_ul {
-            html.push_str("</ul>");
-            in_ul = false;
-        }
+        close_lists(&mut html, &mut in_ul, &mut in_ol);
         if in_quote {
             html.push_str("</blockquote>");
             in_quote = false;
@@ -404,9 +728,7 @@ pub fn compose_body_to_html(body: &str, signature: Option<&EmailSignature>) -> S
     }
 
     flush_para(&mut para_buf, &mut html);
-    if in_ul {
-        html.push_str("</ul>");
-    }
+    close_lists(&mut html, &mut in_ul, &mut in_ol);
     if in_quote {
         html.push_str("</blockquote>");
     }
@@ -416,6 +738,41 @@ pub fn compose_body_to_html(body: &str, signature: Option<&EmailSignature>) -> S
     }
     html.push_str("</div>");
     html
+}
+
+fn parse_cta_button_line(trimmed: &str) -> Option<(String, String)> {
+    let rest = trimmed.strip_prefix("[btn:")?;
+    let (label, after) = rest.split_once("](")?;
+    let url = after.strip_suffix(')')?.trim();
+    if !(url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:")) {
+        return None;
+    }
+    Some((escape_html(label.trim()), escape_html(url)))
+}
+
+fn parse_md_image_line(trimmed: &str) -> Option<(String, String)> {
+    let rest = trimmed.strip_prefix("![")?;
+    let (alt, after) = rest.split_once("](")?;
+    let src = after.strip_suffix(')')?.trim();
+    if !(src.starts_with("https://")
+        || src.starts_with("http://")
+        || src.starts_with("data:image/"))
+    {
+        return None;
+    }
+    Some((escape_html(alt.trim()), escape_html(src)))
+}
+
+fn strip_numbered_list_prefix(trimmed: &str) -> Option<&str> {
+    let dot = trimmed.find(". ")?;
+    if dot == 0 || dot > 3 {
+        return None;
+    }
+    if trimmed[..dot].bytes().all(|b| b.is_ascii_digit()) {
+        Some(&trimmed[dot + 2..])
+    } else {
+        None
+    }
 }
 
 /// Compose final `text/plain` body appending plain signature when present.
@@ -439,7 +796,8 @@ fn render_inline_md(raw: &str) -> String {
     let with_links = replace_md_links(&escaped);
     let with_code = replace_delimited(&with_links, "`", "<code style=\"padding:1px 4px;border-radius:4px;background-color:#F4F4F5;font-family:monospace;font-size:13px;\">", "</code>");
     let with_bold = replace_delimited(&with_code, "**", "<strong>", "</strong>");
-    let with_strike = replace_delimited(&with_bold, "~~", "<s>", "</s>");
+    let with_underline = replace_delimited(&with_bold, "__", "<u>", "</u>");
+    let with_strike = replace_delimited(&with_underline, "~~", "<s>", "</s>");
     replace_delimited(&with_strike, "*", "<em>", "</em>")
 }
 
@@ -538,8 +896,9 @@ mod tests {
             tagline: "Crafted with precision".into(),
             accent_hex: "#4F46E5".into(),
         };
-        let html = compose_body_to_html(
+        let html = compose_rich_to_html(
             "## Quick Update\n\nHere is **bold**, *italic*, `code`, and [Matari](https://matari-audio.com).\n\n- Item one\n- Item two",
+            &RichComposeOptions::default(),
             Some(&sig),
         );
         assert!(html.contains("<strong>bold</strong>"));
@@ -551,5 +910,34 @@ mod tests {
         let plain = compose_body_to_plain("Hello world", Some(&sig));
         assert!(plain.contains("Hello world"));
         assert!(plain.contains("Founder · Matari Audio"));
+    }
+
+    #[test]
+    fn rich_compose_alignments_cta_and_mail_merge() {
+        let opts = RichComposeOptions {
+            align: TextAlign::Center,
+            font: ComposeFont::Serif,
+            font_size_px: 17,
+            text_color_hex: None,
+        };
+        let body = "Hi {{first_name}},\n\n__Underlined__ and [btn: Book Call](https://example.com/call)\n\n1. First\n2. Second";
+        let recipients = parse_mass_recipients(
+            "Alice Chen <alice@studio.io>\nbob@label.com, Bob\ninvalid-line\nalice@studio.io",
+        );
+        assert_eq!(recipients.len(), 2);
+        assert_eq!(recipients[0].first_name(), "Alice");
+        assert_eq!(recipients[1].first_name(), "Bob");
+
+        let merged = apply_merge_vars(body, &recipients[0]);
+        assert!(merged.contains("Hi Alice,"));
+
+        let html = compose_rich_to_html(&merged, &opts, None);
+        assert!(html.contains("text-align:center"));
+        assert!(html.contains("Georgia"));
+        assert!(html.contains("font-size:17px"));
+        assert!(html.contains("<u>Underlined</u>"));
+        assert!(html.contains("<ol "));
+        assert!(html.contains("Book Call"));
+        assert!(html.contains("https://example.com/call"));
     }
 }

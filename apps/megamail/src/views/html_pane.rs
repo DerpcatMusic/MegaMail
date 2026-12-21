@@ -1,22 +1,34 @@
-//! Pure GPU-native email body reader built on GPUI Kit `TextView` (`Original` HTML,
-//! `Clean` Markdown, and `Text` modes) with optional "Open in Browser" export.
+//! Pure GPU-native email body reader powered by Dioxus Blitz (`Original` HTML with
+//! full Stylo CSS + Taffy layout + reversible Auto-Dark-Mode + link hit-testing +
+//! native drag-to-select), plus GPUI Kit `TextView` (`Clean` Markdown and selectable `Text`).
 //!
 //! Runs 100% natively on GPUI Fast (native Wayland on Hyprland, native X11 on X11)
 //! without GTK3/WebKitGTK child windows, eliminating XWayland focus stealing and
 //! synchronous X11/GTK IPC frame drops.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
+use futures::StreamExt as _;
+use futures::channel::mpsc::{UnboundedSender, unbounded};
 use gpui_kit::component::text::TextView;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Context, IntoElement, ParentElement as _, Render, SharedString, Styled as _, Window, div, px,
+    Bounds, ClipboardItem, Context, InteractiveElement as _, IntoElement, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Task, Window, div, img, px,
 };
 
 use crate::store::{ReaderMode, UserPrefs};
-use crate::ui::tokens::{RADIUS_MD, S2Tokens, SP_16, SurfaceLayer, TYPE_BODY, TYPE_BODY_S};
+use crate::ui::tokens::{
+    RADIUS_MD, RADIUS_PILL, RADIUS_SM, S2Tokens, SP_4, SP_8, SP_12, SP_16, SurfaceLayer, TYPE_BODY,
+    TYPE_BODY_S, TYPE_DETAIL, ThemeMode, WEIGHT_MEDIUM,
+};
+use crate::views::blitz_pane::{BlitzEmailSurface, strip_tracking_params};
 use crate::views::open_external_url;
-use crate::views::rich_html::RichDoc;
 
-/// Reusable retained email-body view with cached prepared documents so hover/scroll
-/// repaints never re-sanitize HTML, re-inline CSS, or re-allocate strings.
+/// Reusable retained email-body view with cached Blitz/TextView documents so hover/scroll
+/// repaints never re-sanitize HTML or re-parse CSS.
 pub struct HtmlPane {
     html_raw: Option<String>,
     text_body: String,
@@ -24,9 +36,22 @@ pub struct HtmlPane {
     mode: ReaderMode,
     images_allowed: bool,
     prefs: UserPrefs,
-    /// Pre-parsed rich GPU DOM tree for `ReaderMode::Original` (preserves backgrounds, cards, CTAs).
-    prepared_rich: RichDoc,
-    /// Fallback sanitized HTML for `TextView::html` if `RichDoc` is empty.
+    /// Retained interactive Blitz HTML/CSS document + HiDPI GPU tiles.
+    blitz: Option<BlitzEmailSurface>,
+    /// Whether to adapt light emails into dark mode when MegaMail's UI is dark.
+    auto_dark_enabled: bool,
+    /// Visual zoom multiplier for the Blitz email surface (`0.75..=1.75`).
+    zoom: f32,
+    /// Last measured width of the Blitz surface container (in logical px).
+    measured_width: Rc<Cell<f32>>,
+    /// Last measured window bounds of the Blitz surface for exact mouse -> CSS mapping.
+    surface_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Wakeup channel triggered when background remote images finish loading in Blitz.
+    net_wakeup_tx: UnboundedSender<()>,
+    _net_wakeup_task: Option<Task<()>>,
+    /// Press start position to distinguish a link click from a drag selection.
+    press_origin: Option<(f32, f32)>,
+    /// Fallback sanitized HTML for `TextView::html` if Blitz has no HTML.
     prepared_html: SharedString,
     /// Cached markdown for `TextView::markdown`, recomputed only when content changes.
     prepared_markdown: SharedString,
@@ -37,7 +62,21 @@ pub struct HtmlPane {
 }
 
 impl HtmlPane {
-    pub fn new() -> Self {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        let (net_wakeup_tx, mut net_wakeup_rx) = unbounded::<()>();
+        let wakeup_task = cx.spawn(async move |this, cx| {
+            while net_wakeup_rx.next().await.is_some() {
+                // Drain coalesced image arrivals so multiple images trigger one clean repaint.
+                while net_wakeup_rx.try_recv().is_ok() {}
+                let _ = this.update(cx, |pane, cx| {
+                    if let Some(blitz) = pane.blitz.as_mut() {
+                        blitz.poll_resources_and_repaint();
+                        cx.notify();
+                    }
+                });
+            }
+        });
+
         Self {
             html_raw: None,
             text_body: String::new(),
@@ -45,7 +84,14 @@ impl HtmlPane {
             mode: ReaderMode::Original,
             images_allowed: true,
             prefs: UserPrefs::default(),
-            prepared_rich: RichDoc::default(),
+            blitz: None,
+            auto_dark_enabled: true,
+            zoom: 1.0,
+            measured_width: Rc::new(Cell::new(720.0)),
+            surface_bounds: Rc::new(Cell::new(None)),
+            net_wakeup_tx,
+            _net_wakeup_task: Some(wakeup_task),
+            press_origin: None,
             prepared_html: SharedString::default(),
             prepared_markdown: SharedString::default(),
             prepared_plain_html: SharedString::default(),
@@ -87,11 +133,8 @@ impl HtmlPane {
         self.prefs = prefs;
 
         if html_changed {
-            self.prepared_rich = self
-                .html_raw
-                .as_deref()
-                .map(|raw| RichDoc::from_html(raw, self.images_allowed))
-                .unwrap_or_default();
+            // Invalidate retained Blitz surface so `render()` builds it with live window scale & theme.
+            self.blitz = None;
             self.prepared_html = self
                 .html_raw
                 .as_deref()
@@ -137,42 +180,368 @@ impl HtmlPane {
         }
         "(No message body)".to_owned()
     }
+
+    fn local_coords(&self, pos: gpui_kit::Point<Pixels>) -> Option<(f32, f32)> {
+        let bounds = self.surface_bounds.get()?;
+        let lx = f32::from(pos.x - bounds.origin.x);
+        let ly = f32::from(pos.y - bounds.origin.y);
+        if lx < 0.0 || ly < 0.0 {
+            return None;
+        }
+        Some((lx, ly))
+    }
+
+    fn copy_selected_text(&self, cx: &mut Context<Self>) -> bool {
+        if let Some(text) = self.blitz.as_ref().and_then(|b| b.selected_text()) {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            return true;
+        }
+        false
+    }
 }
 
 impl Render for HtmlPane {
-    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tokens = S2Tokens::from_prefs(window, &self.prefs);
 
         match self.mode {
             ReaderMode::Original => {
-                if !self.prepared_rich.is_empty() {
-                    div()
+                if let Some(raw_html) = self.html_raw.as_deref()
+                    && !raw_html.trim().is_empty()
+                {
+                    let is_dark = tokens.mode == ThemeMode::Dark;
+                    let dark_adapt = is_dark && self.auto_dark_enabled;
+                    let theme = tokens.blitz_theme();
+                    let width = self.measured_width.get().clamp(320.0, 1600.0);
+                    let scale = window.scale_factor();
+
+                    if let Some(blitz) = self.blitz.as_mut() {
+                        blitz.update_presentation(width, scale, self.zoom, dark_adapt, theme);
+                    } else {
+                        self.blitz = Some(BlitzEmailSurface::load(
+                            raw_html,
+                            width,
+                            scale,
+                            self.zoom,
+                            self.images_allowed,
+                            dark_adapt,
+                            theme,
+                            Some(self.net_wakeup_tx.clone()),
+                        ));
+                    }
+
+                    let entity = cx.entity().clone();
+                    let hovered_link = self
+                        .blitz
+                        .as_ref()
+                        .and_then(|b| b.hovered_link.clone());
+                    let has_selection = self
+                        .blitz
+                        .as_ref()
+                        .and_then(|b| b.selected_text())
+                        .is_some();
+                    let tiles = self
+                        .blitz
+                        .as_ref()
+                        .map(|b| b.tiles.clone())
+                        .unwrap_or_default();
+
+                    let zoom_pct = (self.zoom * 100.0).round() as i32;
+                    let controls_bar = div()
                         .w_full()
-                        .child(self.prepared_rich.render(&tokens, self.doc_revision))
-                } else if !self.prepared_html.trim().is_empty() {
-                    div()
-                        .w_full()
-                        .p(px(tokens.sp(SP_16)))
-                        .rounded(px(RADIUS_MD))
-                        .bg(tokens.surface(SurfaceLayer::Layer2))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(SP_8))
+                        .px(px(SP_12))
+                        .py(px(SP_4))
+                        .border_b_1()
+                        .border_color(tokens.border)
+                        .bg(tokens.surface(SurfaceLayer::Layer1))
                         .child(
                             div()
-                                .w_full()
-                                .max_w(px(tokens.reader_max_w()))
-                                .mx_auto()
-                                .text_color(tokens.text_primary)
-                                .text_size(px(tokens.text(TYPE_BODY)))
-                                .child(
-                                    TextView::html(
-                                        ("email-html-native", self.doc_revision),
-                                        self.prepared_html.clone(),
+                                .flex()
+                                .items_center()
+                                .gap(px(SP_8))
+                                .text_size(px(TYPE_DETAIL))
+                                .text_color(tokens.text_secondary)
+                                .when(is_dark, |row| {
+                                    let e = entity.clone();
+                                    let active = self.auto_dark_enabled;
+                                    row.child(
+                                        div()
+                                            .id("blitz-auto-dark-toggle")
+                                            .cursor_pointer()
+                                            .px(px(SP_8))
+                                            .py(px(2.0))
+                                            .rounded(px(RADIUS_PILL))
+                                            .border_1()
+                                            .border_color(if active {
+                                                tokens.accent
+                                            } else {
+                                                tokens.border
+                                            })
+                                            .bg(if active {
+                                                tokens.accent_soft
+                                            } else {
+                                                tokens.surface(SurfaceLayer::Layer2)
+                                            })
+                                            .text_color(if active {
+                                                tokens.accent
+                                            } else {
+                                                tokens.text_secondary
+                                            })
+                                            .font_weight(WEIGHT_MEDIUM)
+                                            .on_click(move |_, _, cx| {
+                                                e.update(cx, |pane, cx| {
+                                                    pane.auto_dark_enabled =
+                                                        !pane.auto_dark_enabled;
+                                                    cx.notify();
+                                                });
+                                            })
+                                            .child(if active {
+                                                "Auto Dark"
+                                            } else {
+                                                "Original Light"
+                                            }),
                                     )
-                                    .selectable(true)
-                                    .scrollable(false),
-                                ),
+                                })
+                                .when(has_selection, |row| {
+                                    let e = entity.clone();
+                                    row.child(
+                                        div()
+                                            .id("blitz-copy-sel")
+                                            .cursor_pointer()
+                                            .px(px(SP_8))
+                                            .py(px(2.0))
+                                            .rounded(px(RADIUS_PILL))
+                                            .bg(tokens.accent)
+                                            .text_color(tokens.on_accent)
+                                            .font_weight(WEIGHT_MEDIUM)
+                                            .on_click(move |_, _, cx| {
+                                                e.update(cx, |pane, cx| {
+                                                    pane.copy_selected_text(cx);
+                                                });
+                                            })
+                                            .child("Copy Selection"),
+                                    )
+                                }),
                         )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(SP_4))
+                                .text_size(px(TYPE_DETAIL))
+                                .text_color(tokens.text_secondary)
+                                .child({
+                                    let e = entity.clone();
+                                    div()
+                                        .id("blitz-zoom-out")
+                                        .cursor_pointer()
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(RADIUS_SM))
+                                        .hover(|s| s.bg(tokens.hover_bg))
+                                        .on_click(move |_, _, cx| {
+                                            e.update(cx, |pane, cx| {
+                                                pane.zoom = (pane.zoom - 0.1).clamp(0.7, 1.8);
+                                                cx.notify();
+                                            });
+                                        })
+                                        .child("-")
+                                })
+                                .child({
+                                    let e = entity.clone();
+                                    div()
+                                        .id("blitz-zoom-reset")
+                                        .cursor_pointer()
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(RADIUS_SM))
+                                        .hover(|s| s.bg(tokens.hover_bg))
+                                        .on_click(move |_, _, cx| {
+                                            e.update(cx, |pane, cx| {
+                                                pane.zoom = 1.0;
+                                                cx.notify();
+                                            });
+                                        })
+                                        .child(format!("{zoom_pct}%"))
+                                })
+                                .child({
+                                    let e = entity.clone();
+                                    div()
+                                        .id("blitz-zoom-in")
+                                        .cursor_pointer()
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(RADIUS_SM))
+                                        .hover(|s| s.bg(tokens.hover_bg))
+                                        .on_click(move |_, _, cx| {
+                                            e.update(cx, |pane, cx| {
+                                                pane.zoom = (pane.zoom + 0.1).clamp(0.7, 1.8);
+                                                cx.notify();
+                                            });
+                                        })
+                                        .child("+")
+                                }),
+                        );
+
+                    let bounds_cell = self.surface_bounds.clone();
+                    let width_cell = self.measured_width.clone();
+                    let entity_resize = entity.clone();
+                    let entity_down = entity.clone();
+                    let entity_move = entity.clone();
+                    let entity_up = entity.clone();
+                    let entity_key = entity.clone();
+
+                    let mut surface_div = div()
+                        .id(("blitz-email-surface", self.doc_revision))
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .on_key_down(move |ev, _, cx| {
+                            if (ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform)
+                                && ev.keystroke.key.eq_ignore_ascii_case("c")
+                            {
+                                entity_key.update(cx, |pane, cx| {
+                                    pane.copy_selected_text(cx);
+                                });
+                            } else if ev.keystroke.key.eq_ignore_ascii_case("escape") {
+                                entity_key.update(cx, |pane, cx| {
+                                    if let Some(blitz) = pane.blitz.as_mut() {
+                                        blitz.clear_selection();
+                                        cx.notify();
+                                    }
+                                });
+                            }
+                        })
+                        .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, _, cx| {
+                            entity_down.update(cx, |pane, cx| {
+                                if let Some((lx, ly)) = pane.local_coords(ev.position) {
+                                    pane.press_origin = Some((lx, ly));
+                                    if let Some(blitz) = pane.blitz.as_mut() {
+                                        blitz.begin_selection(lx, ly);
+                                        cx.notify();
+                                    }
+                                }
+                            });
+                        })
+                        .on_mouse_move(move |ev: &MouseMoveEvent, _, cx| {
+                            entity_move.update(cx, |pane, cx| {
+                                if let Some((lx, ly)) = pane.local_coords(ev.position) {
+                                    let mut changed = false;
+                                    if let Some(blitz) = pane.blitz.as_mut() {
+                                        if blitz.is_dragging {
+                                            if blitz.extend_selection(lx, ly) {
+                                                changed = true;
+                                            }
+                                        } else {
+                                            let link = blitz.link_at(lx, ly);
+                                            if blitz.hovered_link != link {
+                                                blitz.hovered_link = link;
+                                                changed = true;
+                                            }
+                                        }
+                                    }
+                                    if changed {
+                                        cx.notify();
+                                    }
+                                }
+                            });
+                        })
+                        .on_mouse_up(MouseButton::Left, move |ev: &MouseUpEvent, _, cx| {
+                            entity_up.update(cx, |pane, cx| {
+                                let origin = pane.press_origin.take();
+                                let local = pane.local_coords(ev.position);
+                                let mut clicked_link: Option<String> = None;
+                                if let Some(blitz) = pane.blitz.as_mut() {
+                                    blitz.end_selection();
+                                    if let (Some((ox, oy)), Some((lx, ly))) = (origin, local) {
+                                        let dist = ((lx - ox).powi(2) + (ly - oy).powi(2)).sqrt();
+                                        if dist < 5.0 {
+                                            clicked_link = blitz.link_at(lx, ly);
+                                        }
+                                    }
+                                }
+                                if let Some(url) = clicked_link {
+                                    let clean_url = strip_tracking_params(&url);
+                                    open_external_url(&clean_url);
+                                }
+                                cx.notify();
+                            });
+                        });
+
+                    if hovered_link.is_some() {
+                        surface_div = surface_div.cursor_pointer();
+                    }
+
+                    let tiles_column = div()
+                        .w_full()
+                        .on_children_prepainted(move |children_bounds, _, cx| {
+                            if let Some(first) = children_bounds.first() {
+                                bounds_cell.set(Some(*first));
+                                let w = f32::from(first.size.width);
+                                if w >= 280.0 && (w - width_cell.get()).abs() > 8.0 {
+                                    width_cell.set(w);
+                                    entity_resize.update(cx, |_, cx| cx.notify());
+                                }
+                            }
+                        })
+                        .child(div().w_full().flex().flex_col().children(
+                            tiles.into_iter().map(|tile| {
+                                img(tile.image)
+                                    .w(px(tile.css_w))
+                                    .h(px(tile.css_h))
+                            }),
+                        ));
+
+                    let mut wrapper = div()
+                        .w_full()
+                        .rounded(px(RADIUS_MD))
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(tokens.border)
+                        .bg(if dark_adapt {
+                            tokens.surface(SurfaceLayer::Layer2)
+                        } else {
+                            tokens.surface(SurfaceLayer::Layer1)
+                        })
+                        .flex()
+                        .flex_col()
+                        .child(controls_bar)
+                        .child(surface_div.child(tiles_column));
+
+                    if let Some(url) = hovered_link {
+                        let clean_preview = strip_tracking_params(&url);
+                        let short = if clean_preview.len() > 88 {
+                            format!("{}…", &clean_preview[..88])
+                        } else {
+                            clean_preview
+                        };
+                        wrapper = wrapper.child(
+                            div()
+                                .w_full()
+                                .px(px(SP_12))
+                                .py(px(SP_4))
+                                .border_t_1()
+                                .border_color(tokens.border)
+                                .bg(tokens.surface(SurfaceLayer::Layer1))
+                                .text_size(px(TYPE_DETAIL))
+                                .text_color(tokens.accent)
+                                .truncate()
+                                .child(short),
+                        );
+                    }
+
+                    wrapper
                 } else {
-                    render_selectable_plain_text(&tokens, self.doc_revision, self.prepared_plain_html.clone())
+                    render_selectable_plain_text(
+                        &tokens,
+                        self.doc_revision,
+                        self.prepared_plain_html.clone(),
+                    )
                 }
             }
             ReaderMode::Clean => div()
@@ -196,9 +565,11 @@ impl Render for HtmlPane {
                             .scrollable(false),
                         ),
                 ),
-            ReaderMode::Text => {
-                render_selectable_plain_text(&tokens, self.doc_revision, self.prepared_plain_html.clone())
-            }
+            ReaderMode::Text => render_selectable_plain_text(
+                &tokens,
+                self.doc_revision,
+                self.prepared_plain_html.clone(),
+            ),
         }
     }
 }
@@ -889,8 +1260,27 @@ mod tests {
 
     #[test]
     fn html_pane_prefers_clean_markdown_when_present() {
-        let mut pane = HtmlPane::new();
-        pane.text_body = "plain fallback".to_owned();
+        let (tx, _rx) = unbounded();
+        let mut pane = HtmlPane {
+            html_raw: None,
+            text_body: "plain fallback".to_owned(),
+            clean_markdown: String::new(),
+            mode: ReaderMode::Original,
+            images_allowed: true,
+            prefs: UserPrefs::default(),
+            blitz: None,
+            auto_dark_enabled: true,
+            zoom: 1.0,
+            measured_width: Rc::new(Cell::new(720.0)),
+            surface_bounds: Rc::new(Cell::new(None)),
+            net_wakeup_tx: tx,
+            _net_wakeup_task: None,
+            press_origin: None,
+            prepared_html: SharedString::default(),
+            prepared_markdown: SharedString::default(),
+            prepared_plain_html: SharedString::default(),
+            doc_revision: 0,
+        };
         assert_eq!(pane.effective_clean_markdown(), "plain fallback");
 
         pane.clean_markdown = "# Crisp Heading\n\nClean body".to_owned();
