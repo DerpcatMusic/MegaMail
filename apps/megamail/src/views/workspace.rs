@@ -42,7 +42,7 @@ enum ActiveOverlay {
     Shortcuts,
 }
 
-const POLL_INTERVAL_MS: u64 = 150;
+const POLL_INTERVAL_MS: u64 = 250;
 const NAV_RAIL_DEFAULT_PX: f32 = 200.0;
 const NAV_RAIL_MIN_PX: f32 = 170.0;
 const NAV_RAIL_MAX_PX: f32 = 320.0;
@@ -66,8 +66,6 @@ pub struct WorkspaceView {
     subscriptions_view: Option<Entity<SubscriptionsView>>,
     overlay: Option<ActiveOverlay>,
     full_showing_reader: bool,
-    open_dropdowns: usize,
-    last_webview_hidden: bool,
     _poll_task: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -86,8 +84,7 @@ impl WorkspaceView {
 
         let mut subs = Vec::new();
 
-        subs.push(cx.observe(&store, |this, _, cx| {
-            this.sync_overlay_visibility(cx);
+        subs.push(cx.observe(&store, |_, _, cx| {
             cx.notify();
         }));
 
@@ -99,13 +96,11 @@ impl WorkspaceView {
                 NavEvent::FolderSelected => {
                     this.subscriptions_view = None;
                     this.full_showing_reader = false;
-                    this.sync_overlay_visibility(cx);
                     cx.notify();
                 }
                 NavEvent::OpenSubscriptions => this.open_subscriptions(window, cx),
                 NavEvent::OpenSettings => this.open_settings(window, cx),
                 NavEvent::OpenAddAccount => this.open_setup(window, cx),
-                NavEvent::DropdownOpenChanged(open) => this.set_dropdown_open(*open, cx),
             },
         ));
 
@@ -123,7 +118,6 @@ impl WorkspaceView {
                     });
                     if this.store.read(cx).prefs().layout == LayoutMode::Full {
                         this.full_showing_reader = true;
-                        this.sync_overlay_visibility(cx);
                         cx.notify();
                     }
                 }
@@ -146,7 +140,6 @@ impl WorkspaceView {
                     let msg = this.latest_message(cx);
                     this.open_composer(msg.as_ref(), *reply_all, *forward, window, cx);
                 }
-                ThreadListEvent::DropdownOpenChanged(open) => this.set_dropdown_open(*open, cx),
             },
         ));
 
@@ -156,7 +149,6 @@ impl WorkspaceView {
             |this, _, ev: &ReaderEvent, window, cx| match ev {
                 ReaderEvent::BackToList => {
                     this.full_showing_reader = false;
-                    this.sync_overlay_visibility(cx);
                     cx.notify();
                 }
                 ReaderEvent::Reply {
@@ -172,7 +164,6 @@ impl WorkspaceView {
                         cx.notify();
                     });
                 }
-                ReaderEvent::DropdownOpenChanged(open) => this.set_dropdown_open(*open, cx),
             },
         ));
 
@@ -204,7 +195,7 @@ impl WorkspaceView {
             }
         });
 
-        let mut this = Self {
+        Self {
             focus_handle,
             store,
             nav_rail,
@@ -216,48 +207,13 @@ impl WorkspaceView {
             subscriptions_view: None,
             overlay: None,
             full_showing_reader: false,
-            open_dropdowns: 0,
-            last_webview_hidden: false,
             _poll_task: poll_task,
             _subscriptions: subs,
-        };
-        this.sync_overlay_visibility(cx);
-        this
-    }
-
-    /// Track open dropdown/context menus across all panes so the native X11 WebView
-    /// temporarily hides and never steals pointer clicks or paints over popovers.
-    pub fn set_dropdown_open(&mut self, open: bool, cx: &mut Context<Self>) {
-        if open {
-            self.open_dropdowns = self.open_dropdowns.saturating_add(1);
-        } else {
-            self.open_dropdowns = self.open_dropdowns.saturating_sub(1);
         }
-        self.sync_overlay_visibility(cx);
-    }
-
-    fn should_hide_webview(&self, cx: &Context<Self>) -> bool {
-        let layout = self.store.read(cx).prefs().layout;
-        self.overlay.is_some()
-            || self.open_dropdowns > 0
-            || self.subscriptions_view.is_some()
-            || (layout == LayoutMode::Full && !self.full_showing_reader)
-    }
-
-    fn sync_overlay_visibility(&mut self, cx: &mut Context<Self>) {
-        let hide_webview = self.should_hide_webview(cx);
-        if self.last_webview_hidden == hide_webview {
-            return;
-        }
-        self.last_webview_hidden = hide_webview;
-        self.thread_reader.update(cx, |reader, cx| {
-            reader.set_overlay_hidden(hide_webview, cx);
-        });
     }
 
     fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.overlay.take().is_some() {
-            self.sync_overlay_visibility(cx);
             window.focus(&self.focus_handle, cx);
             cx.notify();
         }
@@ -282,7 +238,6 @@ impl WorkspaceView {
         )
         .detach();
         self.overlay = Some(ActiveOverlay::Palette(palette));
-        self.sync_overlay_visibility(cx);
         cx.notify();
     }
 
@@ -318,7 +273,6 @@ impl WorkspaceView {
         )
         .detach();
         self.overlay = Some(ActiveOverlay::Composer(composer));
-        self.sync_overlay_visibility(cx);
         cx.notify();
     }
 
@@ -335,7 +289,6 @@ impl WorkspaceView {
         )
         .detach();
         self.overlay = Some(ActiveOverlay::Settings(settings));
-        self.sync_overlay_visibility(cx);
         cx.notify();
     }
 
@@ -354,7 +307,6 @@ impl WorkspaceView {
         )
         .detach();
         self.overlay = Some(ActiveOverlay::Setup(setup));
-        self.sync_overlay_visibility(cx);
         cx.notify();
     }
 
@@ -368,7 +320,6 @@ impl WorkspaceView {
                     this.subscriptions_view = None;
                     this.nav_rail
                         .update(cx, |rail, cx| rail.set_subscriptions_active(false, cx));
-                    this.sync_overlay_visibility(cx);
                     cx.notify();
                 }
             },
@@ -377,7 +328,6 @@ impl WorkspaceView {
         self.subscriptions_view = Some(subs_view);
         self.nav_rail
             .update(cx, |rail, cx| rail.set_subscriptions_active(true, cx));
-        self.sync_overlay_visibility(cx);
         cx.notify();
     }
 
@@ -448,7 +398,6 @@ impl WorkspaceView {
                     s.select_folder(kind);
                     cx.notify();
                 });
-                self.sync_overlay_visibility(cx);
             }
             PaletteCommand::OpenSubscriptions => self.open_subscriptions(window, cx),
             PaletteCommand::CycleLayout => {
@@ -456,7 +405,6 @@ impl WorkspaceView {
                     s.cycle_layout();
                     cx.notify();
                 });
-                self.sync_overlay_visibility(cx);
             }
             PaletteCommand::CycleReaderMode => self.store.update(cx, |s, cx| {
                 s.cycle_reader_mode();
@@ -482,7 +430,6 @@ impl WorkspaceView {
             }),
             PaletteCommand::ToggleShortcuts => {
                 self.overlay = Some(ActiveOverlay::Shortcuts);
-                self.sync_overlay_visibility(cx);
                 cx.notify();
             }
         }
@@ -548,7 +495,6 @@ impl WorkspaceView {
             && self.store.read(cx).selected_thread_id().is_some()
         {
             self.full_showing_reader = true;
-            self.sync_overlay_visibility(cx);
             cx.notify();
         }
     }
@@ -556,7 +502,6 @@ impl WorkspaceView {
     fn on_back_to_list(&mut self, _: &BackToList, _: &mut Window, cx: &mut Context<Self>) {
         if self.full_showing_reader {
             self.full_showing_reader = false;
-            self.sync_overlay_visibility(cx);
             cx.notify();
         }
     }
@@ -568,11 +513,9 @@ impl WorkspaceView {
             self.subscriptions_view = None;
             self.nav_rail
                 .update(cx, |rail, cx| rail.set_subscriptions_active(false, cx));
-            self.sync_overlay_visibility(cx);
             cx.notify();
         } else if self.full_showing_reader {
             self.full_showing_reader = false;
-            self.sync_overlay_visibility(cx);
             cx.notify();
         }
     }
@@ -686,7 +629,6 @@ impl Focusable for WorkspaceView {
 
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.sync_overlay_visibility(cx);
         let store = self.store.read(cx);
         let prefs = store.prefs().clone();
         let undo_banner = store.undo_banner().cloned();
@@ -873,7 +815,6 @@ impl Render for WorkspaceView {
                     s.cycle_layout();
                     cx.notify();
                 });
-                this.sync_overlay_visibility(cx);
             }))
             .on_action(cx.listener(|this, _: &CycleReaderMode, _, cx| {
                 if this.overlay.is_none() {
@@ -926,7 +867,6 @@ impl Render for WorkspaceView {
                     this.close_overlay(window, cx);
                 } else {
                     this.overlay = Some(ActiveOverlay::Shortcuts);
-                    this.sync_overlay_visibility(cx);
                     cx.notify();
                 }
             }))
