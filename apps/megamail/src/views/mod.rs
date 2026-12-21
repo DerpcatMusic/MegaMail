@@ -3,6 +3,7 @@
 pub mod blitz_pane;
 pub mod command_palette;
 pub mod composer;
+pub mod files_view;
 pub mod html_pane;
 pub mod nav_rail;
 pub mod settings_modal;

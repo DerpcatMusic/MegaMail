@@ -116,15 +116,21 @@ pub enum SortMode {
     #[default]
     Newest,
     UnreadFirst,
+    GroupBySender,
 }
 
 impl SortMode {
-    pub const ALL: [SortMode; 2] = [SortMode::Newest, SortMode::UnreadFirst];
+    pub const ALL: [SortMode; 3] = [
+        SortMode::Newest,
+        SortMode::UnreadFirst,
+        SortMode::GroupBySender,
+    ];
 
     pub fn label(&self) -> &'static str {
         match self {
             SortMode::Newest => "Newest first",
             SortMode::UnreadFirst => "Unread first",
+            SortMode::GroupBySender => "Group by sender",
         }
     }
 }
@@ -240,6 +246,7 @@ impl UiScale {
 pub enum FolderKind {
     Inbox,
     Important,
+    PaperTrail,
     Starred,
     Snoozed,
     Sent,
@@ -256,6 +263,7 @@ impl FolderKind {
         match self {
             FolderKind::Inbox => "Inbox".into(),
             FolderKind::Important => "Important".into(),
+            FolderKind::PaperTrail => "Paper Trail".into(),
             FolderKind::Starred => "Starred".into(),
             FolderKind::Snoozed => "Snoozed".into(),
             FolderKind::Sent => "Sent".into(),
@@ -375,6 +383,97 @@ pub struct ThreadRow {
 }
 
 #[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileCategory {
+    All,
+    Pdf,
+    Image,
+    Doc,
+    Audio,
+    Other,
+}
+
+impl FileCategory {
+    pub const ALL: [FileCategory; 6] = [
+        FileCategory::All,
+        FileCategory::Pdf,
+        FileCategory::Image,
+        FileCategory::Doc,
+        FileCategory::Audio,
+        FileCategory::Other,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FileCategory::All => "All",
+            FileCategory::Pdf => "PDFs",
+            FileCategory::Image => "Images",
+            FileCategory::Doc => "Docs",
+            FileCategory::Audio => "Audio",
+            FileCategory::Other => "Other",
+        }
+    }
+
+    pub fn classify(name: &str, mime: &str) -> Self {
+        let lower = name.to_ascii_lowercase();
+        let m = mime.to_ascii_lowercase();
+        if m.contains("pdf") || lower.ends_with(".pdf") {
+            Self::Pdf
+        } else if m.starts_with("image/")
+            || lower.ends_with(".png")
+            || lower.ends_with(".jpg")
+            || lower.ends_with(".jpeg")
+            || lower.ends_with(".webp")
+            || lower.ends_with(".gif")
+            || lower.ends_with(".svg")
+        {
+            Self::Image
+        } else if m.starts_with("audio/")
+            || lower.ends_with(".wav")
+            || lower.ends_with(".mp3")
+            || lower.ends_with(".flac")
+            || lower.ends_with(".aiff")
+            || lower.ends_with(".m4a")
+            || lower.ends_with(".ogg")
+        {
+            Self::Audio
+        } else if lower.ends_with(".doc")
+            || lower.ends_with(".docx")
+            || lower.ends_with(".xls")
+            || lower.ends_with(".xlsx")
+            || lower.ends_with(".csv")
+            || lower.ends_with(".txt")
+            || lower.ends_with(".md")
+            || lower.ends_with(".rtf")
+            || lower.ends_with(".pptx")
+            || lower.ends_with(".odt")
+        {
+            Self::Doc
+        } else {
+            Self::Other
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub struct FileGalleryItem {
+    pub thread_id: String,
+    pub subject: String,
+    pub sender_name: String,
+    pub sender_email: String,
+    pub date: String,
+    pub sort_ts: i64,
+    pub name: String,
+    pub mime: String,
+    pub size_bytes: usize,
+    pub category: FileCategory,
+    pub account_num: u32,
+    pub folder_path: String,
+    pub uid: u32,
+}
+
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct AttachmentMeta {
     pub name: String,
@@ -404,6 +503,10 @@ pub struct MessageItem {
     pub one_click_unsubscribe: bool,
     pub collapsed: bool,
     pub avatar_path: Option<std::path::PathBuf>,
+    /// Parsed RFC 5545 calendar invitation (`text/calendar`) when present on this message.
+    pub invite: Option<megamail_core::models::Invite>,
+    /// Current user RSVP verdict (`Accepted` / `Tentative` / `Declined`) if answered.
+    pub rsvp_status: Option<megamail_core::models::Rsvp>,
 }
 
 #[allow(dead_code)]
@@ -444,6 +547,8 @@ pub struct ComposeDraft {
     pub in_reply_to: Option<String>,
     pub send_later: Option<SendLaterPreset>,
     pub remind_if_no_reply: bool,
+    /// Optional exact Unix timestamp parsed from natural language (e.g. `"next tuesday 9am"`).
+    pub remind_at_ts: Option<i64>,
 }
 
 #[allow(dead_code)]

@@ -712,6 +712,12 @@ fn render_thread_row(
             let tid_trash = tid_ctx.clone();
             let sh_sel_sender = store_ctx.clone();
             let email_sel = sender_email_ctx.clone();
+            let sh_sweep_all = store_ctx.clone();
+            let email_sweep_all = sender_email_ctx.clone();
+            let sh_sweep_keep = store_ctx.clone();
+            let email_sweep_keep = sender_email_ctx.clone();
+            let sh_sweep_trash = store_ctx.clone();
+            let email_sweep_trash = sender_email_ctx.clone();
 
             menu = menu
                 .item(
@@ -720,6 +726,36 @@ fn render_thread_row(
                         .on_click(move |_, _, cx| {
                             sh_sel_sender.update(cx, |s, cx| {
                                 s.select_by_sender(&email_sel);
+                                cx.notify();
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("Sweep: Archive all from sender")
+                        .icon(icons::archive())
+                        .on_click(move |_, _, cx| {
+                            sh_sweep_all.update(cx, |s, cx| {
+                                s.sweep_sender(&email_sweep_all, false, false);
+                                cx.notify();
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("Sweep: Keep latest & archive older")
+                        .icon(icons::archive())
+                        .on_click(move |_, _, cx| {
+                            sh_sweep_keep.update(cx, |s, cx| {
+                                s.sweep_sender(&email_sweep_keep, true, false);
+                                cx.notify();
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("Sweep: Trash all from sender")
+                        .icon(icons::trash())
+                        .on_click(move |_, _, cx| {
+                            sh_sweep_trash.update(cx, |s, cx| {
+                                s.sweep_sender(&email_sweep_trash, false, true);
                                 cx.notify();
                             });
                         }),

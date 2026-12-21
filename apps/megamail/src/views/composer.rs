@@ -7,6 +7,7 @@
 //! - Send Later presets & Remind-if-no-reply
 
 use std::path::Path;
+use std::time::Duration;
 
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -16,7 +17,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, px,
 };
 
 use crate::store::{
@@ -35,7 +36,9 @@ use crate::ui::tokens::{
     TYPE_BODY_S, TYPE_DETAIL, TYPE_TITLE_M, TYPE_TITLE_S, WEIGHT_BOLD, WEIGHT_MEDIUM,
     parse_css_color,
 };
-use crate::views::blitz_pane::render_static_preview_tiles;
+use crate::views::blitz_pane::{
+    RenderedTile, blitz_cache_key, lookup_cached_snapshot, render_static_preview_tiles,
+};
 use crate::views::format_bytes;
 
 /// Events emitted by [`ComposerView`] to [`WorkspaceView`].
@@ -117,8 +120,14 @@ pub struct ComposerView {
     send_later: Option<SendLaterPreset>,
     show_send_later_menu: bool,
     remind_if_no_reply: bool,
+    remind_custom_input: Entity<InputState>,
+    remind_preset_label: Option<String>,
+    remind_at_ts: Option<i64>,
     error_message: Option<String>,
     preview_rev: u64,
+    preview_cache_key: u64,
+    preview_tiles: Vec<RenderedTile>,
+    _preview_task: Option<Task<()>>,
     _obs: Subscription,
 }
 
@@ -239,6 +248,9 @@ impl ComposerView {
             body_input.update(cx, |s, cx| s.focus(window, cx));
         }
 
+        let remind_custom_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("e.g. next tuesday 9am")
+        });
         let obs = cx.observe(&store, |_, _, cx| cx.notify());
 
         Self {
@@ -281,8 +293,14 @@ impl ComposerView {
             send_later: draft.send_later,
             show_send_later_menu: false,
             remind_if_no_reply: draft.remind_if_no_reply,
+            remind_custom_input,
+            remind_preset_label: draft.remind_if_no_reply.then(|| "3d".into()),
+            remind_at_ts: draft.remind_at_ts,
             error_message: None,
             preview_rev: 1,
+            preview_cache_key: 0,
+            preview_tiles: Vec::new(),
+            _preview_task: None,
             _obs: obs,
         }
     }
@@ -428,6 +446,7 @@ impl ComposerView {
             in_reply_to: self.in_reply_to.clone(),
             send_later: self.send_later,
             remind_if_no_reply: self.remind_if_no_reply,
+            remind_at_ts: self.remind_at_ts,
         }
     }
 
@@ -1386,27 +1405,53 @@ impl Render for ComposerView {
             Some(strip)
         };
 
-        // Main editor body: Write | Split Live (Side-by-side Blitz HTML) | Full Blitz Preview
-        let build_blitz_preview = |preview_w: f32| {
-            let raw_body = self.body_input.read(cx).value().to_string();
+        // Main editor body: Write | Split Live (async off-thread debounced Blitz HTML) | Full Preview
+        // Typing in Split mode stays locked at 120+ FPS because Blitz renders off the UI thread.
+        let schedule_preview = |preview_w: f32, this: &mut Self, cx: &mut Context<Self>| {
+            let raw_body = this.body_input.read(cx).value().to_string();
             let merged_body = if let Some(first) = parsed_mass.first() {
                 apply_merge_vars(&raw_body, first)
             } else {
                 raw_body
             };
-            let preview_html = compose_rich_to_html(
-                &merged_body,
-                &self.rich_options(),
-                active_sig.as_ref(),
-            );
+            let preview_html =
+                compose_rich_to_html(&merged_body, &this.rich_options(), active_sig.as_ref());
             let theme = tokens.blitz_theme();
-            let tiles = render_static_preview_tiles(
-                &preview_html,
-                preview_w,
-                window.scale_factor(),
-                false,
-                theme,
-            );
+            let scale = window.scale_factor();
+            let key = blitz_cache_key(&preview_html, preview_w, scale, 1.0, true, false, theme);
+            if this.preview_cache_key != key {
+                this.preview_cache_key = key;
+                if let Some(hit) = lookup_cached_snapshot(key) {
+                    this.preview_tiles = hit.tiles;
+                    this._preview_task = None;
+                } else {
+                    let bg = cx.background_executor().clone();
+                    let debounce_ms = if this.preview_tiles.is_empty() { 0 } else { 85 };
+                    this._preview_task = Some(cx.spawn(async move |entity, cx| {
+                        if debounce_ms > 0 {
+                            bg.timer(Duration::from_millis(debounce_ms)).await;
+                        }
+                        let tiles = bg
+                            .spawn(async move {
+                                render_static_preview_tiles(
+                                    &preview_html,
+                                    preview_w,
+                                    scale,
+                                    false,
+                                    theme,
+                                )
+                            })
+                            .await;
+                        let _ = entity.update(cx, |view, cx| {
+                            if view.preview_cache_key == key {
+                                view.preview_tiles = tiles;
+                                cx.notify();
+                            }
+                        });
+                    }));
+                }
+            }
+            let tiles = this.preview_tiles.clone();
             div()
                 .id("composer-preview-scroll")
                 .flex_1()
@@ -1432,9 +1477,12 @@ impl Render for ComposerView {
         };
 
         let editor_area = match self.view_mode {
-            ComposerViewMode::Preview => build_blitz_preview((dialog_w - 48.0).clamp(360.0, 820.0)),
+            ComposerViewMode::Preview => {
+                schedule_preview((dialog_w - 48.0).clamp(360.0, 820.0), self, cx)
+            }
             ComposerViewMode::SplitLive => {
                 let half_w = ((dialog_w - 64.0) * 0.5).clamp(280.0, 560.0);
+                let preview_pane = schedule_preview(half_w, self, cx);
                 div()
                     .id("composer-split-live")
                     .flex_1()
@@ -1467,7 +1515,7 @@ impl Render for ComposerView {
                             .h_full()
                             .flex()
                             .flex_col()
-                            .child(build_blitz_preview(half_w)),
+                            .child(preview_pane),
                     )
             }
             ComposerViewMode::Write => {
@@ -1896,20 +1944,109 @@ impl Render for ComposerView {
                                     .child({
                                         let e = entity.clone();
                                         let active = self.remind_if_no_reply;
+                                        let label = if let Some(lbl) = &self.remind_preset_label
+                                            && active
+                                        {
+                                            format!("Remind ({lbl})")
+                                        } else if active {
+                                            "Remind (3d)".into()
+                                        } else {
+                                            "Remind if no reply".into()
+                                        };
                                         kit_btn(
                                             "composer-remind-pill",
                                             ButtonTone::Secondary,
                                             Some(icons::bell()),
-                                            Some("Remind (3d)"),
-                                            Some("Remind me if no reply in 3 days"),
+                                            Some(&label),
+                                            Some("Auto-bump to Inbox if no reply arrives"),
                                         )
                                         .selected(active)
-                                        .on_click(move |_, _, cx| {
-                                            e.update(cx, |this, cx| {
-                                                this.remind_if_no_reply = !this.remind_if_no_reply;
-                                                cx.notify();
-                                            });
+                                        .dropdown_caret(true)
+                                        .dropdown_menu(move |mut menu, _window, _cx| {
+                                            let presets: [(&str, &str); 5] = [
+                                                ("In 1 day", "in 1 day"),
+                                                ("In 3 days", "in 3 days"),
+                                                ("In 1 week", "in 1 week"),
+                                                ("Tomorrow 9am", "tomorrow 9am"),
+                                                ("Next Monday 9am", "next monday 9am"),
+                                            ];
+                                            for (title, expr) in presets {
+                                                let e_p = e.clone();
+                                                let expr_s = expr.to_owned();
+                                                let title_s = title.to_owned();
+                                                menu = menu.item(
+                                                    PopupMenuItem::new(title)
+                                                        .icon(icons::bell())
+                                                        .on_click(move |_, _, cx| {
+                                                            let now = crate::store::triage::unix_now();
+                                                            let parsed = crate::store::triage::parse_natural_datetime(&expr_s, now);
+                                                            e_p.update(cx, |this, cx| {
+                                                                this.remind_if_no_reply = true;
+                                                                this.remind_at_ts = parsed.map(|(ts, _)| ts);
+                                                                this.remind_preset_label = Some(title_s.clone());
+                                                                cx.notify();
+                                                            });
+                                                        }),
+                                                );
+                                            }
+                                            let e_off = e.clone();
+                                            menu.separator().item(
+                                                PopupMenuItem::new("Turn off reminder")
+                                                    .icon(icons::close())
+                                                    .on_click(move |_, _, cx| {
+                                                        e_off.update(cx, |this, cx| {
+                                                            this.remind_if_no_reply = false;
+                                                            this.remind_at_ts = None;
+                                                            this.remind_preset_label = None;
+                                                            cx.notify();
+                                                        });
+                                                    }),
+                                            )
                                         })
+                                    })
+                                    .when(self.remind_if_no_reply, |el| {
+                                        let e = entity.clone();
+                                        let custom_in = self.remind_custom_input.clone();
+                                        el.child(
+                                            div()
+                                                .w(px(155.0))
+                                                .child(
+                                                    Input::new(&self.remind_custom_input)
+                                                        .xsmall()
+                                                        .appearance(true)
+                                                        .bordered(true),
+                                                ),
+                                        )
+                                        .child(
+                                            kit_btn(
+                                                "composer-remind-apply",
+                                                ButtonTone::Quiet,
+                                                Some(icons::check()),
+                                                None,
+                                                Some("Parse natural date (e.g. 'next tuesday 9am')"),
+                                            )
+                                            .xsmall()
+                                            .on_click(move |_, _, cx| {
+                                                let raw = custom_in.read(cx).value().to_string();
+                                                let now = crate::store::triage::unix_now();
+                                                if let Some((ts, nice)) = crate::store::triage::parse_natural_datetime(&raw, now) {
+                                                    e.update(cx, |this, cx| {
+                                                        this.remind_if_no_reply = true;
+                                                        this.remind_at_ts = Some(ts);
+                                                        this.remind_preset_label = Some(nice);
+                                                        this.error_message = None;
+                                                        cx.notify();
+                                                    });
+                                                } else {
+                                                    e.update(cx, |this, cx| {
+                                                        this.error_message = Some(
+                                                            "Try e.g. 'next tuesday 9am', 'in 2 days', or 'tomorrow 8am'".into(),
+                                                        );
+                                                        cx.notify();
+                                                    });
+                                                }
+                                            }),
+                                        )
                                     }),
                             )
                             .child({

@@ -21,7 +21,7 @@ use crate::store::{
     ThreadDetail, UserPrefs,
 };
 use crate::ui::atoms::{
-    container_card, empty_state, hairline_h, hairline_v, kit_btn, row_bond, row_peer,
+    container_card, empty_state, hairline_h, hairline_v, kit_btn, pill_tag, row_bond, row_peer,
     section_header, sender_avatar, surface, toolbar_bar, trust_badge,
 };
 use crate::ui::icons;
@@ -102,6 +102,10 @@ impl Render for ThreadReaderView {
         let selected_vip = detail
             .as_ref()
             .is_some_and(|d| store.is_vip(&d.sender_email));
+        let sender_active_count = detail
+            .as_ref()
+            .map(|d| store.count_threads_from_sender(&d.sender_email))
+            .unwrap_or(0);
         let prefs_key = (prefs.dark_mode, prefs.theme_preset, prefs.density, prefs.ui_scale);
         let needs_pane_sync = self.last_synced_detail_version != detail_version
             || self.last_synced_mode != prefs.reader_mode
@@ -343,7 +347,29 @@ impl Render for ThreadReaderView {
                                         }),
                                 );
                             }
-                            menu
+                            let sh_r3 = sh.clone();
+                            let sh_r7 = sh.clone();
+                            menu.separator()
+                                .item(
+                                    PopupMenuItem::new("Remind if no reply (3 days)")
+                                        .icon(icons::bell())
+                                        .on_click(move |_, _, cx| {
+                                            sh_r3.update(cx, |s, cx| {
+                                                let _ = s.remind_selected_natural("in 3 days");
+                                                cx.notify();
+                                            });
+                                        }),
+                                )
+                                .item(
+                                    PopupMenuItem::new("Remind if no reply (1 week)")
+                                        .icon(icons::bell())
+                                        .on_click(move |_, _, cx| {
+                                            sh_r7.update(cx, |s, cx| {
+                                                let _ = s.remind_selected_natural("in 1 week");
+                                                cx.notify();
+                                            });
+                                        }),
+                                )
                         })
                     }),
             )
@@ -694,6 +720,7 @@ impl Render for ThreadReaderView {
                         .child(render_sender_context_pane(
                             &tokens,
                             &detail,
+                            sender_active_count,
                             store_handle.clone(),
                         )),
                 )
@@ -874,6 +901,10 @@ fn render_expanded_message(
         Some(strip)
     };
 
+    let invite_card = msg.invite.as_ref().map(|inv| {
+        render_calendar_invite_card(idx, inv, msg.rsvp_status, tokens, store.clone())
+    });
+
     container_card(tokens, SurfaceLayer::Layer2)
         .w_full()
         .min_w_0()
@@ -968,6 +999,7 @@ fn render_expanded_message(
                 ),
         )
         .child(hairline_h(tokens))
+        .when_some(invite_card, |el, card| el.child(card))
         .child(body_el)
         .when_some(attachments, |el, strip| el.child(strip))
         .child(hairline_h(tokens))
@@ -1039,9 +1071,180 @@ fn render_expanded_message(
         )
 }
 
+fn render_calendar_invite_card(
+    msg_idx: usize,
+    inv: &megamail_core::models::Invite,
+    current_rsvp: Option<megamail_core::models::Rsvp>,
+    tokens: &S2Tokens,
+    store: Entity<MailStore>,
+) -> gpui_kit::Div {
+    use megamail_core::models::Rsvp;
+
+    let title = if inv.summary.trim().is_empty() {
+        "Calendar Invitation".to_owned()
+    } else {
+        inv.summary.clone()
+    };
+    let when = if inv.start > 0 {
+        let start_s = megamail_core::datefmt::date_time(inv.start);
+        if inv.end > inv.start {
+            format!("{start_s} → {}", megamail_core::datefmt::date_time(inv.end))
+        } else {
+            start_s
+        }
+    } else {
+        "Time unspecified".to_owned()
+    };
+    let organizer = inv
+        .organizer
+        .as_ref()
+        .map(|o| o.label().to_owned())
+        .unwrap_or_default();
+    let guest_count = inv.guests().count();
+    let status_pill = if inv.cancelled {
+        Some(pill_tag(tokens, tokens.negative_soft, tokens.negative, "Cancelled"))
+    } else {
+        current_rsvp.map(|r| match r {
+            Rsvp::Accepted => pill_tag(tokens, tokens.positive_soft, tokens.positive, "Going"),
+            Rsvp::Tentative => pill_tag(tokens, tokens.notice_soft, tokens.notice, "Maybe"),
+            Rsvp::Declined => pill_tag(tokens, tokens.negative_soft, tokens.negative, "Declined"),
+        })
+    };
+
+    let sh_yes = store.clone();
+    let sh_maybe = store.clone();
+    let sh_no = store;
+
+    div()
+        .w_full()
+        .p(px(SP_12))
+        .rounded(px(RADIUS_MD))
+        .border_1()
+        .border_color(tokens.accent)
+        .bg(tokens.surface(SurfaceLayer::Layer1))
+        .flex()
+        .flex_col()
+        .gap(px(SP_8))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(SP_8))
+                .child(
+                    row_bond(tokens)
+                        .min_w_0()
+                        .child(icons::icon(icons::clock(), 15.0, tokens.accent))
+                        .child(
+                            div()
+                                .text_size(px(TYPE_TITLE_S))
+                                .font_weight(WEIGHT_BOLD)
+                                .text_color(tokens.text_primary)
+                                .truncate()
+                                .child(title),
+                        ),
+                )
+                .when_some(status_pill, |el, pill| el.child(pill)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .text_size(px(TYPE_DETAIL))
+                .text_color(tokens.text_secondary)
+                .child(when)
+                .when(!inv.location.trim().is_empty(), |el| {
+                    el.child(format!("Location: {}", inv.location.trim()))
+                })
+                .when(!organizer.is_empty() || guest_count > 0, |el| {
+                    el.child(format!(
+                        "Organizer: {organizer}{}",
+                        if guest_count > 0 {
+                            format!(" · {guest_count} guests")
+                        } else {
+                            String::new()
+                        }
+                    ))
+                }),
+        )
+        .when(!inv.cancelled, |el| {
+            el.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(SP_6))
+                    .child(
+                        kit_btn(
+                            ("rsvp-accept", msg_idx),
+                            if current_rsvp == Some(Rsvp::Accepted) {
+                                ButtonTone::Accent
+                            } else {
+                                ButtonTone::Secondary
+                            },
+                            Some(icons::check()),
+                            Some("Accept"),
+                            Some("Send iCalendar Accept RSVP"),
+                        )
+                        .xsmall()
+                        .on_click(move |_, _, cx| {
+                            sh_yes.update(cx, |s, cx| {
+                                let _ = s.respond_to_invite(msg_idx, Rsvp::Accepted);
+                                cx.notify();
+                            });
+                        }),
+                    )
+                    .child(
+                        kit_btn(
+                            ("rsvp-maybe", msg_idx),
+                            if current_rsvp == Some(Rsvp::Tentative) {
+                                ButtonTone::Accent
+                            } else {
+                                ButtonTone::Secondary
+                            },
+                            Some(icons::clock()),
+                            Some("Maybe"),
+                            Some("Send iCalendar Tentative RSVP"),
+                        )
+                        .xsmall()
+                        .on_click(move |_, _, cx| {
+                            sh_maybe.update(cx, |s, cx| {
+                                let _ = s.respond_to_invite(msg_idx, Rsvp::Tentative);
+                                cx.notify();
+                            });
+                        }),
+                    )
+                    .child(
+                        kit_btn(
+                            ("rsvp-decline", msg_idx),
+                            if current_rsvp == Some(Rsvp::Declined) {
+                                ButtonTone::Negative
+                            } else {
+                                ButtonTone::Secondary
+                            },
+                            Some(icons::close()),
+                            Some("Decline"),
+                            Some("Send iCalendar Decline RSVP"),
+                        )
+                        .xsmall()
+                        .on_click(move |_, _, cx| {
+                            sh_no.update(cx, |s, cx| {
+                                let _ = s.respond_to_invite(msg_idx, Rsvp::Declined);
+                                cx.notify();
+                            });
+                        }),
+                    ),
+            )
+        })
+}
+
 fn render_sender_context_pane(
     tokens: &S2Tokens,
     detail: &ThreadDetail,
+    sender_active_count: usize,
     store: Entity<MailStore>,
 ) -> gpui_kit::Div {
     let hover_bg = tokens.hover_bg;
@@ -1146,6 +1349,75 @@ fn render_sender_context_pane(
                 )
                 .child(trust_badge(tokens, dmarc_to_trust(detail.dmarc))),
         )
+        .child(hairline_h(tokens))
+        .child(section_header(
+            tokens,
+            &format!("Sender Sweep ({sender_active_count})"),
+        ))
+        .child({
+            let sh_all = store.clone();
+            let sh_keep = store.clone();
+            let sh_trash = store.clone();
+            let email1 = detail.sender_email.clone();
+            let email2 = detail.sender_email.clone();
+            let email3 = detail.sender_email.clone();
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(SP_4))
+                .child(
+                    kit_btn(
+                        "sender-sweep-archive",
+                        ButtonTone::Secondary,
+                        Some(icons::archive()),
+                        Some(&format!("Archive all ({sender_active_count})")),
+                        Some("Archive every active thread from this sender (with Undo)"),
+                    )
+                    .xsmall()
+                    .w_full()
+                    .on_click(move |_, _, cx| {
+                        sh_all.update(cx, |s, cx| {
+                            s.sweep_sender(&email1, false, false);
+                            cx.notify();
+                        });
+                    }),
+                )
+                .child(
+                    kit_btn(
+                        "sender-sweep-keep",
+                        ButtonTone::Quiet,
+                        Some(icons::archive()),
+                        Some("Keep latest, archive older"),
+                        Some("Keep newest thread and archive older ones from this sender"),
+                    )
+                    .xsmall()
+                    .w_full()
+                    .on_click(move |_, _, cx| {
+                        sh_keep.update(cx, |s, cx| {
+                            s.sweep_sender(&email2, true, false);
+                            cx.notify();
+                        });
+                    }),
+                )
+                .child(
+                    kit_btn(
+                        "sender-sweep-trash",
+                        ButtonTone::Negative,
+                        Some(icons::trash()),
+                        Some("Trash all from sender"),
+                        Some("Move all active threads from this sender to Trash (with Undo)"),
+                    )
+                    .xsmall()
+                    .w_full()
+                    .on_click(move |_, _, cx| {
+                        sh_trash.update(cx, |s, cx| {
+                            s.sweep_sender(&email3, false, true);
+                            cx.notify();
+                        });
+                    }),
+                )
+        })
         .child(hairline_h(tokens))
         .child(section_header(tokens, "Recent Threads"))
         .child(
