@@ -18,15 +18,16 @@ use gpui_kit::{
 };
 
 use crate::store::{
-    DmarcStatus, FilterMode, FolderKind, LayoutMode, MailStore, SnoozePreset, SortMode, SplitKind,
-    ThreadRow,
+    Density, DmarcStatus, FilterMode, FolderKind, LayoutMode, MailStore, SnoozePreset, SortMode,
+    SplitKind, ThreadRow, UiScale,
 };
 use crate::ui::atoms::{
-    date_group_header, empty_state, hairline_h, kit_btn, sender_avatar, status_dot, surface,
+    date_group_header, empty_state, hairline_h, hairline_v, kit_btn, pill_tag, row_bond, row_peer,
+    sender_avatar, status_dot, surface, toolbar_bar,
 };
 use crate::ui::icons;
 use crate::ui::tokens::{
-    ButtonTone, RADIUS_MD, RADIUS_PILL, S2Tokens, SP_4, SP_6, SP_8, SP_12, SurfaceLayer,
+    ButtonTone, RADIUS_MD, RADIUS_PILL, RADIUS_SM, S2Tokens, SP_4, SP_6, SP_8, SP_12, SurfaceLayer,
     TYPE_BODY_S, TYPE_DETAIL, TYPE_TITLE_S, WEIGHT_BOLD, WEIGHT_MEDIUM, WEIGHT_REGULAR,
 };
 
@@ -42,16 +43,17 @@ pub enum ThreadListEvent {
     },
 }
 
-const DATE_HEADER_HEIGHT_PX: f32 = 28.0;
-const THREAD_ROW_HEIGHT_PX: f32 = 74.0;
-
 #[derive(Clone, Debug)]
 enum ListEntry {
     Header { label: String, count: usize },
     Thread(usize),
 }
 
-fn build_list_entries(threads: &[ThreadRow]) -> (Vec<ListEntry>, Rc<Vec<Size<Pixels>>>) {
+fn build_list_entries(
+    threads: &[ThreadRow],
+    header_h: f32,
+    row_h: f32,
+) -> (Vec<ListEntry>, Rc<Vec<Size<Pixels>>>) {
     let mut entries = Vec::with_capacity(threads.len() + 4);
     let mut sizes = Vec::with_capacity(threads.len() + 4);
 
@@ -79,10 +81,10 @@ fn build_list_entries(threads: &[ThreadRow]) -> (Vec<ListEntry>, Rc<Vec<Size<Pix
             label: group.to_owned(),
             count,
         });
-        sizes.push(size(px(1.0), px(DATE_HEADER_HEIGHT_PX)));
+        sizes.push(size(px(1.0), px(header_h)));
         for idx in i..end {
             entries.push(ListEntry::Thread(idx));
-            sizes.push(size(px(1.0), px(THREAD_ROW_HEIGHT_PX)));
+            sizes.push(size(px(1.0), px(row_h)));
         }
         i = end;
     }
@@ -95,6 +97,8 @@ pub struct ThreadListView {
     search_input: Entity<InputState>,
     scroll_handle: VirtualListScrollHandle,
     cached_version: u64,
+    cached_density: Density,
+    cached_scale: UiScale,
     entries: Vec<ListEntry>,
     item_sizes: Rc<Vec<Size<Pixels>>>,
     _subscriptions: Vec<Subscription>,
@@ -132,6 +136,8 @@ impl ThreadListView {
             search_input,
             scroll_handle: VirtualListScrollHandle::new(),
             cached_version: u64::MAX,
+            cached_density: Density::Comfortable,
+            cached_scale: UiScale::Default,
             entries: Vec::new(),
             item_sizes: Rc::new(Vec::new()),
             _subscriptions: vec![sub_input, sub_store],
@@ -169,9 +175,11 @@ impl ThreadListView {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let store = self.store.read(cx);
-        let tokens = S2Tokens::from_window(window, store.prefs().dark_mode);
+        let tokens = S2Tokens::from_prefs(window, store.prefs());
         let selected_id = store.selected_thread_id();
         let is_screener = store.active_split() == SplitKind::Screener;
+        let any_checked = store.checked_count() > 0;
+        let move_targets = store.available_move_targets();
         let threads = store.visible_threads();
 
         let store_handle = self.store.clone();
@@ -187,12 +195,16 @@ impl ThreadListView {
                     ListEntry::Thread(thread_idx) => {
                         let row = threads.get(*thread_idx)?;
                         let selected = selected_id == Some(row.id.as_str());
+                        let checked = store.is_checked(&row.id);
                         Some(
                             render_thread_row(
                                 *thread_idx,
                                 row,
                                 selected,
+                                checked,
+                                any_checked,
                                 is_screener,
+                                &move_targets,
                                 &tokens,
                                 store_handle.clone(),
                                 list_entity.clone(),
@@ -206,11 +218,15 @@ impl ThreadListView {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_thread_row(
     idx: usize,
     row: &ThreadRow,
     selected: bool,
+    checked: bool,
+    any_checked: bool,
     is_screener: bool,
+    move_targets: &[FolderKind],
     tokens: &S2Tokens,
     store: Entity<MailStore>,
     list_entity: Entity<ThreadListView>,
@@ -397,17 +413,23 @@ fn render_thread_row(
         None
     };
 
-    let row_bg = if selected {
+    let row_bg = if checked {
+        tokens.accent_soft
+    } else if selected {
         tokens.selected_bg
     } else {
         tokens.surface(SurfaceLayer::Layer2)
     };
 
     let store_click = store.clone();
+    let store_check = store.clone();
+    let tid_check = tid.clone();
     let list_click = list_entity.clone();
     let store_ctx = store;
     let list_ctx = list_entity;
     let tid_ctx = tid;
+    let sender_email_ctx = row.sender_email.clone();
+    let move_targets_ctx = move_targets.to_vec();
     let starred_ctx = row.starred;
     let unread_ctx = row.unread;
 
@@ -417,24 +439,80 @@ fn render_thread_row(
         format!(" — {}", row.snippet.trim())
     };
 
+    // Multi-select checkbox (visible when checked, when any row is checked, or on row hover)
+    let checkbox = div()
+        .id(("row-check", idx))
+        .w(px(16.0))
+        .h(px(16.0))
+        .flex_shrink_0()
+        .rounded(px(RADIUS_SM))
+        .border_1()
+        .border_color(if checked {
+            tokens.accent
+        } else {
+            tokens.border_strong
+        })
+        .bg(if checked {
+            tokens.accent
+        } else {
+            tokens.surface(SurfaceLayer::Layer2)
+        })
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .when(!checked && !any_checked, |el| {
+            el.opacity(0.35)
+                .group_hover(group_name.clone(), |s| s.opacity(1.0))
+        })
+        .when(checked, |el| {
+            el.child(icons::icon(icons::check(), 11.0, tokens.on_accent))
+        })
+        .on_click(move |ev, _, cx| {
+            cx.stop_propagation();
+            let shift = ev.modifiers().shift;
+            store_check.update(cx, |s, cx| {
+                if shift {
+                    s.check_range_to(&tid_check);
+                } else {
+                    s.toggle_check_thread(&tid_check);
+                }
+                cx.notify();
+            });
+        });
+
     div()
         .id(("thread-row", idx))
         .group(group_name)
         .relative()
         .w_full()
-        .h(px(THREAD_ROW_HEIGHT_PX))
-        .px(px(SP_12))
-        .py(px(SP_8))
+        .h(px(tokens.row_height()))
+        .px(px(tokens.pad_x()))
+        .py(px(tokens.pad_y()))
         .bg(row_bg)
         .border_b_1()
         .border_color(tokens.border)
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(SP_8))
+        .gap(px(tokens.gap_peer()))
         .cursor_pointer()
-        .when(!selected, |el| el.hover(move |s| s.bg(hover_bg)))
-        .on_click(move |_, _, cx| {
+        .when(!selected && !checked, |el| el.hover(move |s| s.bg(hover_bg)))
+        .on_click(move |ev, _, cx| {
+            if ev.modifiers().shift {
+                store_click.update(cx, |s, cx| {
+                    s.check_range_to(&tid_click);
+                    cx.notify();
+                });
+                return;
+            }
+            if ev.modifiers().control {
+                store_click.update(cx, |s, cx| {
+                    s.toggle_check_thread(&tid_click);
+                    cx.notify();
+                });
+                return;
+            }
             store_click.update(cx, |s, cx| {
                 s.select_thread(Some(tid_click.clone()));
                 cx.notify();
@@ -443,24 +521,29 @@ fn render_thread_row(
                 cx.emit(ThreadListEvent::OpenThread(tid_click.clone()));
             });
         })
-        // Unread dot + real cached PFP / brand logo avatar (32px)
-        .child(status_dot(tokens, row.unread))
-        .child(sender_avatar(
-            tokens,
-            &row.sender_name,
-            &row.sender_email,
-            row.avatar_path.as_deref(),
-            32.0,
-        ))
-        // Crisp 2-line content column
+        // Gestalt leading group: checkbox + conditional unread dot (no dead gap on read rows!) + avatar
+        .child(
+            row_bond(tokens)
+                .flex_shrink_0()
+                .child(checkbox)
+                .when(row.unread, |el| el.child(status_dot(tokens)))
+                .child(sender_avatar(
+                    tokens,
+                    &row.sender_name,
+                    &row.sender_email,
+                    row.avatar_path.as_deref(),
+                    tokens.avatar_row_size(),
+                )),
+        )
+        // Tightly bonded 2-line content column (sender+meta tightly coupled to subject+snippet)
         .child(
             div()
                 .flex_1()
                 .min_w_0()
                 .flex()
                 .flex_col()
-                .gap(px(SP_4))
-                // Line 1: Sender + DMARC pill + attachments + thread count + timestamp
+                .gap(px(2.0))
+                // Line 1: Sender + semantic pills + timestamp
                 .child(
                     div()
                         .w_full()
@@ -468,19 +551,15 @@ fn render_thread_row(
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .gap(px(SP_6))
+                        .gap(px(tokens.gap_peer()))
                         .child(
-                            div()
+                            row_bond(tokens)
                                 .flex_1()
                                 .min_w_0()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(SP_4))
                                 .child(
                                     div()
                                         .truncate()
-                                        .text_size(px(TYPE_TITLE_S))
+                                        .text_size(px(tokens.text(TYPE_TITLE_S)))
                                         .font_weight(if row.unread {
                                             WEIGHT_BOLD
                                         } else {
@@ -499,17 +578,7 @@ fn render_thread_row(
                                     } else {
                                         (tokens.notice_soft, tokens.notice, "Unverified")
                                     };
-                                    el.child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .px(px(5.0))
-                                            .rounded(px(RADIUS_PILL))
-                                            .bg(bg)
-                                            .text_size(px(TYPE_DETAIL))
-                                            .font_weight(WEIGHT_MEDIUM)
-                                            .text_color(fg)
-                                            .child(lbl),
-                                    )
+                                    el.child(pill_tag(tokens, bg, fg, lbl))
                                 })
                                 .when(row.starred, |el| {
                                     el.child(icons::icon(icons::star_filled(), 12.0, tokens.notice))
@@ -522,34 +591,26 @@ fn render_thread_row(
                                     ))
                                 })
                                 .when(row.message_count > 1, |el| {
-                                    el.child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .px(px(5.0))
-                                            .rounded(px(RADIUS_PILL))
-                                            .bg(tokens.gray_100)
-                                            .text_size(px(TYPE_DETAIL))
-                                            .text_color(tokens.text_muted)
-                                            .child(row.message_count.to_string()),
-                                    )
+                                    el.child(pill_tag(
+                                        tokens,
+                                        tokens.gray_100,
+                                        tokens.text_muted,
+                                        row.message_count.to_string(),
+                                    ))
                                 })
                                 .when(row.needs_reply, |el| {
-                                    el.child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .px(px(5.0))
-                                            .rounded(px(RADIUS_PILL))
-                                            .bg(tokens.notice_soft)
-                                            .text_size(px(TYPE_DETAIL))
-                                            .text_color(tokens.notice)
-                                            .child("Follow up"),
-                                    )
+                                    el.child(pill_tag(
+                                        tokens,
+                                        tokens.notice_soft,
+                                        tokens.notice,
+                                        "Follow up",
+                                    ))
                                 }),
                         )
                         .child(
                             div()
                                 .flex_shrink_0()
-                                .text_size(px(TYPE_DETAIL))
+                                .text_size(px(tokens.text(TYPE_DETAIL)))
                                 .text_color(tokens.text_muted)
                                 .child(row.timestamp.clone()),
                         ),
@@ -576,7 +637,7 @@ fn render_thread_row(
                                         .flex_shrink_0()
                                         .max_w(px(260.0))
                                         .truncate()
-                                        .text_size(px(TYPE_BODY_S))
+                                        .text_size(px(tokens.text(TYPE_BODY_S)))
                                         .font_weight(if row.unread {
                                             WEIGHT_MEDIUM
                                         } else {
@@ -591,7 +652,7 @@ fn render_thread_row(
                                             .flex_1()
                                             .min_w_0()
                                             .truncate()
-                                            .text_size(px(TYPE_DETAIL))
+                                            .text_size(px(tokens.text(TYPE_DETAIL)))
                                             .text_color(tokens.text_muted)
                                             .child(snippet_tail),
                                     )
@@ -601,7 +662,7 @@ fn render_thread_row(
                 ),
         )
         .when(!is_screener, |el| el.child(quick_actions))
-        .context_menu(move |menu, _window, _cx| {
+        .context_menu(move |mut menu, _window, _cx| {
             let le_r = list_ctx.clone();
             let tid_r = tid_ctx.clone();
             let le_ra = list_ctx.clone();
@@ -621,120 +682,155 @@ fn render_thread_row(
             let tid_unsub = tid_ctx.clone();
             let sh_trash = store_ctx.clone();
             let tid_trash = tid_ctx.clone();
+            let sh_sel_sender = store_ctx.clone();
+            let email_sel = sender_email_ctx.clone();
 
-            menu.item(
-                PopupMenuItem::new("Reply")
-                    .icon(icons::reply())
-                    .on_click(move |_, _, cx| {
-                        le_r.update(cx, |_, cx| {
-                            cx.emit(ThreadListEvent::ReplyThread {
-                                thread_id: tid_r.clone(),
-                                reply_all: false,
-                                forward: false,
+            menu = menu
+                .item(
+                    PopupMenuItem::new("Select all from this sender")
+                        .icon(icons::check())
+                        .on_click(move |_, _, cx| {
+                            sh_sel_sender.update(cx, |s, cx| {
+                                s.select_by_sender(&email_sel);
+                                cx.notify();
                             });
-                        });
-                    }),
-            )
-            .item(
-                PopupMenuItem::new("Reply All")
-                    .icon(icons::reply())
-                    .on_click(move |_, _, cx| {
-                        le_ra.update(cx, |_, cx| {
-                            cx.emit(ThreadListEvent::ReplyThread {
-                                thread_id: tid_ra.clone(),
-                                reply_all: true,
-                                forward: false,
+                        }),
+                )
+                .separator()
+                .item(
+                    PopupMenuItem::new("Reply")
+                        .icon(icons::reply())
+                        .on_click(move |_, _, cx| {
+                            le_r.update(cx, |_, cx| {
+                                cx.emit(ThreadListEvent::ReplyThread {
+                                    thread_id: tid_r.clone(),
+                                    reply_all: false,
+                                    forward: false,
+                                });
                             });
-                        });
-                    }),
-            )
-            .item(
-                PopupMenuItem::new("Forward")
-                    .icon(icons::forward())
-                    .on_click(move |_, _, cx| {
-                        le_f.update(cx, |_, cx| {
-                            cx.emit(ThreadListEvent::ReplyThread {
-                                thread_id: tid_f.clone(),
-                                reply_all: false,
-                                forward: true,
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("Reply All")
+                        .icon(icons::reply())
+                        .on_click(move |_, _, cx| {
+                            le_ra.update(cx, |_, cx| {
+                                cx.emit(ThreadListEvent::ReplyThread {
+                                    thread_id: tid_ra.clone(),
+                                    reply_all: true,
+                                    forward: false,
+                                });
                             });
-                        });
-                    }),
-            )
-            .separator()
-            .item(
-                PopupMenuItem::new("Archive (E)")
-                    .icon(icons::archive())
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("Forward")
+                        .icon(icons::forward())
+                        .on_click(move |_, _, cx| {
+                            le_f.update(cx, |_, cx| {
+                                cx.emit(ThreadListEvent::ReplyThread {
+                                    thread_id: tid_f.clone(),
+                                    reply_all: false,
+                                    forward: true,
+                                });
+                            });
+                        }),
+                )
+                .separator()
+                .item(
+                    PopupMenuItem::new("Archive (E)")
+                        .icon(icons::archive())
+                        .on_click(move |_, _, cx| {
+                            sh_arch.update(cx, |s, cx| {
+                                s.select_thread(Some(tid_arch.clone()));
+                                s.archive_selected();
+                                cx.notify();
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(if starred_ctx {
+                        "Unstar (S)"
+                    } else {
+                        "Star (S)"
+                    })
+                    .icon(if starred_ctx {
+                        icons::star_off()
+                    } else {
+                        icons::star()
+                    })
                     .on_click(move |_, _, cx| {
-                        sh_arch.update(cx, |s, cx| {
-                            s.select_thread(Some(tid_arch.clone()));
-                            s.archive_selected();
+                        sh_star.update(cx, |s, cx| {
+                            s.select_thread(Some(tid_star.clone()));
+                            s.toggle_star_selected();
                             cx.notify();
                         });
                     }),
-            )
-            .item(
-                PopupMenuItem::new(if starred_ctx {
-                    "Unstar (S)"
-                } else {
-                    "Star (S)"
-                })
-                .icon(if starred_ctx {
-                    icons::star_off()
-                } else {
-                    icons::star()
-                })
-                .on_click(move |_, _, cx| {
-                    sh_star.update(cx, |s, cx| {
-                        s.select_thread(Some(tid_star.clone()));
-                        s.toggle_star_selected();
-                        cx.notify();
-                    });
-                }),
-            )
-            .item(
-                PopupMenuItem::new(if unread_ctx {
-                    "Mark as Read (U)"
-                } else {
-                    "Mark as Unread (U)"
-                })
-                .icon(if unread_ctx {
-                    icons::eye()
-                } else {
-                    icons::eye_off()
-                })
-                .on_click(move |_, _, cx| {
-                    sh_read.update(cx, |s, cx| {
-                        s.select_thread(Some(tid_read.clone()));
-                        s.toggle_read_selected();
-                        cx.notify();
-                    });
-                }),
-            )
-            .item(
-                PopupMenuItem::new("Snooze Tomorrow")
-                    .icon(icons::clock())
+                )
+                .item(
+                    PopupMenuItem::new(if unread_ctx {
+                        "Mark as Read (U)"
+                    } else {
+                        "Mark as Unread (U)"
+                    })
+                    .icon(if unread_ctx {
+                        icons::eye()
+                    } else {
+                        icons::eye_off()
+                    })
                     .on_click(move |_, _, cx| {
-                        sh_snooze.update(cx, |s, cx| {
-                            s.select_thread(Some(tid_snooze.clone()));
-                            s.snooze_selected(SnoozePreset::TomorrowMorning);
+                        sh_read.update(cx, |s, cx| {
+                            s.select_thread(Some(tid_read.clone()));
+                            s.toggle_read_selected();
                             cx.notify();
                         });
                     }),
-            )
-            .item(
-                PopupMenuItem::new("Unsubscribe")
-                    .icon(icons::bell())
-                    .on_click(move |_, _, cx| {
-                        sh_unsub.update(cx, |s, cx| {
-                            s.select_thread(Some(tid_unsub.clone()));
-                            let _ = s.unsubscribe_selected();
-                            cx.notify();
-                        });
-                    }),
-            )
-            .separator()
-            .item(
+                )
+                .item(
+                    PopupMenuItem::new("Snooze Tomorrow")
+                        .icon(icons::clock())
+                        .on_click(move |_, _, cx| {
+                            sh_snooze.update(cx, |s, cx| {
+                                s.select_thread(Some(tid_snooze.clone()));
+                                s.snooze_selected(SnoozePreset::TomorrowMorning);
+                                cx.notify();
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("Unsubscribe")
+                        .icon(icons::bell())
+                        .on_click(move |_, _, cx| {
+                            sh_unsub.update(cx, |s, cx| {
+                                s.select_thread(Some(tid_unsub.clone()));
+                                let _ = s.unsubscribe_selected();
+                                cx.notify();
+                            });
+                        }),
+                )
+                .separator();
+
+            for dest in &move_targets_ctx {
+                if matches!(dest, FolderKind::Archive | FolderKind::Trash) {
+                    continue;
+                }
+                let sh_mv = store_ctx.clone();
+                let tid_mv = tid_ctx.clone();
+                let dest_c = dest.clone();
+                let label = format!("Move to {}", dest.label());
+                menu = menu.item(
+                    PopupMenuItem::new(label)
+                        .icon(icons::folder())
+                        .on_click(move |_, _, cx| {
+                            sh_mv.update(cx, |s, cx| {
+                                s.move_thread_to(&tid_mv, dest_c.clone());
+                                cx.notify();
+                            });
+                        }),
+                );
+            }
+
+            menu.separator().item(
                 PopupMenuItem::new("Move to Trash (#)")
                     .icon(icons::trash())
                     .on_click(move |_, _, cx| {
@@ -752,12 +848,14 @@ impl Render for ThreadListView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let store = self.store.read(cx);
         let prefs = store.prefs().clone();
-        let tokens = S2Tokens::from_window(window, prefs.dark_mode);
+        let tokens = S2Tokens::from_prefs(window, &prefs);
         let folder_label = store.active_folder().label();
         let show_splits = *store.active_folder() == FolderKind::Inbox;
         let active_split = store.active_split();
         let active_filter = store.filter_mode();
         let active_sort = store.sort_mode();
+        let checked_count = store.checked_count();
+        let move_targets = store.available_move_targets();
         let split_counts: Vec<(SplitKind, usize)> = SplitKind::ALL
             .into_iter()
             .map(|s| (s, store.split_count(s)))
@@ -765,34 +863,38 @@ impl Render for ThreadListView {
         let list_ver = store.list_version();
         let threads_snapshot = store.visible_threads();
         let thread_count = threads_snapshot.len();
-        if self.cached_version != list_ver {
-            let (entries, item_sizes) = build_list_entries(threads_snapshot);
+        if self.cached_version != list_ver
+            || self.cached_density != prefs.density
+            || self.cached_scale != prefs.ui_scale
+        {
+            let (entries, item_sizes) = build_list_entries(
+                threads_snapshot,
+                tokens.date_header_height(),
+                tokens.row_height(),
+            );
             self.entries = entries;
             self.item_sizes = item_sizes;
             self.cached_version = list_ver;
+            self.cached_density = prefs.density;
+            self.cached_scale = prefs.ui_scale;
         }
         let item_sizes = self.item_sizes.clone();
         let has_query = !store.search_query().trim().is_empty();
+        let is_syncing = store.is_syncing();
         let status_line = store.status_line().to_owned();
         let _ = store;
 
         let store_handle = self.store.clone();
         let list_entity = cx.entity();
 
-        // Top search bar + sync button
-        let search_row = div()
-            .w_full()
-            .h(px(44.0))
-            .px(px(SP_12))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(SP_8))
+        // Top search bar + live sync refresh button
+        let search_row = toolbar_bar(&tokens)
+            .gap(px(tokens.gap_peer()))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .h(px(30.0))
+                    .h(px((28.0 * tokens.scale()).round()))
                     .px(px(SP_8))
                     .rounded(px(RADIUS_PILL))
                     .border_1()
@@ -818,30 +920,28 @@ impl Render for ThreadListView {
                     "list-sync-now",
                     ButtonTone::Quiet,
                     Some(icons::refresh()),
-                    None,
-                    Some("Sync mail (Ctrl+R)"),
+                    if is_syncing { Some("Syncing") } else { None },
+                    Some("Refresh active folder & Inbox now (Ctrl+R)"),
                 )
+                .xsmall()
+                .selected(is_syncing)
                 .on_click(move |_, _, cx| {
                     le.update(cx, |_, cx| cx.emit(ThreadListEvent::RequestSync));
                 })
             });
 
-        // Organized filter / sort / layout dropdown toolbar
+        // Organized filter / sort / layout dropdown toolbar (Gestalt-grouped)
         let controls_row = div()
             .w_full()
-            .h(px(34.0))
-            .px(px(SP_12))
+            .h(px((30.0 * tokens.scale()).round()))
+            .px(px(tokens.pad_x()))
             .flex()
             .flex_row()
             .items_center()
             .justify_between()
-            .gap(px(SP_6))
+            .gap(px(tokens.gap_group()))
             .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(SP_4))
+                row_bond(&tokens)
                     // Filter dropdown
                     .child({
                         let sh = store_handle.clone();
@@ -1026,6 +1126,205 @@ impl Render for ThreadListView {
             .into_any_element()
         };
 
+        // Mass Action / Bulk Relabel bar shown whenever >= 1 thread is checked
+        let bulk_bar = if checked_count > 0 {
+            let sh_all = store_handle.clone();
+            let sh_move = store_handle.clone();
+            let sh_arch = store_handle.clone();
+            let sh_read = store_handle.clone();
+            let sh_unread = store_handle.clone();
+            let sh_star = store_handle.clone();
+            let sh_trash = store_handle.clone();
+            let sh_clear = store_handle.clone();
+            let targets = move_targets.clone();
+            let all_selected = thread_count > 0 && checked_count >= thread_count;
+
+            Some(
+                div()
+                    .w_full()
+                    .px(px(tokens.pad_x()))
+                    .py(px(SP_4))
+                    .bg(tokens.accent_soft)
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(tokens.gap_peer()))
+                    .child(
+                        row_peer(&tokens)
+                            .child(
+                                kit_btn(
+                                    "bulk-select-all",
+                                    ButtonTone::Secondary,
+                                    Some(icons::check()),
+                                    Some(if all_selected { "All" } else { "Select All" }),
+                                    Some("Toggle select all visible (Ctrl+A)"),
+                                )
+                                .xsmall()
+                                .selected(all_selected)
+                                .on_click(move |_, _, cx| {
+                                    sh_all.update(cx, |s, cx| {
+                                        s.select_all_visible();
+                                        cx.notify();
+                                    });
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(tokens.text(TYPE_DETAIL)))
+                                    .font_weight(WEIGHT_BOLD)
+                                    .text_color(tokens.text_primary)
+                                    .child(format!("{checked_count} selected")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(SP_4))
+                            // Move / Relabel dropdown
+                            .child(
+                                kit_btn(
+                                    "bulk-relabel-menu",
+                                    ButtonTone::Secondary,
+                                    Some(icons::folder()),
+                                    Some("Move / Relabel"),
+                                    Some("Move or relabel all selected threads"),
+                                )
+                                .xsmall()
+                                .dropdown_caret(true)
+                                .dropdown_menu(move |mut menu, _window, _cx| {
+                                    for dest in &targets {
+                                        let sh_d = sh_move.clone();
+                                        let dest_c = dest.clone();
+                                        let ic = match dest {
+                                            FolderKind::Inbox => icons::inbox(),
+                                            FolderKind::Important => icons::sparkles(),
+                                            FolderKind::Archive => icons::archive(),
+                                            FolderKind::Spam => icons::shield_alert(),
+                                            FolderKind::Trash => icons::trash(),
+                                            _ => icons::folder(),
+                                        };
+                                        menu = menu.item(
+                                            PopupMenuItem::new(format!("Move to {}", dest.label()))
+                                                .icon(ic)
+                                                .on_click(move |_, _, cx| {
+                                                    sh_d.update(cx, |s, cx| {
+                                                        s.bulk_move_checked(dest_c.clone());
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                        );
+                                    }
+                                    menu
+                                }),
+                            )
+                            .child(hairline_v(&tokens))
+                            .child(
+                                kit_btn(
+                                    "bulk-archive",
+                                    ButtonTone::Quiet,
+                                    Some(icons::archive()),
+                                    None,
+                                    Some("Archive selected"),
+                                )
+                                .xsmall()
+                                .on_click(move |_, _, cx| {
+                                    sh_arch.update(cx, |s, cx| {
+                                        s.bulk_archive_checked();
+                                        cx.notify();
+                                    });
+                                }),
+                            )
+                            .child(
+                                kit_btn(
+                                    "bulk-mark-read",
+                                    ButtonTone::Quiet,
+                                    Some(icons::eye()),
+                                    None,
+                                    Some("Mark selected read"),
+                                )
+                                .xsmall()
+                                .on_click(move |_, _, cx| {
+                                    sh_read.update(cx, |s, cx| {
+                                        s.bulk_mark_read_checked(true);
+                                        cx.notify();
+                                    });
+                                }),
+                            )
+                            .child(
+                                kit_btn(
+                                    "bulk-mark-unread",
+                                    ButtonTone::Quiet,
+                                    Some(icons::eye_off()),
+                                    None,
+                                    Some("Mark selected unread"),
+                                )
+                                .xsmall()
+                                .on_click(move |_, _, cx| {
+                                    sh_unread.update(cx, |s, cx| {
+                                        s.bulk_mark_read_checked(false);
+                                        cx.notify();
+                                    });
+                                }),
+                            )
+                            .child(
+                                kit_btn(
+                                    "bulk-star",
+                                    ButtonTone::Quiet,
+                                    Some(icons::star()),
+                                    None,
+                                    Some("Star selected"),
+                                )
+                                .xsmall()
+                                .on_click(move |_, _, cx| {
+                                    sh_star.update(cx, |s, cx| {
+                                        s.bulk_star_checked(true);
+                                        cx.notify();
+                                    });
+                                }),
+                            )
+                            .child(
+                                kit_btn(
+                                    "bulk-trash",
+                                    ButtonTone::Quiet,
+                                    Some(icons::trash()),
+                                    None,
+                                    Some("Trash selected"),
+                                )
+                                .xsmall()
+                                .on_click(move |_, _, cx| {
+                                    sh_trash.update(cx, |s, cx| {
+                                        s.bulk_trash_checked();
+                                        cx.notify();
+                                    });
+                                }),
+                            )
+                            .child(
+                                kit_btn(
+                                    "bulk-clear",
+                                    ButtonTone::Quiet,
+                                    Some(icons::close()),
+                                    None,
+                                    Some("Clear selection (Esc)"),
+                                )
+                                .xsmall()
+                                .on_click(move |_, _, cx| {
+                                    sh_clear.update(cx, |s, cx| {
+                                        s.clear_checked();
+                                        cx.notify();
+                                    });
+                                }),
+                            ),
+                    ),
+            )
+        } else {
+            None
+        };
+
         surface(&tokens, SurfaceLayer::Layer2)
             .size_full()
             .flex()
@@ -1033,6 +1332,9 @@ impl Render for ThreadListView {
             .child(search_row)
             .child(hairline_h(&tokens))
             .child(controls_row)
+            .when_some(bulk_bar, |el, bar| {
+                el.child(hairline_h(&tokens)).child(bar)
+            })
             .when_some(split_bar, |el, bar| {
                 el.child(hairline_h(&tokens)).child(bar)
             })

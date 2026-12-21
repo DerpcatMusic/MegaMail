@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use futures::{FutureExt as _, StreamExt as _};
 use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel, v_resizable};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -30,8 +31,8 @@ use crate::views::thread_reader::{ReaderEvent, ThreadReaderView};
 use crate::views::{
     Archive, BackToList, Compose, CycleLayout, CycleReaderMode, Escape, FocusSearch, Forward,
     NextThread, OpenPalette, OpenSettings, OpenThread, PrevThread, Reply, ReplyAll, ScreenerAllow,
-    ScreenerBlock, SyncNow, ToggleNav, ToggleRead, ToggleShortcuts, ToggleStar, Trash, Undo,
-    Unsubscribe,
+    ScreenerBlock, SelectAll, SyncNow, ToggleNav, ToggleRead, ToggleShortcuts, ToggleStar, Trash,
+    Undo, Unsubscribe,
 };
 
 enum ActiveOverlay {
@@ -42,7 +43,7 @@ enum ActiveOverlay {
     Shortcuts,
 }
 
-const POLL_INTERVAL_MS: u64 = 250;
+const UNDO_TICK_INTERVAL_MS: u64 = 500;
 const NAV_RAIL_DEFAULT_PX: f32 = 200.0;
 const NAV_RAIL_MIN_PX: f32 = 170.0;
 const NAV_RAIL_MAX_PX: f32 = 320.0;
@@ -167,13 +168,35 @@ impl WorkspaceView {
             },
         ));
 
-        // Background 150ms poll task: only calls cx.notify() when state actually changed.
+        // Instant event-driven wakeup loop: reacts in <1ms when IMAP IDLE pushes a new email,
+        // cache hydrator finishes a folder, or a brand logo downloads; falls back to a quiet
+        // 500ms tick only for Undo countdowns & due snooze expiry.
         let store_poll = store.clone();
+        let mut wakeup_rx = store.update(cx, |s, _| s.take_event_wakeup());
         let poll_task = cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(POLL_INTERVAL_MS))
-                    .await;
+                if let Some(rx) = wakeup_rx.as_mut() {
+                    let mut timer = cx
+                        .background_executor()
+                        .timer(Duration::from_millis(UNDO_TICK_INTERVAL_MS))
+                        .fuse();
+                    let mut wake = rx.next().fuse();
+                    futures::select_biased! {
+                        item = wake => {
+                            if item.is_none() {
+                                wakeup_rx = None;
+                            } else {
+                                // Drain burst notifications queued in the same microsecond.
+                                while rx.try_recv().is_ok() {}
+                            }
+                        }
+                        _ = timer => {}
+                    }
+                } else {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(UNDO_TICK_INTERVAL_MS))
+                        .await;
+                }
                 let alive = this.update(cx, |_, cx| {
                     let changed = store_poll.update(cx, |s, cx| {
                         let ev_changed = s.poll_events();
@@ -220,10 +243,8 @@ impl WorkspaceView {
     }
 
     fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let prefs = self.store.read(cx).prefs();
-        let dark = prefs.dark_mode;
-        let reduced_motion = prefs.reduced_motion;
-        let palette = cx.new(|cx| CommandPaletteView::new(dark, reduced_motion, window, cx));
+        let prefs = self.store.read(cx).prefs().clone();
+        let palette = cx.new(|cx| CommandPaletteView::new(prefs, window, cx));
         cx.subscribe_in(
             &palette,
             window,
@@ -252,10 +273,7 @@ impl WorkspaceView {
         let draft = self
             .store
             .update(cx, |s, _| s.start_compose(reply_to, reply_all, forward));
-        let prefs = self.store.read(cx).prefs();
-        let dark = prefs.dark_mode;
-        let reduced_motion = prefs.reduced_motion;
-        let composer = cx.new(|cx| ComposerView::new(draft, dark, reduced_motion, window, cx));
+        let composer = cx.new(|cx| ComposerView::new(draft, self.store.clone(), window, cx));
         cx.subscribe_in(
             &composer,
             window,
@@ -418,6 +436,22 @@ impl WorkspaceView {
                 s.toggle_theme();
                 cx.notify();
             }),
+            PaletteCommand::SetThemePreset(preset) => self.store.update(cx, |s, cx| {
+                s.set_theme_preset(preset);
+                cx.notify();
+            }),
+            PaletteCommand::SetDensity(density) => self.store.update(cx, |s, cx| {
+                s.set_density(density);
+                cx.notify();
+            }),
+            PaletteCommand::SetUiScale(scale) => self.store.update(cx, |s, cx| {
+                s.set_ui_scale(scale);
+                cx.notify();
+            }),
+            PaletteCommand::SelectAllVisible => self.store.update(cx, |s, cx| {
+                s.select_all_visible();
+                cx.notify();
+            }),
             PaletteCommand::OpenSettings => self.open_settings(window, cx),
             PaletteCommand::OpenAddAccount => self.open_setup(window, cx),
             PaletteCommand::SyncNow => self.store.update(cx, |s, cx| {
@@ -509,6 +543,11 @@ impl WorkspaceView {
     fn on_escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
         if self.overlay.is_some() {
             self.close_overlay(window, cx);
+        } else if self.store.read(cx).checked_count() > 0 {
+            self.store.update(cx, |s, cx| {
+                s.clear_checked();
+                cx.notify();
+            });
         } else if self.subscriptions_view.is_some() {
             self.subscriptions_view = None;
             self.nav_rail
@@ -632,7 +671,7 @@ impl Render for WorkspaceView {
         let store = self.store.read(cx);
         let prefs = store.prefs().clone();
         let undo_banner = store.undo_banner().cloned();
-        let tokens = S2Tokens::from_window(window, prefs.dark_mode);
+        let tokens = S2Tokens::from_prefs(window, &prefs);
         let reduced = motion::prefers_reduced(prefs.reduced_motion, cx);
         tokens.sync_gpui_theme(window, cx);
 
@@ -752,7 +791,11 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|this, _: &Archive, _, cx| {
                 if this.overlay.is_none() {
                     this.store.update(cx, |s, cx| {
-                        s.archive_selected();
+                        if s.checked_count() > 0 {
+                            s.bulk_archive_checked();
+                        } else {
+                            s.archive_selected();
+                        }
                         cx.notify();
                     });
                 }
@@ -760,7 +803,19 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|this, _: &Trash, _, cx| {
                 if this.overlay.is_none() {
                     this.store.update(cx, |s, cx| {
-                        s.trash_selected();
+                        if s.checked_count() > 0 {
+                            s.bulk_trash_checked();
+                        } else {
+                            s.trash_selected();
+                        }
+                        cx.notify();
+                    });
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SelectAll, _, cx| {
+                if this.overlay.is_none() {
+                    this.store.update(cx, |s, cx| {
+                        s.select_all_visible();
                         cx.notify();
                     });
                 }

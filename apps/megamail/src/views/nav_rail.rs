@@ -10,11 +10,10 @@ use gpui_kit::{
 };
 
 use crate::store::{FolderKind, MailStore};
-use crate::ui::atoms::{hairline_h, kit_btn, nav_item, section_header, surface};
+use crate::ui::atoms::{hairline_h, kit_btn, nav_item, pill_tag, row_bond, section_header, surface};
 use crate::ui::icons;
 use crate::ui::tokens::{
-    ButtonTone, RADIUS_PILL, S2Tokens, SP_6, SP_8, SP_12, SurfaceLayer, TYPE_DETAIL, TYPE_TITLE_M,
-    WEIGHT_BOLD,
+    ButtonTone, S2Tokens, SP_6, SP_8, SurfaceLayer, TYPE_TITLE_M, WEIGHT_BOLD,
 };
 
 /// Events emitted from the navigation rail to [`WorkspaceView`].
@@ -58,10 +57,12 @@ impl NavRailView {
 fn folder_icon(kind: &FolderKind) -> IconName {
     match kind {
         FolderKind::Inbox => icons::inbox(),
+        FolderKind::Important => icons::sparkles(),
         FolderKind::Starred => icons::star(),
         FolderKind::Snoozed => icons::clock(),
         FolderKind::Sent => icons::send(),
         FolderKind::Drafts => icons::file_text(),
+        FolderKind::AllMail => icons::folder_open(),
         FolderKind::Archive => icons::archive(),
         FolderKind::Spam => icons::shield_alert(),
         FolderKind::Trash => icons::trash(),
@@ -74,7 +75,7 @@ impl Render for NavRailView {
         let store = self.store.read(cx);
         let prefs = store.prefs().clone();
         let collapsed = prefs.nav_collapsed;
-        let tokens = S2Tokens::from_window(window, prefs.dark_mode);
+        let tokens = S2Tokens::from_prefs(window, &prefs);
         let accounts = store.accounts().to_vec();
         let active_account = store.active_account_id().map(str::to_owned);
         let folders = store.folders().to_vec();
@@ -111,11 +112,11 @@ impl Render for NavRailView {
                 .unwrap_or_else(|| "All Accounts".to_owned()),
         };
 
-        // Top header: brand mark + collapse toggle
+        // Top header: brand mark + collapse toggle (tighter normalized padding)
         let header = div()
             .w_full()
-            .h(px(44.0))
-            .px(px(if collapsed { SP_8 } else { SP_12 }))
+            .h(px(tokens.toolbar_height()))
+            .px(px(if collapsed { SP_6 } else { tokens.pad_x() }))
             .flex()
             .flex_row()
             .items_center()
@@ -123,32 +124,19 @@ impl Render for NavRailView {
             .when(!collapsed, |el| el.justify_between())
             .when(!collapsed, |el| {
                 el.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(SP_6))
+                    row_bond(&tokens)
                         .min_w_0()
-                        .child(icons::icon(icons::mail(), 16.0, tokens.text_primary))
+                        .child(icons::icon(icons::mail(), (16.0 * tokens.scale()).round(), tokens.text_primary))
                         .child(
                             div()
                                 .truncate()
-                                .text_size(px(TYPE_TITLE_M))
+                                .text_size(px(tokens.text(TYPE_TITLE_M)))
                                 .font_weight(WEIGHT_BOLD)
                                 .text_color(tokens.text_primary)
                                 .child("MegaMail"),
                         )
                         .when(is_demo, |b| {
-                            b.child(
-                                div()
-                                    .px(px(SP_6))
-                                    .py(px(1.0))
-                                    .rounded(px(RADIUS_PILL))
-                                    .bg(tokens.gray_100)
-                                    .text_size(px(TYPE_DETAIL))
-                                    .text_color(tokens.text_muted)
-                                    .child("Demo"),
-                            )
+                            b.child(pill_tag(&tokens, tokens.gray_100, tokens.text_muted, "Demo"))
                         }),
                 )
             })
@@ -178,11 +166,11 @@ impl Render for NavRailView {
                 })
             });
 
-        // Primary Compose CTA (Rule of One Attention: sole Accent button in main chrome)
+        // Primary Compose CTA + Account Switcher grouped tightly (related action pair)
         let compose_row = div()
             .w_full()
-            .px(px(if collapsed { SP_8 } else { SP_12 }))
-            .pb(px(SP_8))
+            .px(px(if collapsed { SP_6 } else { tokens.pad_x() }))
+            .pb(px(SP_6))
             .child({
                 let r = rail.clone();
                 kit_btn(
@@ -193,7 +181,7 @@ impl Render for NavRailView {
                     Some("Compose new message (C)"),
                 )
                 .w_full()
-                .h(px(34.0))
+                .h(px((32.0 * tokens.scale()).round()))
                 .on_click(move |_, _, cx| {
                     r.update(cx, |_, cx| cx.emit(NavEvent::Compose));
                 })
@@ -229,8 +217,8 @@ impl Render for NavRailView {
 
             div()
                 .w_full()
-                .px(px(if collapsed { SP_8 } else { SP_12 }))
-                .pb(px(SP_8))
+                .px(px(if collapsed { SP_6 } else { tokens.pad_x() }))
+                .pb(px(SP_6))
                 .child(
                     trigger
                         .dropdown_menu(move |mut menu, _window, _cx| {

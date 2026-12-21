@@ -9,7 +9,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
 
-use crate::store::{FolderKind, SnoozePreset};
+use crate::store::{Density, FolderKind, SnoozePreset, ThemePreset, UiScale, UserPrefs};
 use crate::ui::atoms::{container_card, hairline_h, kbd_hint};
 use crate::ui::icons;
 use crate::ui::motion;
@@ -38,6 +38,10 @@ pub enum PaletteCommand {
     CycleReaderMode,
     ToggleNav,
     ToggleDarkMode,
+    SetThemePreset(ThemePreset),
+    SetDensity(Density),
+    SetUiScale(UiScale),
+    SelectAllVisible,
     OpenSettings,
     OpenAddAccount,
     SyncNow,
@@ -183,6 +187,20 @@ fn catalog() -> Vec<PaletteItem> {
             cmd: PaletteCommand::OpenFolder(FolderKind::Inbox),
         },
         PaletteItem {
+            title: "Go to Important",
+            group: "Navigate",
+            kbd: None,
+            icon: icons::sparkles(),
+            cmd: PaletteCommand::OpenFolder(FolderKind::Important),
+        },
+        PaletteItem {
+            title: "Go to All Mail",
+            group: "Navigate",
+            kbd: None,
+            icon: icons::folder_open(),
+            cmd: PaletteCommand::OpenFolder(FolderKind::AllMail),
+        },
+        PaletteItem {
             title: "Go to Starred",
             group: "Navigate",
             kbd: None,
@@ -247,10 +265,87 @@ fn catalog() -> Vec<PaletteItem> {
         },
         PaletteItem {
             title: "Toggle Light / Dark theme",
-            group: "View",
+            group: "Theme",
             kbd: None,
             icon: icons::palette(),
             cmd: PaletteCommand::ToggleDarkMode,
+        },
+        PaletteItem {
+            title: "Theme: Spectrum (Adobe Neutral)",
+            group: "Theme",
+            kbd: None,
+            icon: icons::palette(),
+            cmd: PaletteCommand::SetThemePreset(ThemePreset::Spectrum),
+        },
+        PaletteItem {
+            title: "Theme: Superhuman (Obsidian Violet)",
+            group: "Theme",
+            kbd: None,
+            icon: icons::palette(),
+            cmd: PaletteCommand::SetThemePreset(ThemePreset::Superhuman),
+        },
+        PaletteItem {
+            title: "Theme: Paper (Warm Linen)",
+            group: "Theme",
+            kbd: None,
+            icon: icons::palette(),
+            cmd: PaletteCommand::SetThemePreset(ThemePreset::Paper),
+        },
+        PaletteItem {
+            title: "Theme: Midnight (Deep Slate)",
+            group: "Theme",
+            kbd: None,
+            icon: icons::palette(),
+            cmd: PaletteCommand::SetThemePreset(ThemePreset::Midnight),
+        },
+        PaletteItem {
+            title: "Density: Compact",
+            group: "View",
+            kbd: None,
+            icon: icons::sliders(),
+            cmd: PaletteCommand::SetDensity(Density::Compact),
+        },
+        PaletteItem {
+            title: "Density: Comfortable",
+            group: "View",
+            kbd: None,
+            icon: icons::sliders(),
+            cmd: PaletteCommand::SetDensity(Density::Comfortable),
+        },
+        PaletteItem {
+            title: "Density: Spacious",
+            group: "View",
+            kbd: None,
+            icon: icons::sliders(),
+            cmd: PaletteCommand::SetDensity(Density::Spacious),
+        },
+        PaletteItem {
+            title: "UI Scale: Small (90%)",
+            group: "View",
+            kbd: None,
+            icon: icons::sliders(),
+            cmd: PaletteCommand::SetUiScale(UiScale::Small),
+        },
+        PaletteItem {
+            title: "UI Scale: Default (100%)",
+            group: "View",
+            kbd: None,
+            icon: icons::sliders(),
+            cmd: PaletteCommand::SetUiScale(UiScale::Default),
+        },
+        PaletteItem {
+            title: "UI Scale: Large (112%)",
+            group: "View",
+            kbd: None,
+            icon: icons::sliders(),
+            cmd: PaletteCommand::SetUiScale(UiScale::Large),
+        },
+        PaletteItem {
+            title: "Select all visible threads",
+            group: "Bulk",
+            kbd: Some("Ctrl+A"),
+            icon: icons::check(),
+            cmd: PaletteCommand::SelectAllVisible,
         },
         PaletteItem {
             title: "Sync all accounts now",
@@ -289,8 +384,8 @@ pub struct CommandPaletteView {
     all_items: Vec<PaletteItem>,
     filtered: Vec<usize>,
     selected_idx: usize,
-    override_dark: Option<bool>,
-    reduced_motion: bool,
+    executed: bool,
+    prefs: UserPrefs,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -298,8 +393,7 @@ impl EventEmitter<PaletteEvent> for CommandPaletteView {}
 
 impl CommandPaletteView {
     pub fn new(
-        override_dark: Option<bool>,
-        reduced_motion: bool,
+        prefs: UserPrefs,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -332,8 +426,8 @@ impl CommandPaletteView {
             all_items,
             filtered,
             selected_idx: 0,
-            override_dark,
-            reduced_motion,
+            executed: false,
+            prefs,
             _subscriptions: vec![sub],
         }
     }
@@ -358,7 +452,11 @@ impl CommandPaletteView {
     }
 
     fn execute_selected(&mut self, cx: &mut Context<Self>) {
+        if self.executed {
+            return;
+        }
         if let Some(&item_idx) = self.filtered.get(self.selected_idx) {
+            self.executed = true;
             let cmd = self.all_items[item_idx].cmd.clone();
             cx.emit(PaletteEvent::Execute(cmd));
         }
@@ -397,7 +495,7 @@ impl Focusable for CommandPaletteView {
 
 impl Render for CommandPaletteView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = S2Tokens::from_window(window, self.override_dark);
+        let tokens = S2Tokens::from_prefs(window, &self.prefs);
         let entity = cx.entity();
 
         let mut list = div()
@@ -481,7 +579,7 @@ impl Render for CommandPaletteView {
             }
         }
 
-        let reduced = motion::prefers_reduced(self.reduced_motion, cx);
+        let reduced = motion::prefers_reduced(self.prefs.reduced_motion, cx);
         let card = container_card(&tokens, SurfaceLayer::Elevated)
             .id("palette-dialog")
             .w(px(540.0))

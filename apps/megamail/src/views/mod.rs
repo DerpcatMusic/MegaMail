@@ -4,6 +4,7 @@ pub mod command_palette;
 pub mod composer;
 pub mod html_pane;
 pub mod nav_rail;
+pub mod rich_html;
 pub mod settings_modal;
 pub mod setup_modal;
 pub mod subscriptions_view;
@@ -41,6 +42,7 @@ gpui_kit::actions!(
         Undo,
         ToggleShortcuts,
         SyncNow,
+        SelectAll,
         Escape,
     ]
 );

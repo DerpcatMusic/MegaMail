@@ -160,7 +160,7 @@ fn labeled_field(tokens: &S2Tokens, label: &str, input: Input) -> gpui_kit::Div 
 impl Render for SetupModal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let prefs = self.store.read(cx).prefs();
-        let tokens = S2Tokens::from_window(window, prefs.dark_mode);
+        let tokens = S2Tokens::from_prefs(window, prefs);
         let reduced = motion::prefers_reduced(prefs.reduced_motion, cx);
         let modal = cx.entity();
 

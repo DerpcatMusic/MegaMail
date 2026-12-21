@@ -222,27 +222,21 @@ impl TriageState {
         }
     }
 
-    /// Auto-load images/bodies by default EXCEPT DMARC Fail/Suspicious or
-    /// Junk/Spam unless the user explicitly clicked Trust Sender.
-    /// Junk/Spam never auto-loads remote content even if previously trusted.
+    /// Auto-load remote images for ALL senders when `auto_load_pref` is enabled.
+    /// When set to manual-only (`auto_load_pref == false`), only explicitly trusted
+    /// senders load remote images automatically.
     pub fn images_allowed(
         &self,
         sender_email: &str,
-        dmarc: DmarcStatus,
-        is_junk: bool,
+        _dmarc: DmarcStatus,
+        _is_junk: bool,
         auto_load_pref: bool,
     ) -> bool {
-        if is_junk {
-            return false;
-        }
-        let key = normalize_email(sender_email);
-        if self.trusted_images.contains(&key) {
+        if auto_load_pref {
             return true;
         }
-        if matches!(dmarc, DmarcStatus::Fail | DmarcStatus::Suspicious) {
-            return false;
-        }
-        auto_load_pref
+        let key = normalize_email(sender_email);
+        self.trusted_images.contains(&key)
     }
 
     pub fn trust_images_for(&mut self, sender_email: &str) {
@@ -945,18 +939,19 @@ mod tests {
     }
 
     #[test]
-    fn image_trust_policy_blocks_dmarc_fail_and_junk() {
+    fn image_trust_policy_auto_allows_all_and_supports_manual_mode() {
         let mut triage = TriageState::default();
+        // When auto_load_pref is enabled, ALL emails auto-allow remote images.
         assert!(triage.images_allowed("alice@good.test", DmarcStatus::Pass, false, true));
         assert!(triage.images_allowed("alice@good.test", DmarcStatus::Neutral, false, true));
-        assert!(!triage.images_allowed("spoof@bad.test", DmarcStatus::Fail, false, true));
-        assert!(!triage.images_allowed("odd@warn.test", DmarcStatus::Suspicious, false, true));
-        assert!(!triage.images_allowed("spam@junk.test", DmarcStatus::Pass, true, true));
-
-        triage.trust_images_for("spoof@bad.test");
         assert!(triage.images_allowed("spoof@bad.test", DmarcStatus::Fail, false, true));
-        triage.trust_images_for("spam@junk.test");
-        assert!(!triage.images_allowed("spam@junk.test", DmarcStatus::Pass, true, true));
+        assert!(triage.images_allowed("odd@warn.test", DmarcStatus::Suspicious, false, true));
+        assert!(triage.images_allowed("spam@junk.test", DmarcStatus::Pass, true, true));
+
+        // When auto_load_pref is disabled (manual mode), only explicitly trusted senders load.
+        assert!(!triage.images_allowed("spoof@bad.test", DmarcStatus::Fail, false, false));
+        triage.trust_images_for("spoof@bad.test");
+        assert!(triage.images_allowed("spoof@bad.test", DmarcStatus::Fail, false, false));
     }
 
     #[test]

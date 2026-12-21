@@ -17,6 +17,7 @@ use megamail_core::worker::{self, MailRequest, OutgoingMessage, SendOutcome, Wor
 use crate::store::avatars;
 use crate::store::demo;
 use crate::store::preferences;
+use crate::store::signatures::{EmailSignature, SignatureStore};
 use crate::store::triage::{
     TriageState, app_password_guide, clean_app_password, clean_markdown_from_html,
     date_group_label, domain_of, normalize_email, open_external_url, plain_reader_text,
@@ -24,15 +25,15 @@ use crate::store::triage::{
     snooze_until_ts, subscriptions_from_cache, unix_now, unsubscribe_one_live,
 };
 use crate::store::types::{
-    AccountSummary, AttachmentMeta, ComposeDraft, DmarcStatus, FilterMode, FolderKind,
+    AccountSummary, AttachmentMeta, ComposeDraft, Density, DmarcStatus, FilterMode, FolderKind,
     FolderSummary, LayoutMode, MessageItem, ReaderMode, SnoozePreset, SortMode, SplitKind,
-    SubscriptionItem, ThreadDetail, ThreadRow, UndoBanner, UserPrefs,
+    SubscriptionItem, ThemePreset, ThreadDetail, ThreadRow, UiScale, UndoBanner, UserPrefs,
 };
 
 const UNDO_SEND_SECS: u8 = 10;
 const UNDO_ACTION_SECS: u8 = 6;
 const SUBSCRIPTION_WINDOW_DAYS: i64 = 90;
-const INITIAL_CACHE_LIMIT: usize = 600;
+const INITIAL_CACHE_LIMIT: usize = 2500;
 
 enum CacheBootstrap {
     Reader(Cache),
@@ -94,6 +95,9 @@ enum PendingUndo {
         account_num: u32,
         message_ids: Vec<String>,
     },
+    BulkMove {
+        items: Vec<(String, FolderKind, String, String, String, u32, Vec<String>)>,
+    },
     Star {
         thread_id: String,
         account_num: u32,
@@ -142,10 +146,20 @@ impl WorkerHandle {
     fn folder_by_store_kind(&self, kind: &FolderKind) -> Option<&CoreFolder> {
         match kind {
             FolderKind::Inbox => self.folder_by_core_kind(CoreFolderKind::Inbox),
+            FolderKind::Important => self.folders.iter().find(|f| is_important_folder(f)),
             FolderKind::Starred => self.folder_by_core_kind(CoreFolderKind::Starred),
             FolderKind::Sent => self.folder_by_core_kind(CoreFolderKind::Sent),
             FolderKind::Drafts => self.folder_by_core_kind(CoreFolderKind::Drafts),
-            FolderKind::Archive => self.folder_by_core_kind(CoreFolderKind::Archive),
+            FolderKind::AllMail => self
+                .folders
+                .iter()
+                .find(|f| is_all_mail_folder(f))
+                .or_else(|| self.folder_by_core_kind(CoreFolderKind::Archive)),
+            FolderKind::Archive => self
+                .folders
+                .iter()
+                .find(|f| f.kind == CoreFolderKind::Archive && !is_all_mail_folder(f))
+                .or_else(|| self.folder_by_core_kind(CoreFolderKind::Archive)),
             FolderKind::Spam => self.folder_by_core_kind(CoreFolderKind::Junk),
             FolderKind::Trash => self.folder_by_core_kind(CoreFolderKind::Trash),
             FolderKind::Snoozed => None,
@@ -165,6 +179,9 @@ pub struct MailStore {
     demo: bool,
     prefs: UserPrefs,
     triage: TriageState,
+    signatures: SignatureStore,
+    wakeup_tx: futures::channel::mpsc::UnboundedSender<()>,
+    wakeup_rx: Option<futures::channel::mpsc::UnboundedReceiver<()>>,
     accounts: Vec<AccountSummary>,
     workers: HashMap<u32, WorkerHandle>,
     folders: Vec<FolderSummary>,
@@ -177,6 +194,8 @@ pub struct MailStore {
     sort_mode: SortMode,
     search_query: String,
     selected_thread_id: Option<String>,
+    checked_threads: HashSet<String>,
+    last_checked_thread: Option<String>,
     active_detail: Option<ThreadDetail>,
     subscriptions: Vec<SubscriptionItem>,
     known_senders: HashSet<String>,
@@ -211,11 +230,15 @@ impl MailStore {
         } else {
             TriageState::load()
         };
+        let (wakeup_tx, wakeup_rx) = futures::channel::mpsc::unbounded();
 
         let mut store = Self {
             demo,
             prefs,
             triage,
+            signatures: SignatureStore::default(),
+            wakeup_tx,
+            wakeup_rx: Some(wakeup_rx),
             accounts: Vec::new(),
             workers: HashMap::new(),
             folders: Vec::new(),
@@ -228,6 +251,8 @@ impl MailStore {
             sort_mode: SortMode::Newest,
             search_query: String::new(),
             selected_thread_id: None,
+            checked_threads: HashSet::new(),
+            last_checked_thread: None,
             active_detail: None,
             subscriptions: Vec::new(),
             known_senders: HashSet::new(),
@@ -259,6 +284,17 @@ impl MailStore {
         } else {
             store.load_live();
         }
+
+        let (sig_name, sig_domain) = store
+            .accounts
+            .first()
+            .map(|a| (a.label.clone(), domain_of(&a.email)))
+            .unwrap_or_default();
+        store.signatures = if cfg!(test) || demo {
+            SignatureStore::seeded(&sig_name, &sig_domain)
+        } else {
+            SignatureStore::load_or_seed(&sig_name, &sig_domain)
+        };
 
         store.recompute_views();
         if let Some(first_id) = store.visible_threads.first().map(|t| t.id.clone()) {
@@ -314,6 +350,7 @@ impl MailStore {
         // Background single-thread logo fetcher for DMARC-Pass non-shared domains.
         let (logo_req_tx, logo_req_rx) = channel::<String>();
         let (logo_res_tx, logo_res_rx) = channel::<(String, Option<PathBuf>)>();
+        let logo_wake = self.wakeup_tx.clone();
         let _ = std::thread::Builder::new()
             .name("megamail-logos".into())
             .spawn(move || {
@@ -328,6 +365,7 @@ impl MailStore {
                     if logo_res_tx.send((org, path)).is_err() {
                         break;
                     }
+                    let _ = logo_wake.unbounded_send(());
                 }
             });
         self.logo_fetch_tx = Some(logo_req_tx);
@@ -336,6 +374,7 @@ impl MailStore {
         // Fast non-blocking SQLite cache hydrator thread (Step A: Inboxes, Step B: enrichment).
         let (cache_tx, cache_rx) = channel::<CacheBootstrap>();
         let hydrator_tx = cache_tx.clone();
+        let cache_wake = self.wakeup_tx.clone();
         let enabled_ids: Vec<u32> = enabled.iter().map(|(id, _)| *id).collect();
         let _ = std::thread::Builder::new()
             .name("megamail-hydrate".into())
@@ -345,6 +384,7 @@ impl MailStore {
                 };
                 if let Ok(reader) = cache.read_connection() {
                     let _ = hydrator_tx.send(CacheBootstrap::Reader(reader));
+                    let _ = cache_wake.unbounded_send(());
                 }
                 // Step A: hydrate each account's folders + latest Inbox slice immediately.
                 for id in enabled_ids {
@@ -369,6 +409,7 @@ impl MailStore {
                     {
                         return;
                     }
+                    let _ = cache_wake.unbounded_send(());
                 }
                 // Step B: run heavier scans strictly AFTER all Inboxes have been sent.
                 let mut known_senders = HashSet::new();
@@ -384,6 +425,7 @@ impl MailStore {
                     known_senders,
                     subscriptions,
                 });
+                let _ = cache_wake.unbounded_send(());
             });
         self.cache_tx = Some(cache_tx);
         self.cache_rx = Some(cache_rx);
@@ -400,8 +442,10 @@ impl MailStore {
         let label = cfg.display_label();
         let email = cfg.email.clone();
         let (event_tx, event_rx) = channel();
+        let wake_tx = self.wakeup_tx.clone();
         let tx = worker::spawn(id, Some(cfg.clone()), move |event| {
             let _ = event_tx.send(event);
+            let _ = wake_tx.unbounded_send(());
         });
         self.workers.insert(
             id,
@@ -432,6 +476,55 @@ impl MailStore {
 
     pub fn is_demo(&self) -> bool {
         self.demo
+    }
+
+    /// Take the instant event-driven wakeup receiver fired by IMAP IDLE push workers,
+    /// SQLite hydrators, and logo fetchers so `WorkspaceView` wakes in <1ms on new mail.
+    pub fn take_event_wakeup(&mut self) -> Option<futures::channel::mpsc::UnboundedReceiver<()>> {
+        self.wakeup_rx.take()
+    }
+
+    pub fn is_syncing(&self) -> bool {
+        if self.demo {
+            return false;
+        }
+        self.workers.values().any(|w| {
+            self.active_account_id
+                .as_deref()
+                .is_none_or(|a| w.account_key == a)
+                && w.syncing
+        })
+    }
+
+    pub fn signatures(&self) -> &[EmailSignature] {
+        &self.signatures.signatures
+    }
+
+    pub fn default_signature_for(&self, account_id: &str) -> Option<&EmailSignature> {
+        self.signatures.default_for(account_id)
+    }
+
+    pub fn save_signature(&mut self, sig: EmailSignature) {
+        self.signatures.upsert(sig);
+        if !self.demo && !cfg!(test) {
+            let _ = self.signatures.save();
+        }
+    }
+
+    pub fn delete_signature(&mut self, id: &str) {
+        self.signatures.delete(id);
+        if !self.demo && !cfg!(test) {
+            let _ = self.signatures.save();
+        }
+    }
+
+    pub fn set_default_signature(&mut self, account_id: &str, sig_id: Option<String>) {
+        self.signatures
+            .default_for_account
+            .insert(account_id.to_owned(), sig_id.unwrap_or_default());
+        if !self.demo && !cfg!(test) {
+            let _ = self.signatures.save();
+        }
     }
 
     pub fn poll_events(&mut self) -> bool {
@@ -640,18 +733,32 @@ impl MailStore {
                             }
                         }
                         WorkerEvent::FolderUnread { folder_id, unread } => {
+                            let active_f = self.active_folder.clone();
                             if let Some(f) = w.folders.iter_mut().find(|f| f.id == folder_id)
                                 && f.unread != unread
                             {
+                                let grew = unread > f.unread;
+                                let is_live_watch = f.kind == CoreFolderKind::Inbox
+                                    || map_core_folder_kind(f.kind, &f.name, &f.path) == active_f;
                                 f.unread = unread;
+                                if grew && is_live_watch {
+                                    to_load_messages.push((id, f.id, f.path.clone()));
+                                }
                                 view_dirty = true;
                             }
                         }
                         WorkerEvent::FolderUnreadByPath { path, unread } => {
+                            let active_f = self.active_folder.clone();
                             if let Some(f) = w.folders.iter_mut().find(|f| f.path == path)
                                 && f.unread != unread
                             {
+                                let grew = unread > f.unread;
+                                let is_live_watch = f.kind == CoreFolderKind::Inbox
+                                    || map_core_folder_kind(f.kind, &f.name, &f.path) == active_f;
                                 f.unread = unread;
+                                if grew && is_live_watch {
+                                    to_load_messages.push((id, f.id, f.path.clone()));
+                                }
                                 view_dirty = true;
                             }
                         }
@@ -862,7 +969,7 @@ impl MailStore {
                     let Some(folder) = w.folders.iter().find(|f| f.id == *fid) else {
                         continue;
                     };
-                    let fkind = map_core_folder_kind(folder.kind, &folder.name);
+                    let fkind = map_core_folder_kind(folder.kind, &folder.name, &folder.path);
                     let key = thread_key_for_message(w.account_id, m);
                     groups
                         .entry(key)
@@ -1112,6 +1219,19 @@ impl MailStore {
             FolderKind::Inbox => (t.folder_kind == FolderKind::Inbox || reminded) && !snoozed,
             FolderKind::Starred => t.row.starred,
             FolderKind::Snoozed => snoozed,
+            FolderKind::AllMail => {
+                if t.folder_kind == FolderKind::AllMail {
+                    true
+                } else {
+                    let worker_has_all_mail = !self.demo
+                        && self
+                            .workers
+                            .get(&t.account_num)
+                            .is_some_and(|w| w.folders.iter().any(is_all_mail_folder));
+                    !worker_has_all_mail
+                        && !matches!(t.folder_kind, FolderKind::Trash | FolderKind::Spam)
+                }
+            }
             other => t.folder_kind == *other,
         }
     }
@@ -1173,10 +1293,12 @@ impl MailStore {
         // Rebuild folder summaries.
         let standard = [
             FolderKind::Inbox,
+            FolderKind::Important,
             FolderKind::Starred,
             FolderKind::Snoozed,
             FolderKind::Sent,
             FolderKind::Drafts,
+            FolderKind::AllMail,
             FolderKind::Archive,
             FolderKind::Spam,
             FolderKind::Trash,
@@ -1194,8 +1316,26 @@ impl MailStore {
                             && self.matches_folder(t, &kind, now, &due_reminders)
                     })
                     .collect();
-                let unread = matching.iter().filter(|t| t.row.unread).count();
+                let mut unread = matching.iter().filter(|t| t.row.unread).count();
                 let total = matching.len();
+                // For server folders not yet loaded into memory (e.g. Important / All Mail),
+                // surface the real IMAP unread count reported by the worker.
+                if total == 0 && !self.demo {
+                    let server_unread: usize = self
+                        .workers
+                        .values()
+                        .filter(|w| {
+                            self.active_account_id
+                                .as_deref()
+                                .is_none_or(|a| w.account_key == a)
+                        })
+                        .filter_map(|w| w.folder_by_store_kind(&kind))
+                        .map(|f| f.unread as usize)
+                        .sum();
+                    if server_unread > 0 {
+                        unread = server_unread;
+                    }
+                }
                 FolderSummary {
                     id,
                     kind,
@@ -1206,7 +1346,7 @@ impl MailStore {
             })
             .collect();
 
-        // Include custom folders from live workers.
+        // Include custom folders from live workers (excluding Important / All Mail, which are first-class).
         let mut seen_custom = HashSet::new();
         for w in self.workers.values() {
             if let Some(active) = self.active_account_id.as_deref()
@@ -1215,7 +1355,11 @@ impl MailStore {
                 continue;
             }
             for f in &w.folders {
-                if f.kind == CoreFolderKind::Custom && seen_custom.insert(f.path.clone()) {
+                if f.kind == CoreFolderKind::Custom
+                    && !is_important_folder(f)
+                    && !is_all_mail_folder(f)
+                    && seen_custom.insert(f.path.clone())
+                {
                     let kind = FolderKind::Custom(f.path.clone());
                     let total = self
                         .all_threads
@@ -1540,8 +1684,8 @@ impl MailStore {
             reply_to: String::new(),
             subject: draft.subject.clone(),
             body: draft.body.clone(),
-            html: String::new(),
-            attachments: Vec::new(),
+            html: draft.html_body.clone(),
+            attachments: draft.attachments.clone(),
             in_reply_to: draft.in_reply_to.clone().unwrap_or_default(),
             references: draft.in_reply_to.clone().unwrap_or_default(),
             draft_origin: None,
@@ -1574,6 +1718,7 @@ impl MailStore {
 
     pub fn select_account(&mut self, id: Option<String>) {
         self.active_account_id = id;
+        self.clear_checked();
         self.recompute_views();
         let next = self.visible_threads.first().map(|t| t.id.clone());
         self.select_thread(next);
@@ -1609,6 +1754,7 @@ impl MailStore {
                         .and_then(|c| c.read_connection().ok())
                 {
                     let path_bg = path.clone();
+                    let wake_bg = self.wakeup_tx.clone();
                     let _ = std::thread::Builder::new()
                         .name(format!("megamail-folder-{acc_id}"))
                         .spawn(move || {
@@ -1620,6 +1766,7 @@ impl MailStore {
                                 messages,
                                 checks,
                             });
+                            let _ = wake_bg.unbounded_send(());
                         });
                 }
                 if let Some(w) = self.workers.get(&acc_id) {
@@ -1631,6 +1778,7 @@ impl MailStore {
             }
         }
         self.active_folder = folder;
+        self.clear_checked();
         if self.active_folder != FolderKind::Inbox {
             self.active_split = SplitKind::All;
         }
@@ -1962,6 +2110,354 @@ impl MailStore {
         self.move_selected_to(FolderKind::Trash, "Moved to Trash");
     }
 
+    // --- Multi-Select & Mass Relabel / Bulk Triage Actions ---
+
+    pub fn checked_count(&self) -> usize {
+        self.checked_threads.len()
+    }
+
+    pub fn is_checked(&self, id: &str) -> bool {
+        self.checked_threads.contains(id)
+    }
+
+    pub fn toggle_check_thread(&mut self, id: &str) {
+        if !self.checked_threads.remove(id) {
+            self.checked_threads.insert(id.to_owned());
+            self.last_checked_thread = Some(id.to_owned());
+        }
+        self.list_version = self.list_version.wrapping_add(1);
+    }
+
+    pub fn check_range_to(&mut self, id: &str) {
+        let Some(anchor) = self.last_checked_thread.as_deref() else {
+            self.toggle_check_thread(id);
+            return;
+        };
+        let a = self.visible_threads.iter().position(|t| t.id == anchor);
+        let b = self.visible_threads.iter().position(|t| t.id == id);
+        if let (Some(i), Some(j)) = (a, b) {
+            let (lo, hi) = if i <= j { (i, j) } else { (j, i) };
+            for row in &self.visible_threads[lo..=hi] {
+                self.checked_threads.insert(row.id.clone());
+            }
+            self.last_checked_thread = Some(id.to_owned());
+            self.list_version = self.list_version.wrapping_add(1);
+        } else {
+            self.toggle_check_thread(id);
+        }
+    }
+
+    pub fn select_all_visible(&mut self) {
+        if self.visible_threads.is_empty() {
+            return;
+        }
+        let all_selected = self
+            .visible_threads
+            .iter()
+            .all(|t| self.checked_threads.contains(&t.id));
+        if all_selected {
+            self.clear_checked();
+        } else {
+            for row in &self.visible_threads {
+                self.checked_threads.insert(row.id.clone());
+            }
+            self.last_checked_thread = self.visible_threads.last().map(|t| t.id.clone());
+            self.list_version = self.list_version.wrapping_add(1);
+        }
+    }
+
+    pub fn select_by_sender(&mut self, sender_email: &str) {
+        let norm = normalize_email(sender_email);
+        if norm.is_empty() {
+            return;
+        }
+        let mut added = 0usize;
+        for row in &self.visible_threads {
+            if normalize_email(&row.sender_email) == norm {
+                self.checked_threads.insert(row.id.clone());
+                added += 1;
+            }
+        }
+        if added > 0 {
+            self.status_line = format!("Selected {added} thread(s) from {sender_email}");
+            self.list_version = self.list_version.wrapping_add(1);
+        }
+    }
+
+    pub fn clear_checked(&mut self) {
+        if !self.checked_threads.is_empty() || self.last_checked_thread.is_some() {
+            self.checked_threads.clear();
+            self.last_checked_thread = None;
+            self.list_version = self.list_version.wrapping_add(1);
+        }
+    }
+
+    /// List of move / relabel destination folders (core mailboxes + custom labels).
+    pub fn available_move_targets(&self) -> Vec<FolderKind> {
+        let mut out = vec![
+            FolderKind::Inbox,
+            FolderKind::Important,
+            FolderKind::Archive,
+            FolderKind::Spam,
+            FolderKind::Trash,
+        ];
+        for f in &self.folders {
+            if matches!(f.kind, FolderKind::Custom(_)) && !out.contains(&f.kind) {
+                out.push(f.kind.clone());
+            }
+        }
+        out
+    }
+
+    pub fn move_thread_to(&mut self, tid: &str, dest_kind: FolderKind) {
+        self.select_thread(Some(tid.to_owned()));
+        let label = format!("Moved to {}", dest_kind.label());
+        self.move_selected_to(dest_kind, &label);
+    }
+
+    pub fn bulk_move_checked(&mut self, dest_kind: FolderKind) {
+        if self.checked_threads.is_empty() {
+            return;
+        }
+        let target_ids: Vec<String> = self
+            .all_threads
+            .iter()
+            .filter(|t| self.checked_threads.contains(&t.row.id))
+            .map(|t| t.row.id.clone())
+            .collect();
+        if target_ids.is_empty() {
+            self.clear_checked();
+            return;
+        }
+
+        // Group IMAP UID MOVE calls per `(account_num, prev_folder_path, dest_path)`.
+        let mut imap_batches: HashMap<(u32, String, String), Vec<u32>> = HashMap::new();
+        let mut undo_items: Vec<(String, FolderKind, String, String, String, u32, Vec<String>)> =
+            Vec::new();
+        let mut moved_count = 0usize;
+
+        for tid in target_ids {
+            let Some(idx) = self.all_threads.iter().position(|t| t.row.id == tid) else {
+                continue;
+            };
+            let prev_kind = self.all_threads[idx].folder_kind.clone();
+            if prev_kind == dest_kind {
+                continue;
+            }
+            let prev_fid = self.all_threads[idx].row.folder_id.clone();
+            let prev_path = self.all_threads[idx].folder_path.clone();
+            let acc_num = self.all_threads[idx].account_num;
+            let uids = thread_uids_in_folder(&self.workers, &self.all_threads[idx]);
+            let msg_ids: Vec<String> = if let Some(detail) = &self.all_threads[idx].detail {
+                detail
+                    .messages
+                    .iter()
+                    .filter(|m| !m.message_id.is_empty())
+                    .map(|m| m.message_id.clone())
+                    .collect()
+            } else if let Some(w) = self.workers.get(&acc_num) {
+                self.all_threads[idx]
+                    .members
+                    .iter()
+                    .filter_map(|(fid, _, uid)| w.messages.get(&(*fid, *uid)))
+                    .filter(|m| !m.message_id.is_empty())
+                    .map(|m| m.message_id.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+            let dest_path = if self.demo {
+                dest_kind.label().to_ascii_lowercase()
+            } else if let Some(w) = self.workers.get(&acc_num) {
+                let Some(f) = w.folder_by_store_kind(&dest_kind) else {
+                    continue;
+                };
+                f.path.clone()
+            } else {
+                continue;
+            };
+
+            if !self.demo {
+                imap_batches
+                    .entry((acc_num, prev_path.clone(), dest_path.clone()))
+                    .or_default()
+                    .extend(uids);
+            }
+
+            self.all_threads[idx].folder_kind = dest_kind.clone();
+            self.all_threads[idx].row.folder_id = dest_path.clone();
+            self.all_threads[idx].folder_path = dest_path.clone();
+            undo_items.push((
+                tid,
+                prev_kind,
+                prev_fid,
+                prev_path,
+                dest_path,
+                acc_num,
+                msg_ids,
+            ));
+            moved_count += 1;
+        }
+
+        if !self.demo {
+            for ((acc_num, prev_path, dest_path), mut uids) in imap_batches {
+                uids.sort_unstable();
+                uids.dedup();
+                if uids.is_empty() {
+                    continue;
+                }
+                if let Some(w) = self.workers.get(&acc_num) {
+                    if uids.len() == 1 {
+                        w.send(MailRequest::MoveMessage {
+                            path: prev_path,
+                            uid: uids[0],
+                            dest: dest_path,
+                        });
+                    } else {
+                        w.send(MailRequest::MoveMessages {
+                            path: prev_path,
+                            uids,
+                            dest: dest_path,
+                        });
+                    }
+                }
+            }
+        }
+
+        self.clear_checked();
+        if moved_count == 0 {
+            self.status_line = format!("No selected threads could be moved to {}", dest_kind.label());
+            return;
+        }
+
+        let label = format!("Moved {moved_count} thread(s) to {}", dest_kind.label());
+        self.status_line = label.clone();
+        self.set_undo(label, UNDO_ACTION_SECS, PendingUndo::BulkMove { items: undo_items });
+        self.recompute_views();
+        if self
+            .selected_thread_id
+            .as_deref()
+            .is_some_and(|id| !self.visible_threads.iter().any(|t| t.id == id))
+        {
+            let next = self.visible_threads.first().map(|t| t.id.clone());
+            self.select_thread(next);
+        }
+    }
+
+    pub fn bulk_archive_checked(&mut self) {
+        self.bulk_move_checked(FolderKind::Archive);
+    }
+
+    pub fn bulk_trash_checked(&mut self) {
+        self.bulk_move_checked(FolderKind::Trash);
+    }
+
+    pub fn bulk_mark_read_checked(&mut self, read: bool) {
+        if self.checked_threads.is_empty() {
+            return;
+        }
+        let mut count = 0usize;
+        let ids: HashSet<String> = self.checked_threads.clone();
+        for t in &mut self.all_threads {
+            if !ids.contains(&t.row.id) {
+                continue;
+            }
+            if t.row.unread != !read {
+                t.row.unread = !read;
+                let uids = thread_uids_in_folder(&self.workers, t);
+                if !self.demo
+                    && let Some(w) = self.workers.get(&t.account_num)
+                {
+                    for uid in uids {
+                        w.send(MailRequest::SetSeen {
+                            path: t.folder_path.clone(),
+                            uid,
+                            seen: read,
+                        });
+                    }
+                }
+            }
+            count += 1;
+        }
+        self.clear_checked();
+        self.status_line = if read {
+            format!("Marked {count} thread(s) read")
+        } else {
+            format!("Marked {count} thread(s) unread")
+        };
+        self.recompute_views();
+    }
+
+    pub fn bulk_star_checked(&mut self, starred: bool) {
+        if self.checked_threads.is_empty() {
+            return;
+        }
+        let mut count = 0usize;
+        let ids: HashSet<String> = self.checked_threads.clone();
+        for t in &mut self.all_threads {
+            if !ids.contains(&t.row.id) {
+                continue;
+            }
+            if t.row.starred != starred {
+                t.row.starred = starred;
+                let uids = thread_uids_in_folder(&self.workers, t);
+                if !self.demo
+                    && let Some(w) = self.workers.get(&t.account_num)
+                {
+                    for uid in uids {
+                        w.send(MailRequest::SetFlagged {
+                            path: t.folder_path.clone(),
+                            uid,
+                            flagged: starred,
+                        });
+                    }
+                }
+            }
+            count += 1;
+        }
+        self.clear_checked();
+        self.status_line = if starred {
+            format!("Starred {count} thread(s)")
+        } else {
+            format!("Unstarred {count} thread(s)")
+        };
+        self.recompute_views();
+    }
+
+    #[allow(dead_code)]
+    pub fn create_label(&mut self, name: String) {
+        let trimmed = name.trim().to_owned();
+        if trimmed.is_empty() {
+            return;
+        }
+        if !self.demo {
+            let target = self
+                .active_account_id
+                .as_deref()
+                .and_then(|id| id.parse::<u32>().ok())
+                .or_else(|| self.workers.keys().copied().next());
+            if let Some(acc_id) = target
+                && let Some(w) = self.workers.get(&acc_id)
+            {
+                w.send(MailRequest::CreateFolder {
+                    path: trimmed.clone(),
+                });
+            }
+        }
+        let kind = FolderKind::Custom(trimmed.clone());
+        if !self.folders.iter().any(|f| f.kind == kind) {
+            self.folders.push(FolderSummary {
+                id: trimmed.clone(),
+                kind,
+                name: trimmed.clone(),
+                unread: 0,
+                total: 0,
+            });
+        }
+        self.status_line = format!("Created label \"{trimmed}\"");
+    }
+
     pub fn toggle_star_selected(&mut self) {
         let Some(tid) = self.selected_thread_id.clone() else {
             return;
@@ -2260,6 +2756,11 @@ impl MailStore {
             .or_else(|| self.accounts.first().map(|a| a.id.clone()))
             .unwrap_or_default();
 
+        let default_sig = self
+            .signatures
+            .default_for(&account_id)
+            .map(|s| s.id.clone());
+
         let Some(orig) = reply_to else {
             return ComposeDraft {
                 id: draft_id,
@@ -2269,6 +2770,9 @@ impl MailStore {
                 bcc: String::new(),
                 subject: String::new(),
                 body: String::new(),
+                html_body: String::new(),
+                signature_id: default_sig,
+                attachments: Vec::new(),
                 in_reply_to: None,
                 send_later: None,
                 remind_if_no_reply: false,
@@ -2293,6 +2797,9 @@ impl MailStore {
                 bcc: String::new(),
                 subject,
                 body,
+                html_body: String::new(),
+                signature_id: default_sig,
+                attachments: Vec::new(),
                 in_reply_to: None,
                 send_later: None,
                 remind_if_no_reply: false,
@@ -2335,6 +2842,9 @@ impl MailStore {
             bcc: String::new(),
             subject,
             body: String::new(),
+            html_body: String::new(),
+            signature_id: default_sig,
+            attachments: Vec::new(),
             in_reply_to,
             send_later: None,
             remind_if_no_reply: false,
@@ -2592,6 +3102,40 @@ impl MailStore {
                     });
                 }
                 self.status_line = "Move undone".into();
+            }
+            PendingUndo::BulkMove { items } => {
+                let count = items.len();
+                for (
+                    thread_id,
+                    previous_folder,
+                    previous_folder_id,
+                    previous_folder_path,
+                    dest_path,
+                    account_num,
+                    message_ids,
+                ) in items
+                {
+                    if let Some(t) = self.all_threads.iter_mut().find(|t| t.row.id == thread_id) {
+                        t.folder_kind = previous_folder.clone();
+                        t.row.folder_id = previous_folder_id;
+                        t.folder_path = previous_folder_path.clone();
+                    }
+                    if !self.demo
+                        && let Some(w) = self.workers.get(&account_num)
+                    {
+                        let dest_fid = w
+                            .folder_by_store_kind(&previous_folder)
+                            .map(|f| f.id)
+                            .unwrap_or(0);
+                        w.send(MailRequest::UndoMove {
+                            path: dest_path,
+                            dest: previous_folder_path,
+                            dest_folder_id: dest_fid,
+                            message_ids,
+                        });
+                    }
+                }
+                self.status_line = format!("Undid move of {count} thread(s)");
             }
             PendingUndo::Star {
                 thread_id,
@@ -2912,6 +3456,36 @@ impl MailStore {
         self.save_prefs();
     }
 
+    pub fn set_dark_mode(&mut self, dark: Option<bool>) {
+        if self.prefs.dark_mode != dark {
+            self.prefs.dark_mode = dark;
+            self.save_prefs();
+        }
+    }
+
+    pub fn set_theme_preset(&mut self, preset: ThemePreset) {
+        if self.prefs.theme_preset != preset {
+            self.prefs.theme_preset = preset;
+            self.save_prefs();
+        }
+    }
+
+    pub fn set_density(&mut self, density: Density) {
+        if self.prefs.density != density {
+            self.prefs.density = density;
+            self.list_version = self.list_version.wrapping_add(1);
+            self.save_prefs();
+        }
+    }
+
+    pub fn set_ui_scale(&mut self, scale: UiScale) {
+        if self.prefs.ui_scale != scale {
+            self.prefs.ui_scale = scale;
+            self.list_version = self.list_version.wrapping_add(1);
+            self.save_prefs();
+        }
+    }
+
     pub fn toggle_reduced_motion(&mut self) {
         self.prefs.reduced_motion = !self.prefs.reduced_motion;
         self.save_prefs();
@@ -3026,17 +3600,41 @@ impl MailStore {
             self.status_line = "Demo mailbox is already up to date".into();
             return;
         }
+        let active_folder = self.active_folder.clone();
+        let active_acc = self.active_account_id.clone();
+        let mut synced_accounts = 0usize;
         for w in self.workers.values_mut() {
+            if let Some(acc) = active_acc.as_deref()
+                && w.account_key != acc
+            {
+                continue;
+            }
             w.syncing = true;
+            synced_accounts += 1;
             w.send(MailRequest::RefreshUnread);
+            let mut requested_paths = HashSet::new();
             if let Some(inbox) = w.folder_by_core_kind(CoreFolderKind::Inbox) {
+                requested_paths.insert(inbox.path.clone());
                 w.send(MailRequest::LoadMessages {
                     folder_id: inbox.id,
                     path: inbox.path.clone(),
                 });
             }
+            if active_folder != FolderKind::Inbox
+                && let Some(active_f) = w.folder_by_store_kind(&active_folder)
+                && requested_paths.insert(active_f.path.clone())
+            {
+                w.send(MailRequest::LoadMessages {
+                    folder_id: active_f.id,
+                    path: active_f.path.clone(),
+                });
+            }
         }
-        self.status_line = "Syncing…".into();
+        self.status_line = if synced_accounts == 1 {
+            format!("Syncing {}…", active_folder.label())
+        } else {
+            format!("Syncing {synced_accounts} accounts…")
+        };
     }
 
     pub fn status_line(&self) -> &str {
@@ -3044,7 +3642,41 @@ impl MailStore {
     }
 }
 
-fn map_core_folder_kind(kind: CoreFolderKind, name: &str) -> FolderKind {
+fn is_important_folder(f: &CoreFolder) -> bool {
+    let p = f.path.trim();
+    let n = f.name.trim();
+    p.eq_ignore_ascii_case("[Gmail]/Important")
+        || p.eq_ignore_ascii_case("[Google Mail]/Important")
+        || p.eq_ignore_ascii_case("Important")
+        || n.eq_ignore_ascii_case("Important")
+}
+
+fn is_all_mail_folder(f: &CoreFolder) -> bool {
+    let p = f.path.trim();
+    let n = f.name.trim();
+    p.eq_ignore_ascii_case("[Gmail]/All Mail")
+        || p.eq_ignore_ascii_case("[Google Mail]/All Mail")
+        || p.eq_ignore_ascii_case("All Mail")
+        || n.eq_ignore_ascii_case("All Mail")
+}
+
+fn map_core_folder_kind(kind: CoreFolderKind, name: &str, path: &str) -> FolderKind {
+    let p = path.trim();
+    let n = name.trim();
+    if p.eq_ignore_ascii_case("[Gmail]/Important")
+        || p.eq_ignore_ascii_case("[Google Mail]/Important")
+        || p.eq_ignore_ascii_case("Important")
+        || n.eq_ignore_ascii_case("Important")
+    {
+        return FolderKind::Important;
+    }
+    if p.eq_ignore_ascii_case("[Gmail]/All Mail")
+        || p.eq_ignore_ascii_case("[Google Mail]/All Mail")
+        || p.eq_ignore_ascii_case("All Mail")
+        || n.eq_ignore_ascii_case("All Mail")
+    {
+        return FolderKind::AllMail;
+    }
     match kind {
         CoreFolderKind::Inbox => FolderKind::Inbox,
         CoreFolderKind::Starred => FolderKind::Starred,
@@ -3170,7 +3802,7 @@ fn optimistic_message(draft: &ComposeDraft, uid: u32) -> MessageItem {
         cc: split_addrs(&draft.cc),
         subject: draft.subject.clone(),
         date,
-        html: None,
+        html: (!draft.html_body.trim().is_empty()).then(|| draft.html_body.clone()),
         text: draft.body.clone(),
         clean_markdown: draft.body.clone(),
         dmarc: DmarcStatus::Pass,
@@ -3328,16 +3960,62 @@ mod tests {
     }
 
     #[test]
-    fn dmarc_fail_blocks_images_until_trusted() {
+    fn auto_load_images_allows_all_senders_and_manual_mode_respects_trust() {
         let mut store = MailStore::new(true);
         store.select_thread(Some("demo-5".into()));
-        let detail = store.active_detail().unwrap();
-        assert_eq!(detail.dmarc, DmarcStatus::Fail);
-        assert!(!detail.images_allowed);
+        let email = {
+            let detail = store.active_detail().unwrap();
+            assert_eq!(detail.dmarc, DmarcStatus::Fail);
+            // Default auto_load_images = true allows images for ALL senders (including DMARC fail).
+            assert!(detail.images_allowed);
+            detail.sender_email.clone()
+        };
 
-        let email = detail.sender_email.clone();
+        // Switching to manual-only blocks untrusted senders until explicitly trusted.
+        store.toggle_auto_load_images();
+        assert!(!store.active_detail().unwrap().images_allowed);
+
         store.allow_images_for_sender(&email);
         assert!(store.active_detail().unwrap().images_allowed);
+    }
+
+    #[test]
+    fn important_and_all_mail_folder_mapping_and_bulk_relabel() {
+        assert_eq!(
+            map_core_folder_kind(CoreFolderKind::Custom, "Important", "[Gmail]/Important"),
+            FolderKind::Important
+        );
+        assert_eq!(
+            map_core_folder_kind(CoreFolderKind::Archive, "All Mail", "[Gmail]/All Mail"),
+            FolderKind::AllMail
+        );
+
+        let mut store = MailStore::new(true);
+        assert!(store.folders().iter().any(|f| f.kind == FolderKind::Important));
+        assert!(store.folders().iter().any(|f| f.kind == FolderKind::AllMail));
+
+        // Multi-select + bulk relabel to Important + undo
+        store.toggle_check_thread("demo-1");
+        store.toggle_check_thread("demo-2");
+        assert_eq!(store.checked_count(), 2);
+        store.bulk_move_checked(FolderKind::Important);
+        assert_eq!(store.checked_count(), 0);
+        assert!(store.visible_threads().iter().all(|t| t.id != "demo-1" && t.id != "demo-2"));
+
+        store.select_folder(FolderKind::Important);
+        assert_eq!(store.visible_threads().len(), 2);
+
+        // Undo moves both back to Inbox
+        store.undo_last();
+        store.select_folder(FolderKind::Inbox);
+        assert!(store.visible_threads().iter().any(|t| t.id == "demo-1"));
+        assert!(store.visible_threads().iter().any(|t| t.id == "demo-2"));
+
+        // Bulk mark read & star
+        store.select_all_visible();
+        assert!(store.checked_count() >= 5);
+        store.bulk_mark_read_checked(true);
+        assert!(store.visible_threads().iter().all(|t| !t.unread));
     }
 
     #[test]
