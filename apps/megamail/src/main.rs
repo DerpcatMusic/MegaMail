@@ -17,8 +17,8 @@ use crate::views::workspace::WorkspaceView;
 use crate::views::{
     Archive, BackToList, Compose, CycleLayout, CycleReaderMode, Escape, FocusSearch, Forward,
     NextThread, OpenPalette, OpenSettings, OpenThread, PrevThread, Reply, ReplyAll, ScreenerAllow,
-    ScreenerBlock, SyncNow, ToggleNav, ToggleRead, ToggleShortcuts, ToggleStar, Trash, Undo,
-    Unsubscribe,
+    ScreenerBlock, SelectAll, SyncNow, ToggleNav, ToggleRead, ToggleShortcuts, ToggleStar, Trash,
+    Undo, Unsubscribe,
 };
 
 const USAGE: &str = "\
@@ -62,6 +62,7 @@ fn bind_shortcuts(cx: &mut gpui_kit::App) {
         KeyBinding::new("z", Undo, Some("Workspace && !Input")),
         KeyBinding::new("?", ToggleShortcuts, Some("Workspace && !Input")),
         KeyBinding::new("ctrl-r", SyncNow, Some("Workspace")),
+        KeyBinding::new("ctrl-a", SelectAll, Some("Workspace && !Input")),
     ]);
 }
 

@@ -17,11 +17,12 @@ use gpui_kit::{
 };
 
 use crate::store::{
-    DmarcStatus, LayoutMode, MailStore, MessageItem, ReaderMode, SnoozePreset, ThreadDetail,
+    DmarcStatus, FolderKind, LayoutMode, MailStore, MessageItem, ReaderMode, SnoozePreset,
+    ThreadDetail, UserPrefs,
 };
 use crate::ui::atoms::{
-    container_card, empty_state, hairline_h, kit_btn, section_header, sender_avatar, surface,
-    trust_badge,
+    container_card, empty_state, hairline_h, hairline_v, kit_btn, row_bond, row_peer,
+    section_header, sender_avatar, surface, toolbar_bar, trust_badge,
 };
 use crate::ui::icons;
 use crate::ui::motion;
@@ -52,7 +53,7 @@ pub struct ThreadReaderView {
     sender_split_state: Entity<ResizableState>,
     last_synced_detail_version: u64,
     last_synced_mode: ReaderMode,
-    last_synced_dark: Option<bool>,
+    last_synced_prefs_key: Option<(Option<bool>, crate::store::ThemePreset, crate::store::Density, crate::store::UiScale)>,
     _obs: Subscription,
 }
 
@@ -69,7 +70,7 @@ impl ThreadReaderView {
             sender_split_state,
             last_synced_detail_version: u64::MAX,
             last_synced_mode: ReaderMode::Original,
-            last_synced_dark: None,
+            last_synced_prefs_key: None,
             _obs: obs,
         }
     }
@@ -84,26 +85,27 @@ fn thread_id_hash(id: &str) -> u64 {
 impl Render for ThreadReaderView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let store = self.store.read(cx);
-        let prefs = store.prefs().clone();
-        let tokens = S2Tokens::from_window(window, prefs.dark_mode);
-        let is_dark = tokens.mode == crate::ui::tokens::ThemeMode::Dark;
+        let prefs: UserPrefs = store.prefs().clone();
+        let tokens = S2Tokens::from_prefs(window, &prefs);
         let reduced = motion::prefers_reduced(prefs.reduced_motion, cx);
         let detail_version = store.detail_version();
         let detail = store.active_detail().cloned();
+        let move_targets = store.available_move_targets();
         let selected_row = store
             .selected_thread_id()
             .and_then(|id| store.visible_threads().iter().find(|t| t.id == id));
         let selected_starred = selected_row.map(|t| t.starred).unwrap_or(false);
         let selected_unread = selected_row.map(|t| t.unread).unwrap_or(false);
+        let prefs_key = (prefs.dark_mode, prefs.theme_preset, prefs.density, prefs.ui_scale);
         let needs_pane_sync = self.last_synced_detail_version != detail_version
             || self.last_synced_mode != prefs.reader_mode
-            || self.last_synced_dark != Some(is_dark);
+            || self.last_synced_prefs_key != Some(prefs_key);
 
         let Some(detail) = detail else {
             if needs_pane_sync {
                 self.last_synced_detail_version = detail_version;
                 self.last_synced_mode = prefs.reader_mode;
-                self.last_synced_dark = Some(is_dark);
+                self.last_synced_prefs_key = Some(prefs_key);
                 self.html_pane.update(cx, |pane, cx| {
                     pane.set_content(
                         None,
@@ -111,7 +113,7 @@ impl Render for ThreadReaderView {
                         String::new(),
                         prefs.reader_mode,
                         false,
-                        is_dark,
+                        prefs.clone(),
                         cx,
                     );
                 });
@@ -126,7 +128,7 @@ impl Render for ThreadReaderView {
                 ));
         };
 
-        // Sync HtmlPane ONLY when the active message, reader mode, or theme actually changed.
+        // Sync HtmlPane ONLY when the active message, reader mode, or theme/density/scale changed.
         let primary_msg_idx = detail
             .messages
             .iter()
@@ -140,7 +142,7 @@ impl Render for ThreadReaderView {
         if needs_pane_sync {
             self.last_synced_detail_version = detail_version;
             self.last_synced_mode = prefs.reader_mode;
-            self.last_synced_dark = Some(is_dark);
+            self.last_synced_prefs_key = Some(prefs_key);
             if let Some(idx) = primary_msg_idx {
                 let msg = &detail.messages[idx];
                 self.html_pane.update(cx, |pane, cx| {
@@ -150,7 +152,7 @@ impl Render for ThreadReaderView {
                         msg.clean_markdown.clone(),
                         prefs.reader_mode,
                         detail.images_allowed,
-                        is_dark,
+                        prefs.clone(),
                         cx,
                     );
                 });
@@ -165,23 +167,11 @@ impl Render for ThreadReaderView {
             .iter()
             .any(|m| m.unsubscribe_url.is_some() || m.unsubscribe_mailto.is_some());
 
-        // Clean one-row reader toolbar with idiomatic GPUI Kit buttons, Snooze dropdown,
-        // segmented Reader Mode TabBar, and More (...) menu.
-        let toolbar = div()
-            .w_full()
-            .h(px(44.0))
-            .px(px(SP_12))
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(SP_8))
+        // Clean one-row reader toolbar with Gestalt-separated clusters:
+        // [Triage: Archive/Trash/Star/Read] | [Organize: Move/Snooze]  <-->  [View: Original/Clean/Text | Browser/Profile/More]
+        let toolbar = toolbar_bar(&tokens)
             .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(SP_4))
+                row_bond(&tokens)
                     .when(show_back, |el| {
                         let re = reader_entity.clone();
                         el.child(
@@ -278,7 +268,50 @@ impl Render for ThreadReaderView {
                             });
                         })
                     })
-                    // Snooze Dropdown (compact icon + caret so toolbar never clips on narrow splits)
+                    .child(hairline_v(&tokens))
+                    // Move / Relabel dropdown
+                    .child({
+                        let sh = store_handle.clone();
+                        let targets = move_targets.clone();
+                        let tid_mv = detail.thread_id.clone();
+                        kit_btn(
+                            "reader-move",
+                            ButtonTone::Quiet,
+                            Some(icons::folder()),
+                            None,
+                            Some("Move / Relabel conversation"),
+                        )
+                        .px(px(6.0))
+                        .dropdown_caret(true)
+                        .dropdown_menu(move |mut menu, _window, _cx| {
+                            for dest in &targets {
+                                let sh_d = sh.clone();
+                                let dest_c = dest.clone();
+                                let tid_c = tid_mv.clone();
+                                let label = format!("Move to {}", dest.label());
+                                let ic = match dest {
+                                    FolderKind::Inbox => icons::inbox(),
+                                    FolderKind::Important => icons::sparkles(),
+                                    FolderKind::Archive => icons::archive(),
+                                    FolderKind::Spam => icons::shield_alert(),
+                                    FolderKind::Trash => icons::trash(),
+                                    _ => icons::folder(),
+                                };
+                                menu = menu.item(
+                                    PopupMenuItem::new(label)
+                                        .icon(ic)
+                                        .on_click(move |_, _, cx| {
+                                            sh_d.update(cx, |s, cx| {
+                                                s.move_thread_to(&tid_c, dest_c.clone());
+                                                cx.notify();
+                                            });
+                                        }),
+                                );
+                            }
+                            menu
+                        })
+                    })
+                    // Snooze Dropdown
                     .child({
                         let sh = store_handle.clone();
                         kit_btn(
@@ -288,6 +321,7 @@ impl Render for ThreadReaderView {
                             None,
                             Some("Snooze conversation"),
                         )
+                        .px(px(6.0))
                         .dropdown_caret(true)
                         .dropdown_menu(move |mut menu, _window, _cx| {
                             for preset in SnoozePreset::ALL {
@@ -307,14 +341,10 @@ impl Render for ThreadReaderView {
                         })
                     }),
             )
-            // Right cluster: Idiomatic Segmented TabBar (Original | Clean | Text) + Sender Panel + More (...) Dropdown
+            // Right cluster: Idiomatic Segmented TabBar (Original | Clean | Text) | Browser + Profile + More
             .child(
-                div()
+                row_peer(&tokens)
                     .flex_shrink_0()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(SP_4))
                     .child({
                         let sh = store_handle.clone();
                         TabBar::new("reader-mode-tabs")
@@ -462,29 +492,40 @@ impl Render for ThreadReaderView {
                     }),
             );
 
-        // DMARC warning / untrusted images banner
+        // DMARC advisory / manual image-blocking banner
         let dmarc_warning = matches!(detail.dmarc, DmarcStatus::Fail | DmarcStatus::Suspicious)
             || !detail.images_allowed;
 
         let warning_banner = if dmarc_warning {
             let sender_email = detail.sender_email.clone();
             let sh = store_handle.clone();
-            let (bg, fg, msg_text) = match detail.dmarc {
-                DmarcStatus::Suspicious => (
+            let (bg, fg, msg_text) = match (detail.dmarc, detail.images_allowed) {
+                (DmarcStatus::Suspicious, true) => (
                     tokens.negative_soft,
                     tokens.negative,
-                    "Suspicious sender authentication. Remote images are blocked to protect your privacy.",
+                    "Suspicious sender authentication (DMARC failed).",
                 ),
-                DmarcStatus::Fail => (
+                (DmarcStatus::Suspicious, false) => (
+                    tokens.negative_soft,
+                    tokens.negative,
+                    "Suspicious sender authentication. Remote images are hidden.",
+                ),
+                (DmarcStatus::Fail, true) => (
                     tokens.notice_soft,
                     tokens.notice,
-                    "DMARC verification failed for this sender. Remote images are blocked.",
+                    "Unverified sender authentication (DMARC failed).",
                 ),
-                _ => (
+                (DmarcStatus::Fail, false) => (
+                    tokens.notice_soft,
+                    tokens.notice,
+                    "DMARC verification failed for this sender. Remote images are hidden.",
+                ),
+                (_, false) => (
                     tokens.gray_100,
                     tokens.text_secondary,
-                    "Remote images are hidden for this sender.",
+                    "Remote images are hidden (manual mode).",
                 ),
+                _ => unreachable!(),
             };
             Some(
                 div()
@@ -554,7 +595,7 @@ impl Render for ThreadReaderView {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(TYPE_HEADING))
+                            .text_size(px(tokens.text(TYPE_HEADING)))
                             .font_weight(WEIGHT_BOLD)
                             .text_color(tokens.text_primary)
                             .child(detail.subject.clone()),
@@ -794,6 +835,8 @@ fn render_expanded_message(
 
     container_card(tokens, SurfaceLayer::Layer2)
         .w_full()
+        .min_w_0()
+        .overflow_hidden()
         .p(px(SP_12))
         .flex()
         .flex_col()

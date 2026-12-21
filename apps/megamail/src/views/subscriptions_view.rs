@@ -61,7 +61,7 @@ fn method_badge(tokens: &S2Tokens, item: &SubscriptionItem) -> gpui_kit::Div {
 impl Render for SubscriptionsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let store = self.store.read(cx);
-        let tokens = S2Tokens::from_window(window, store.prefs().dark_mode);
+        let tokens = S2Tokens::from_prefs(window, store.prefs());
         let items: Vec<SubscriptionItem> = store.subscriptions().to_vec();
         let selected_count = items
             .iter()

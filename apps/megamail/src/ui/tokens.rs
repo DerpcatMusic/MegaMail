@@ -7,6 +7,8 @@ use gpui_kit::{
     App, BoxShadow, FontWeight, Hsla, Pixels, Window, WindowAppearance, hsla, point, px, rgb, rgba,
 };
 
+use crate::store::{Density, ThemePreset, UiScale, UserPrefs};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThemeMode {
     Light,
@@ -88,10 +90,14 @@ fn hex_alpha(value: u32, alpha: u8) -> Hsla {
     rgba((value << 8) | u32::from(alpha)).into()
 }
 
-/// Complete resolved Adobe Spectrum 2 token set for a single theme mode.
+/// Complete resolved Adobe Spectrum 2 / Superhuman token set for a theme preset, mode,
+/// density, and UI scale.
 #[derive(Clone, Copy, Debug)]
 pub struct S2Tokens {
     pub mode: ThemeMode,
+    pub preset: ThemePreset,
+    pub density: Density,
+    pub ui_scale: UiScale,
     pub gray_25: Hsla,
     pub gray_50: Hsla,
     pub gray_75: Hsla,
@@ -128,8 +134,17 @@ pub struct S2Tokens {
 
 impl S2Tokens {
     pub fn for_mode(mode: ThemeMode) -> Self {
-        let (grays, accent_set, status, overlays) = match mode {
-            ThemeMode::Light => (
+        Self::for_preset(mode, ThemePreset::Spectrum, Density::Comfortable, UiScale::Default)
+    }
+
+    pub fn for_preset(
+        mode: ThemeMode,
+        preset: ThemePreset,
+        density: Density,
+        ui_scale: UiScale,
+    ) -> Self {
+        let (grays, accent_set, status, overlays) = match (preset, mode) {
+            (ThemePreset::Spectrum, ThemeMode::Light) => (
                 [
                     0xFFFFFF, 0xF8F8F8, 0xF3F3F3, 0xE9E9E9, 0xE1E1E1, 0xDADADA, 0xC6C6C6, 0x8F8F8F,
                     0x636363, 0x505050, 0x292929, 0x131313,
@@ -140,8 +155,7 @@ impl S2Tokens {
                 ),
                 (0x000000, 0x0C, 0x16),
             ),
-            // Tuned dark Spectrum blue achieves >= 4.5:1 on both Layer2 (#242424) and dark on_accent.
-            ThemeMode::Dark => (
+            (ThemePreset::Spectrum, ThemeMode::Dark) => (
                 [
                     0x111111, 0x1D1D1D, 0x242424, 0x2C2C2C, 0x393939, 0x494949, 0x5C5C5C, 0x787878,
                     0x9A9A9A, 0xC2C2C2, 0xEBEBEB, 0xFFFFFF,
@@ -152,6 +166,75 @@ impl S2Tokens {
                 ),
                 (0xFFFFFF, 0x10, 0x1A),
             ),
+            // Superhuman Mail inspired: crisp cool porcelain / deep obsidian-indigo + electric indigo accent
+            (ThemePreset::Superhuman, ThemeMode::Light) => (
+                [
+                    0xFFFFFF, 0xF6F7FB, 0xEFF1F7, 0xE4E7F2, 0xD9DDE9, 0xCCD1E0, 0xB6BDD1, 0x828AA1,
+                    0x575F75, 0x41485C, 0x1E2230, 0x0E1018,
+                ],
+                (0x4F46E5, 0x4338CA, 0x1E, 0xFFFFFF),
+                (
+                    0xDC2626, 0x1C, 0xB45309, 0xD97706, 0x1F, 0x047857, 0x10B981, 0x1C, 0x4F46E5,
+                ),
+                (0x1E1B4B, 0x0B, 0x15),
+            ),
+            (ThemePreset::Superhuman, ThemeMode::Dark) => (
+                [
+                    0x0B0C12, 0x12141E, 0x181B27, 0x222638, 0x2E3349, 0x3E4460, 0x535B7D, 0x747CA0,
+                    0x9BA3C4, 0xC5CBE2, 0xECEFF9, 0xFFFFFF,
+                ],
+                (0x818CF8, 0xA5B4FC, 0x28, 0x0B0C12),
+                (
+                    0xFB7185, 0x28, 0xFBBF24, 0xFBBF24, 0x24, 0x34D399, 0x34D399, 0x24, 0x818CF8,
+                ),
+                (0xE0E7FF, 0x10, 0x1A),
+            ),
+            // Editorial Paper: warm linen & ink in light mode, warm espresso charcoal in dark mode
+            (ThemePreset::Paper, ThemeMode::Light) => (
+                [
+                    0xFBF9F5, 0xF4F0E8, 0xECE6DC, 0xE2DAD0, 0xD7CEC2, 0xC9BFB1, 0xB4A999, 0x847A6D,
+                    0x5C5449, 0x463F36, 0x24201B, 0x12100D,
+                ],
+                (0x0F766E, 0x115E59, 0x1D, 0xFFFFFF),
+                (
+                    0xC2410C, 0x1C, 0xB45309, 0xD97706, 0x1F, 0x15803D, 0x16A34A, 0x1C, 0x0F766E,
+                ),
+                (0x24201B, 0x0B, 0x14),
+            ),
+            (ThemePreset::Paper, ThemeMode::Dark) => (
+                [
+                    0x12100E, 0x1A1714, 0x221E1A, 0x2D2822, 0x3B342D, 0x4D443B, 0x62574C, 0x807468,
+                    0xA4988B, 0xCBC1B6, 0xEFEAE4, 0xFDFBF8,
+                ],
+                (0x2DD4BF, 0x5EEAD4, 0x26, 0x0C1614),
+                (
+                    0xFB923C, 0x26, 0xFBBF24, 0xFBBF24, 0x24, 0x4ADE80, 0x4ADE80, 0x24, 0x38BDF8,
+                ),
+                (0xF5EFE6, 0x10, 0x1A),
+            ),
+            // Midnight: cool frost light / pure OLED deep slate + electric sky dark
+            (ThemePreset::Midnight, ThemeMode::Light) => (
+                [
+                    0xFFFFFF, 0xF4F7FA, 0xEBF0F6, 0xE0E7F0, 0xD2DCE8, 0xC2CFDF, 0xA9BAD0, 0x7A8EA6,
+                    0x516278, 0x3D4C60, 0x1B2634, 0x0B131E,
+                ],
+                (0x0369A1, 0x075985, 0x1E, 0xFFFFFF),
+                (
+                    0xDC2626, 0x1C, 0xB45309, 0xD97706, 0x1F, 0x0F766E, 0x14B8A6, 0x1C, 0x0284C7,
+                ),
+                (0x0B131E, 0x0B, 0x15),
+            ),
+            (ThemePreset::Midnight, ThemeMode::Dark) => (
+                [
+                    0x070A0F, 0x0E131B, 0x141B26, 0x1D2635, 0x2A3649, 0x3A4961, 0x4E617E, 0x7085A3,
+                    0x97ABC8, 0xC2D1E6, 0xEAF1FA, 0xFFFFFF,
+                ],
+                (0x38BDF8, 0x7DD3FC, 0x26, 0x071019),
+                (
+                    0xF87171, 0x26, 0xFBBF24, 0xFBBF24, 0x24, 0x34D399, 0x34D399, 0x24, 0x38BDF8,
+                ),
+                (0xE0F2FE, 0x10, 0x1A),
+            ),
         };
         let g = grays.map(hex);
         let (acc, acc_h, acc_a, on_acc) = accent_set;
@@ -159,6 +242,9 @@ impl S2Tokens {
         let (ov, hov_a, act_a) = overlays;
         Self {
             mode,
+            preset,
+            density,
+            ui_scale,
             gray_25: g[0],
             gray_50: g[1],
             gray_75: g[2],
@@ -208,6 +294,153 @@ impl S2Tokens {
         })
     }
 
+    pub fn from_prefs(window: &Window, prefs: &UserPrefs) -> Self {
+        let is_dark = prefs.dark_mode.unwrap_or_else(|| {
+            matches!(
+                window.appearance(),
+                WindowAppearance::Dark | WindowAppearance::VibrantDark
+            )
+        });
+        Self::for_preset(
+            if is_dark {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            },
+            prefs.theme_preset,
+            prefs.density,
+            prefs.ui_scale,
+        )
+    }
+
+    /// Preview swatch `(surface_bg, accent)` for a theme preset card in Settings.
+    pub fn preset_swatch(mode: ThemeMode, preset: ThemePreset) -> (Hsla, Hsla, Hsla) {
+        let t = Self::for_preset(mode, preset, Density::Comfortable, UiScale::Default);
+        (t.surface(SurfaceLayer::Layer1), t.surface(SurfaceLayer::Layer2), t.accent)
+    }
+
+    #[inline]
+    pub fn scale(&self) -> f32 {
+        self.ui_scale.factor()
+    }
+
+    #[inline]
+    pub fn text(&self, base: f32) -> f32 {
+        (base * self.scale()).round()
+    }
+
+    #[inline]
+    pub fn sp(&self, base: f32) -> f32 {
+        (base * self.density.space_factor() * self.scale()).max(2.0).round()
+    }
+
+    // Prism Water relational proximity ladder (`gap_inside < padding <= gap_outside`).
+    /// Tightest bond: icon↔label, sender↔badge, checkbox↔avatar (`4px` base).
+    #[inline]
+    pub fn gap_bond(&self) -> f32 {
+        self.sp(4.0)
+    }
+
+    /// Peer controls inside one cluster or avatar↔text column (`6px` base).
+    #[inline]
+    pub fn gap_peer(&self) -> f32 {
+        self.sp(6.0)
+    }
+
+    /// Sibling items inside a card/panel (`10px` base).
+    #[inline]
+    pub fn gap_item(&self) -> f32 {
+        self.sp(10.0)
+    }
+
+    /// Distinct unrelated semantic groups (`16px` base).
+    #[inline]
+    pub fn gap_group(&self) -> f32 {
+        self.sp(16.0)
+    }
+
+    /// Normalized horizontal cell/bar padding (tighter Superhuman-grade rhythm).
+    #[inline]
+    pub fn pad_x(&self) -> f32 {
+        let base = match self.density {
+            Density::Compact => 8.0,
+            Density::Comfortable => 10.0,
+            Density::Spacious => 14.0,
+        };
+        (base * self.scale()).round()
+    }
+
+    /// Normalized vertical row/card padding.
+    #[inline]
+    pub fn pad_y(&self) -> f32 {
+        let base = match self.density {
+            Density::Compact => 4.0,
+            Density::Comfortable => 6.0,
+            Density::Spacious => 9.0,
+        };
+        (base * self.scale()).round()
+    }
+
+    #[inline]
+    pub fn row_height(&self) -> f32 {
+        let base = match self.density {
+            Density::Compact => 52.0,
+            Density::Comfortable => 64.0,
+            Density::Spacious => 78.0,
+        };
+        (base * self.scale()).round()
+    }
+
+    #[inline]
+    pub fn date_header_height(&self) -> f32 {
+        let base = match self.density {
+            Density::Compact => 22.0,
+            Density::Comfortable => 25.0,
+            Density::Spacious => 30.0,
+        };
+        (base * self.scale()).round()
+    }
+
+    #[inline]
+    pub fn nav_item_height(&self) -> f32 {
+        let base = match self.density {
+            Density::Compact => 26.0,
+            Density::Comfortable => 30.0,
+            Density::Spacious => 36.0,
+        };
+        (base * self.scale()).round()
+    }
+
+    #[inline]
+    pub fn toolbar_height(&self) -> f32 {
+        let base = match self.density {
+            Density::Compact => 36.0,
+            Density::Comfortable => 40.0,
+            Density::Spacious => 46.0,
+        };
+        (base * self.scale()).round()
+    }
+
+    #[inline]
+    pub fn avatar_row_size(&self) -> f32 {
+        let base = match self.density {
+            Density::Compact => 26.0,
+            Density::Comfortable => 30.0,
+            Density::Spacious => 36.0,
+        };
+        (base * self.scale()).round()
+    }
+
+    #[inline]
+    pub fn reader_max_w(&self) -> f32 {
+        let base = match self.density {
+            Density::Compact => 760.0,
+            Density::Comfortable => 780.0,
+            Density::Spacious => 840.0,
+        };
+        (base * self.scale()).round()
+    }
+
     #[inline]
     pub fn surface(&self, layer: SurfaceLayer) -> Hsla {
         match (self.mode, layer) {
@@ -251,10 +484,12 @@ impl S2Tokens {
             ThemeMode::Dark => GpuiThemeMode::Dark,
         };
         let canvas = self.surface(SurfaceLayer::Layer2);
+        let sidebar = self.surface(SurfaceLayer::Layer1);
         if cx.has_global::<Theme>() {
             let current = Theme::global(cx);
             if current.mode == target_mode
                 && current.colors.background == canvas
+                && current.colors.sidebar == sidebar
                 && current.colors.button_primary == self.accent
             {
                 return;
@@ -271,6 +506,9 @@ impl S2Tokens {
             c.border = t.border;
             c.input = t.border_strong;
             c.ring = t.accent;
+            c.link = t.accent;
+            c.link_hover = t.accent_hover;
+            c.link_active = t.accent_hover;
             c.primary = t.accent;
             c.primary_hover = t.accent_hover;
             c.primary_active = t.accent_hover;
@@ -325,4 +563,170 @@ impl S2Tokens {
             c.scrollbar_thumb_hover = t.gray_500;
         });
     }
+}
+
+/// Convert packed 8-bit RGBA components into GPUI `Hsla` (kept inside `ui/tokens.rs`
+/// so `src/views/` never embeds raw color constructors).
+#[inline]
+pub fn rgba_u8(r: u8, g: u8, b: u8, a: u8) -> Hsla {
+    let val = (u32::from(r) << 24) | (u32::from(g) << 16) | (u32::from(b) << 8) | u32::from(a);
+    rgba(val).into()
+}
+
+/// Compute WCAG relative luminance `[0.0, 1.0]` of an `Hsla` color.
+pub fn relative_luminance(col: Hsla) -> f32 {
+    fn lin(c: f32) -> f32 {
+        let c = c.clamp(0.0, 1.0);
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    let r = col.to_rgb();
+    0.2126 * lin(r.r) + 0.7152 * lin(r.g) + 0.0722 * lin(r.b)
+}
+
+/// Pick dark or light ink with strong contrast against an authored HTML background color.
+pub fn contrast_ink_for_bg(bg: Hsla) -> Hsla {
+    if relative_luminance(bg) > 0.36 {
+        hex(0x18181B)
+    } else {
+        hex(0xF8FAFC)
+    }
+}
+
+/// Parse common CSS color notations (`#rgb`, `#rrggbb`, `#rrggbbaa`, `rgb(...)`, `rgba(...)`,
+/// and standard CSS named colors) used in HTML emails.
+pub fn parse_css_color(raw: &str) -> Option<Hsla> {
+    let trimmed = raw
+        .trim()
+        .trim_end_matches("!important")
+        .trim()
+        .to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed == "transparent" || trimmed == "none" || trimmed == "inherit" {
+        return None;
+    }
+
+    if let Some(hex_str) = trimmed.strip_prefix('#') {
+        let bytes = hex_str.as_bytes();
+        return match bytes.len() {
+            3 => {
+                let r = u8::from_str_radix(&hex_str[0..1], 16).ok()? * 17;
+                let g = u8::from_str_radix(&hex_str[1..2], 16).ok()? * 17;
+                let b = u8::from_str_radix(&hex_str[2..3], 16).ok()? * 17;
+                Some(rgba_u8(r, g, b, 255))
+            }
+            4 => {
+                let r = u8::from_str_radix(&hex_str[0..1], 16).ok()? * 17;
+                let g = u8::from_str_radix(&hex_str[1..2], 16).ok()? * 17;
+                let b = u8::from_str_radix(&hex_str[2..3], 16).ok()? * 17;
+                let a = u8::from_str_radix(&hex_str[3..4], 16).ok()? * 17;
+                if a == 0 {
+                    None
+                } else {
+                    Some(rgba_u8(r, g, b, a))
+                }
+            }
+            6 => {
+                let val = u32::from_str_radix(hex_str, 16).ok()?;
+                Some(hex(val))
+            }
+            8 => {
+                let r = u8::from_str_radix(&hex_str[0..2], 16).ok()?;
+                let g = u8::from_str_radix(&hex_str[2..4], 16).ok()?;
+                let b = u8::from_str_radix(&hex_str[4..6], 16).ok()?;
+                let a = u8::from_str_radix(&hex_str[6..8], 16).ok()?;
+                if a == 0 {
+                    None
+                } else {
+                    Some(rgba_u8(r, g, b, a))
+                }
+            }
+            _ => None,
+        };
+    }
+
+    if let Some(inner) = trimmed
+        .strip_prefix("rgba(")
+        .or_else(|| trimmed.strip_prefix("rgb("))
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let parts: Vec<&str> = inner
+            .split(|c| c == ',' || c == '/' || c == ' ')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if parts.len() >= 3 {
+            let parse_chan = |s: &str| -> Option<u8> {
+                if let Some(pct) = s.strip_suffix('%') {
+                    let v = pct.parse::<f32>().ok()?;
+                    Some((v.clamp(0.0, 100.0) * 2.55).round() as u8)
+                } else {
+                    let v = s.parse::<f32>().ok()?;
+                    Some(v.clamp(0.0, 255.0).round() as u8)
+                }
+            };
+            let r = parse_chan(parts[0])?;
+            let g = parse_chan(parts[1])?;
+            let b = parse_chan(parts[2])?;
+            let a = if let Some(a_str) = parts.get(3) {
+                if let Some(pct) = a_str.strip_suffix('%') {
+                    let v = pct.parse::<f32>().ok()?.clamp(0.0, 100.0) / 100.0;
+                    (v * 255.0).round() as u8
+                } else {
+                    let v = a_str.parse::<f32>().ok()?.clamp(0.0, 1.0);
+                    (v * 255.0).round() as u8
+                }
+            } else {
+                255
+            };
+            if a == 0 {
+                return None;
+            }
+            return Some(rgba_u8(r, g, b, a));
+        }
+    }
+
+    let named = match trimmed.as_str() {
+        "white" => 0xFFFFFF,
+        "black" => 0x000000,
+        "red" => 0xFF0000,
+        "green" => 0x008000,
+        "blue" => 0x0000FF,
+        "yellow" => 0xFFFF00,
+        "orange" => 0xFFA500,
+        "purple" => 0x800080,
+        "pink" => 0xFFC0CB,
+        "gray" | "grey" => 0x808080,
+        "lightgray" | "lightgrey" => 0xD3D3D3,
+        "darkgray" | "darkgrey" => 0xA9A9A9,
+        "silver" => 0xC0C0C0,
+        "navy" => 0x000080,
+        "teal" => 0x008080,
+        "cyan" | "aqua" => 0x00FFFF,
+        "magenta" | "fuchsia" => 0xFF00FF,
+        "lime" => 0x00FF00,
+        "maroon" => 0x800000,
+        "olive" => 0x808000,
+        "whitesmoke" => 0xF5F5F5,
+        "ghostwhite" => 0xF8F8FF,
+        "aliceblue" => 0xF0F8FF,
+        "ivory" => 0xFFFFF0,
+        "beige" => 0xF5F5DC,
+        "snow" => 0xFFFAFA,
+        "gold" => 0xFFD700,
+        "indigo" => 0x4B0082,
+        "violet" => 0xEE82EE,
+        "coral" => 0xFF7F50,
+        "crimson" => 0xDC143C,
+        "steelblue" => 0x4682B4,
+        "royalblue" => 0x4169E1,
+        "forestgreen" => 0x228B22,
+        "seagreen" => 0x2E8B57,
+        "slategray" | "slategrey" => 0x708090,
+        "darkslategray" | "darkslategrey" => 0x2F4F4F,
+        _ => return None,
+    };
+    Some(hex(named))
 }

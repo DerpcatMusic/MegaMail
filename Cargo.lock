@@ -4737,10 +4737,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "css-inline",
  "dirs 5.0.1",
  "futures",
  "gpui-kit",
  "html2text",
+ "html5ever 0.39.0",
+ "markup5ever_rcdom 0.39.0+unofficial",
  "megamail-core",
  "serde",
  "serde_json",

@@ -129,13 +129,122 @@ impl SortMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ThemePreset {
+    #[default]
+    Spectrum,
+    Superhuman,
+    Paper,
+    Midnight,
+}
+
+impl ThemePreset {
+    pub const ALL: [ThemePreset; 4] = [
+        ThemePreset::Spectrum,
+        ThemePreset::Superhuman,
+        ThemePreset::Paper,
+        ThemePreset::Midnight,
+    ];
+
+    #[allow(dead_code)]
+    pub fn label(self) -> &'static str {
+        match self {
+            ThemePreset::Spectrum => "Spectrum",
+            ThemePreset::Superhuman => "Superhuman",
+            ThemePreset::Paper => "Paper",
+            ThemePreset::Midnight => "Midnight",
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            ThemePreset::Spectrum => "Adobe neutral · Blue",
+            ThemePreset::Superhuman => "Obsidian · Violet",
+            ThemePreset::Paper => "Warm linen · Teal",
+            ThemePreset::Midnight => "Deep slate · Sky",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Density {
+    Compact,
+    #[default]
+    Comfortable,
+    Spacious,
+}
+
+impl Density {
+    pub const ALL: [Density; 3] = [
+        Density::Compact,
+        Density::Comfortable,
+        Density::Spacious,
+    ];
+
+    #[allow(dead_code)]
+    pub fn label(self) -> &'static str {
+        match self {
+            Density::Compact => "Compact",
+            Density::Comfortable => "Comfortable",
+            Density::Spacious => "Spacious",
+        }
+    }
+
+    pub fn space_factor(self) -> f32 {
+        match self {
+            Density::Compact => 0.78,
+            Density::Comfortable => 1.0,
+            Density::Spacious => 1.24,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum UiScale {
+    Small,
+    #[default]
+    Default,
+    Large,
+}
+
+impl UiScale {
+    pub const ALL: [UiScale; 3] = [UiScale::Small, UiScale::Default, UiScale::Large];
+
+    #[allow(dead_code)]
+    pub fn label(self) -> &'static str {
+        match self {
+            UiScale::Small => "Small (90%)",
+            UiScale::Default => "Default (100%)",
+            UiScale::Large => "Large (112%)",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            UiScale::Small => "90%",
+            UiScale::Default => "100%",
+            UiScale::Large => "112%",
+        }
+    }
+
+    pub fn factor(self) -> f32 {
+        match self {
+            UiScale::Small => 0.90,
+            UiScale::Default => 1.0,
+            UiScale::Large => 1.12,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FolderKind {
     Inbox,
+    Important,
     Starred,
     Snoozed,
     Sent,
     Drafts,
+    AllMail,
     Archive,
     Spam,
     Trash,
@@ -146,10 +255,12 @@ impl FolderKind {
     pub fn label(&self) -> String {
         match self {
             FolderKind::Inbox => "Inbox".into(),
+            FolderKind::Important => "Important".into(),
             FolderKind::Starred => "Starred".into(),
             FolderKind::Snoozed => "Snoozed".into(),
             FolderKind::Sent => "Sent".into(),
             FolderKind::Drafts => "Drafts".into(),
+            FolderKind::AllMail => "All Mail".into(),
             FolderKind::Archive => "Archive".into(),
             FolderKind::Spam => "Spam".into(),
             FolderKind::Trash => "Trash".into(),
@@ -320,6 +431,9 @@ pub struct ComposeDraft {
     pub bcc: String,
     pub subject: String,
     pub body: String,
+    pub html_body: String,
+    pub signature_id: Option<String>,
+    pub attachments: Vec<String>,
     pub in_reply_to: Option<String>,
     pub send_later: Option<SendLaterPreset>,
     pub remind_if_no_reply: bool,
@@ -353,6 +467,9 @@ pub struct UserPrefs {
     pub layout: LayoutMode,
     pub reader_mode: ReaderMode,
     pub dark_mode: Option<bool>,
+    pub theme_preset: ThemePreset,
+    pub density: Density,
+    pub ui_scale: UiScale,
     pub nav_collapsed: bool,
     pub reduced_motion: bool,
     pub auto_load_images: bool,
@@ -365,6 +482,9 @@ impl Default for UserPrefs {
             layout: LayoutMode::Right,
             reader_mode: ReaderMode::Original,
             dark_mode: None,
+            theme_preset: ThemePreset::Spectrum,
+            density: Density::Comfortable,
+            ui_scale: UiScale::Default,
             nav_collapsed: false,
             reduced_motion: false,
             auto_load_images: true,

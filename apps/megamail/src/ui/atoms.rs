@@ -8,8 +8,9 @@ use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::{IconName, Sizable as _, Size};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, Div, ElementId, ImageSource, InteractiveElement as _, IntoElement, ParentElement as _,
-    Stateful, StatefulInteractiveElement as _, Styled as _, Window, div, hsla, px,
+    App, Div, ElementId, Hsla, ImageSource, InteractiveElement as _, IntoElement,
+    ParentElement as _, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
+    Window, div, hsla, px,
 };
 
 use crate::ui::icons::icon as render_icon;
@@ -55,6 +56,61 @@ pub fn container_card(tokens: &S2Tokens, layer: SurfaceLayer) -> Div {
 /// 1px horizontal Spectrum hairline divider.
 pub fn hairline_h(tokens: &S2Tokens) -> Div {
     div().w_full().h(px(1.0)).bg(tokens.border).flex_shrink_0()
+}
+
+/// 1px vertical hairline separating unrelated toolbar clusters (Gestalt grouping).
+pub fn hairline_v(tokens: &S2Tokens) -> Div {
+    div()
+        .w(px(1.0))
+        .h(px(16.0))
+        .mx(px(2.0))
+        .bg(tokens.border)
+        .flex_shrink_0()
+}
+
+/// Normalized top toolbar bar with intrinsic height and semantic cluster spacing.
+pub fn toolbar_bar(tokens: &S2Tokens) -> Div {
+    div()
+        .w_full()
+        .h(px(tokens.toolbar_height()))
+        .px(px(tokens.pad_x()))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(tokens.gap_group()))
+}
+
+/// Tightly bonded horizontal group of closely related elements (`gap_bond`).
+pub fn row_bond(tokens: &S2Tokens) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(tokens.gap_bond()))
+}
+
+/// Horizontal cluster of peer controls (`gap_peer`).
+pub fn row_peer(tokens: &S2Tokens) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(tokens.gap_peer()))
+}
+
+/// Compact normalized semantic pill badge (`Follow up`, `Unverified`, counts, etc.).
+pub fn pill_tag(tokens: &S2Tokens, bg: Hsla, fg: Hsla, label: impl Into<SharedString>) -> Div {
+    div()
+        .flex_shrink_0()
+        .px(px(5.0))
+        .py(px(1.0))
+        .rounded(px(RADIUS_PILL))
+        .bg(bg)
+        .text_size(px(tokens.text(TYPE_DETAIL)))
+        .font_weight(WEIGHT_MEDIUM)
+        .text_color(fg)
+        .child(label.into())
 }
 
 /// Spectrum 2 action button enforcing neutral-by-default attention hierarchy.
@@ -200,19 +256,19 @@ pub fn nav_item(
 
     div()
         .id(id)
-        .h(px(32.0))
+        .h(px(tokens.nav_item_height()))
         .w_full()
-        .px(px(if collapsed { SP_4 } else { SP_8 }))
+        .px(px(if collapsed { SP_4 } else { tokens.sp(SP_8) }))
         .flex()
         .flex_row()
         .items_center()
         .when(collapsed, |el| el.justify_center())
         .when(!collapsed, |el| el.justify_between())
-        .gap(px(SP_8))
+        .gap(px(tokens.sp(SP_8)))
         .rounded(px(RADIUS_MD))
         .bg(bg)
         .text_color(fg)
-        .text_size(px(TYPE_TITLE_S))
+        .text_size(px(tokens.text(TYPE_TITLE_S)))
         .font_weight(if selected { WEIGHT_BOLD } else { WEIGHT_MEDIUM })
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg))
@@ -222,9 +278,9 @@ pub fn nav_item(
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(SP_8))
+                .gap(px(tokens.sp(SP_8)))
                 .min_w_0()
-                .child(render_icon(icon, 15.0, fg))
+                .child(render_icon(icon, (15.0 * tokens.scale()).round(), fg))
                 .when(!collapsed, |el| {
                     el.child(div().truncate().child(label.to_owned()))
                 }),
@@ -232,7 +288,7 @@ pub fn nav_item(
         .when(!collapsed && count > 0, |el| {
             el.child(
                 div()
-                    .text_size(px(TYPE_DETAIL))
+                    .text_size(px(tokens.text(TYPE_DETAIL)))
                     .font_weight(WEIGHT_MEDIUM)
                     .text_color(count_fg)
                     .child(count.to_string()),
@@ -275,8 +331,8 @@ pub fn sender_avatar(
 pub fn date_group_header(tokens: &S2Tokens, label: &str, count: usize) -> Div {
     div()
         .w_full()
-        .h(px(28.0))
-        .px(px(SP_12))
+        .h(px(tokens.date_header_height()))
+        .px(px(tokens.sp(SP_12)))
         .bg(tokens.surface(SurfaceLayer::Layer1))
         .border_b_1()
         .border_color(tokens.border)
@@ -287,7 +343,7 @@ pub fn date_group_header(tokens: &S2Tokens, label: &str, count: usize) -> Div {
         .flex_shrink_0()
         .child(
             div()
-                .text_size(px(TYPE_DETAIL))
+                .text_size(px(tokens.text(TYPE_DETAIL)))
                 .font_weight(WEIGHT_BOLD)
                 .text_color(tokens.text_muted)
                 .child(label.to_uppercase()),
@@ -299,7 +355,7 @@ pub fn date_group_header(tokens: &S2Tokens, label: &str, count: usize) -> Div {
                     .py(px(1.0))
                     .rounded(px(RADIUS_PILL))
                     .bg(tokens.gray_100)
-                    .text_size(px(TYPE_DETAIL))
+                    .text_size(px(tokens.text(TYPE_DETAIL)))
                     .font_weight(WEIGHT_MEDIUM)
                     .text_color(tokens.text_secondary)
                     .child(count.to_string()),
@@ -353,14 +409,15 @@ pub fn trust_badge(tokens: &S2Tokens, trust: TrustLevel) -> Div {
         .child(text)
 }
 
-/// Unread signal dot: Spectrum accent when unread, empty slot when read for alignment.
-pub fn status_dot(tokens: &S2Tokens, unread: bool) -> Div {
+/// Unread signal dot: rendered ONLY when unread (caller conditionally mounts it so read
+/// rows nudge cleanly flush-left with zero wasted dead gap).
+pub fn status_dot(tokens: &S2Tokens) -> Div {
     div()
-        .w(px(7.0))
-        .h(px(7.0))
+        .w(px(6.0))
+        .h(px(6.0))
         .flex_shrink_0()
         .rounded(px(RADIUS_PILL))
-        .when(unread, |el| el.bg(tokens.accent))
+        .bg(tokens.accent)
 }
 
 /// Compact inline keyboard shortcut chip backed by GPUI Kit `Kbd`.
@@ -510,49 +567,52 @@ mod tests {
 
     #[test]
     fn text_contrast_meets_wcag_aa_on_all_layers() {
+        use crate::store::{Density, ThemePreset, UiScale};
         let layers = [
             SurfaceLayer::Base,
             SurfaceLayer::Layer1,
             SurfaceLayer::Layer2,
             SurfaceLayer::Elevated,
         ];
-        for mode in [ThemeMode::Light, ThemeMode::Dark] {
-            let t = S2Tokens::for_mode(mode);
-            for layer in layers {
-                let bg = t.surface(layer);
-                for (name, fg) in [
-                    ("primary", t.text_primary),
-                    ("secondary", t.text_secondary),
-                    ("muted", t.text_muted),
-                ] {
-                    let ratio = contrast_ratio(fg, bg);
-                    assert!(
-                        ratio >= 4.5,
-                        "{mode:?}/{layer:?} {name} contrast {ratio:.2} < 4.5"
-                    );
+        for preset in ThemePreset::ALL {
+            for mode in [ThemeMode::Light, ThemeMode::Dark] {
+                let t = S2Tokens::for_preset(mode, preset, Density::Comfortable, UiScale::Default);
+                for layer in layers {
+                    let bg = t.surface(layer);
+                    for (name, fg) in [
+                        ("primary", t.text_primary),
+                        ("secondary", t.text_secondary),
+                        ("muted", t.text_muted),
+                    ] {
+                        let ratio = contrast_ratio(fg, bg);
+                        assert!(
+                            ratio >= 4.5,
+                            "{preset:?}/{mode:?}/{layer:?} {name} contrast {ratio:.2} < 4.5"
+                        );
+                    }
                 }
+                assert!(
+                    contrast_ratio(t.on_accent, t.accent) >= 4.5,
+                    "{preset:?}/{mode:?} on_accent/accent < 4.5"
+                );
+                assert!(
+                    contrast_ratio(t.on_accent, t.accent_hover) >= 4.5,
+                    "{preset:?}/{mode:?} on_accent/accent_hover < 4.5"
+                );
+                assert!(
+                    contrast_ratio(t.accent, t.surface(SurfaceLayer::Layer2)) >= 4.5,
+                    "{preset:?}/{mode:?} accent/Layer2 < 4.5"
+                );
+                assert!(
+                    contrast_ratio(t.selected_fg, t.selected_bg) >= 4.5,
+                    "{preset:?}/{mode:?} selected_fg/selected_bg < 4.5"
+                );
+                assert!(
+                    contrast_ratio(t.text_muted, t.selected_bg) >= 4.5,
+                    "{preset:?}/{mode:?} text_muted/selected_bg contrast {:.2} < 4.5",
+                    contrast_ratio(t.text_muted, t.selected_bg)
+                );
             }
-            assert!(
-                contrast_ratio(t.on_accent, t.accent) >= 4.5,
-                "{mode:?} on_accent/accent < 4.5"
-            );
-            assert!(
-                contrast_ratio(t.on_accent, t.accent_hover) >= 4.5,
-                "{mode:?} on_accent/accent_hover < 4.5"
-            );
-            assert!(
-                contrast_ratio(t.accent, t.surface(SurfaceLayer::Layer2)) >= 4.5,
-                "{mode:?} accent/Layer2 < 4.5"
-            );
-            assert!(
-                contrast_ratio(t.selected_fg, t.selected_bg) >= 4.5,
-                "{mode:?} selected_fg/selected_bg < 4.5"
-            );
-            assert!(
-                contrast_ratio(t.text_muted, t.selected_bg) >= 4.5,
-                "{mode:?} text_muted/selected_bg contrast {:.2} < 4.5",
-                contrast_ratio(t.text_muted, t.selected_bg)
-            );
         }
     }
 

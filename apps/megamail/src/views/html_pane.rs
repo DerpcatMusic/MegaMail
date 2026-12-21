@@ -10,25 +10,28 @@ use gpui_kit::{
     Context, IntoElement, ParentElement as _, Render, SharedString, Styled as _, Window, div, px,
 };
 
-use crate::store::ReaderMode;
+use crate::store::{ReaderMode, UserPrefs};
 use crate::ui::tokens::{RADIUS_MD, S2Tokens, SP_16, SurfaceLayer, TYPE_BODY, TYPE_BODY_S};
 use crate::views::open_external_url;
+use crate::views::rich_html::RichDoc;
 
 /// Reusable retained email-body view with cached prepared documents so hover/scroll
-/// repaints never re-sanitize HTML or re-allocate strings.
+/// repaints never re-sanitize HTML, re-inline CSS, or re-allocate strings.
 pub struct HtmlPane {
     html_raw: Option<String>,
     text_body: String,
     clean_markdown: String,
     mode: ReaderMode,
     images_allowed: bool,
-    dark_mode: bool,
-    /// Cached sanitized HTML for `TextView::html`, recomputed only when content changes.
+    prefs: UserPrefs,
+    /// Pre-parsed rich GPU DOM tree for `ReaderMode::Original` (preserves backgrounds, cards, CTAs).
+    prepared_rich: RichDoc,
+    /// Fallback sanitized HTML for `TextView::html` if `RichDoc` is empty.
     prepared_html: SharedString,
     /// Cached markdown for `TextView::markdown`, recomputed only when content changes.
     prepared_markdown: SharedString,
-    /// Cached plain-text lines for `ReaderMode::Text`.
-    prepared_lines: Vec<String>,
+    /// Cached escaped HTML for `ReaderMode::Text` so plain text is 100% selectable & copyable!
+    prepared_plain_html: SharedString,
     /// Monotonic counter so `TextView` IDs refresh cleanly on message switch.
     doc_revision: u64,
 }
@@ -41,16 +44,17 @@ impl HtmlPane {
             clean_markdown: String::new(),
             mode: ReaderMode::Original,
             images_allowed: true,
-            dark_mode: false,
+            prefs: UserPrefs::default(),
+            prepared_rich: RichDoc::default(),
             prepared_html: SharedString::default(),
             prepared_markdown: SharedString::default(),
-            prepared_lines: Vec::new(),
+            prepared_plain_html: SharedString::default(),
             doc_revision: 0,
         }
     }
 
-    /// Update the message body, clean markdown, reader mode, image trust, and theme.
-    /// Only recomputes sanitized HTML/Markdown when the effective content changes.
+    /// Update the message body, clean markdown, reader mode, image trust, and prefs.
+    /// Only recomputes sanitized HTML/CSS/Markdown when the effective content changes.
     #[allow(clippy::too_many_arguments)]
     pub fn set_content(
         &mut self,
@@ -59,16 +63,19 @@ impl HtmlPane {
         clean_markdown: String,
         mode: ReaderMode,
         images_allowed: bool,
-        dark_mode: bool,
+        prefs: UserPrefs,
         cx: &mut Context<Self>,
     ) {
         let html_changed = self.html_raw != html || self.images_allowed != images_allowed;
         let text_changed = self.text_body != text;
         let md_changed = self.clean_markdown != clean_markdown || text_changed;
         let mode_changed = self.mode != mode;
-        let theme_changed = self.dark_mode != dark_mode;
+        let prefs_changed = self.prefs.dark_mode != prefs.dark_mode
+            || self.prefs.theme_preset != prefs.theme_preset
+            || self.prefs.density != prefs.density
+            || self.prefs.ui_scale != prefs.ui_scale;
 
-        if !html_changed && !text_changed && !md_changed && !mode_changed && !theme_changed {
+        if !html_changed && !text_changed && !md_changed && !mode_changed && !prefs_changed {
             return;
         }
 
@@ -77,9 +84,14 @@ impl HtmlPane {
         self.clean_markdown = clean_markdown;
         self.mode = mode;
         self.images_allowed = images_allowed;
-        self.dark_mode = dark_mode;
+        self.prefs = prefs;
 
         if html_changed {
+            self.prepared_rich = self
+                .html_raw
+                .as_deref()
+                .map(|raw| RichDoc::from_html(raw, self.images_allowed))
+                .unwrap_or_default();
             self.prepared_html = self
                 .html_raw
                 .as_deref()
@@ -100,7 +112,8 @@ impl HtmlPane {
             } else {
                 self.text_body.as_str()
             };
-            self.prepared_lines = display.lines().map(str::to_owned).collect();
+            self.prepared_plain_html = plain_text_to_selectable_html(display).into();
+            self.doc_revision = self.doc_revision.wrapping_add(1);
         }
 
         cx.notify();
@@ -112,7 +125,7 @@ impl HtmlPane {
         let Some(raw) = self.html_raw.as_deref() else {
             return;
         };
-        open_html_in_browser(raw, self.images_allowed, self.dark_mode);
+        open_html_in_browser(raw, self.images_allowed, self.prefs.dark_mode.unwrap_or(false));
     }
 
     fn effective_clean_markdown(&self) -> String {
@@ -128,23 +141,27 @@ impl HtmlPane {
 
 impl Render for HtmlPane {
     fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = S2Tokens::from_window(window, Some(self.dark_mode));
+        let tokens = S2Tokens::from_prefs(window, &self.prefs);
 
         match self.mode {
             ReaderMode::Original => {
-                if !self.prepared_html.trim().is_empty() {
+                if !self.prepared_rich.is_empty() {
                     div()
                         .w_full()
-                        .p(px(SP_16))
+                        .child(self.prepared_rich.render(&tokens, self.doc_revision))
+                } else if !self.prepared_html.trim().is_empty() {
+                    div()
+                        .w_full()
+                        .p(px(tokens.sp(SP_16)))
                         .rounded(px(RADIUS_MD))
                         .bg(tokens.surface(SurfaceLayer::Layer2))
                         .child(
                             div()
                                 .w_full()
-                                .max_w(px(720.0))
+                                .max_w(px(tokens.reader_max_w()))
                                 .mx_auto()
                                 .text_color(tokens.text_primary)
-                                .text_size(px(TYPE_BODY))
+                                .text_size(px(tokens.text(TYPE_BODY)))
                                 .child(
                                     TextView::html(
                                         ("email-html-native", self.doc_revision),
@@ -155,21 +172,21 @@ impl Render for HtmlPane {
                                 ),
                         )
                 } else {
-                    render_plain_text(&tokens, &self.prepared_lines)
+                    render_selectable_plain_text(&tokens, self.doc_revision, self.prepared_plain_html.clone())
                 }
             }
             ReaderMode::Clean => div()
                 .w_full()
-                .p(px(SP_16))
+                .p(px(tokens.sp(SP_16)))
                 .rounded(px(RADIUS_MD))
                 .bg(tokens.surface(SurfaceLayer::Layer2))
                 .child(
                     div()
                         .w_full()
-                        .max_w(px(720.0))
+                        .max_w(px(tokens.reader_max_w()))
                         .mx_auto()
                         .text_color(tokens.text_primary)
-                        .text_size(px(TYPE_BODY))
+                        .text_size(px(tokens.text(TYPE_BODY)))
                         .child(
                             TextView::markdown(
                                 ("email-clean-md", self.doc_revision),
@@ -179,56 +196,106 @@ impl Render for HtmlPane {
                             .scrollable(false),
                         ),
                 ),
-            ReaderMode::Text => render_plain_text(&tokens, &self.prepared_lines),
+            ReaderMode::Text => {
+                render_selectable_plain_text(&tokens, self.doc_revision, self.prepared_plain_html.clone())
+            }
         }
     }
 }
 
-fn render_plain_text(tokens: &S2Tokens, lines: &[String]) -> gpui_kit::Div {
-    let mut lines_col = div()
-        .w_full()
-        .max_w(px(720.0))
-        .mx_auto()
-        .flex()
-        .flex_col()
-        .gap(px(2.0))
-        .text_color(tokens.text_primary)
-        .text_size(px(TYPE_BODY_S))
-        .line_height(px(21.0));
-
-    if lines.is_empty() {
-        lines_col = lines_col.child(
-            div()
-                .w_full()
-                .text_color(tokens.text_muted)
-                .child("(No message body)"),
-        );
-    } else {
-        for line in lines {
-            if line.trim().is_empty() {
-                lines_col = lines_col.child(div().w_full().h(px(8.0)));
-                continue;
-            }
-            let is_quote = line.trim_start().starts_with('>');
-            lines_col = lines_col.child(
-                div()
-                    .w_full()
-                    .text_color(if is_quote {
-                        tokens.text_muted
-                    } else {
-                        tokens.text_primary
-                    })
-                    .child(line.clone()),
-            );
-        }
-    }
-
+fn render_selectable_plain_text(
+    tokens: &S2Tokens,
+    revision: u64,
+    plain_html: SharedString,
+) -> gpui_kit::Div {
     div()
         .w_full()
-        .p(px(SP_16))
+        .p(px(tokens.sp(SP_16)))
         .rounded(px(RADIUS_MD))
         .bg(tokens.surface(SurfaceLayer::Layer2))
-        .child(lines_col)
+        .child(
+            div()
+                .w_full()
+                .max_w(px(tokens.reader_max_w()))
+                .mx_auto()
+                .text_color(tokens.text_primary)
+                .text_size(px(tokens.text(TYPE_BODY_S)))
+                .child(
+                    TextView::html(("email-plain-text", revision), plain_html)
+                        .selectable(true)
+                        .scrollable(false),
+                ),
+        )
+}
+
+/// Convert plain text into clean, safely escaped HTML paragraphs & blockquotes so
+/// `ReaderMode::Text` supports native click-drag text selection and `Ctrl+C` copy.
+pub fn plain_text_to_selectable_html(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 64);
+    let mut in_p = false;
+    let mut in_quote = false;
+
+    let close_blocks = |out: &mut String, in_p: &mut bool, in_quote: &mut bool| {
+        if *in_p {
+            out.push_str("</p>");
+            *in_p = false;
+        }
+        if *in_quote {
+            out.push_str("</blockquote>");
+            *in_quote = false;
+        }
+    };
+
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            close_blocks(&mut out, &mut in_p, &mut in_quote);
+            continue;
+        }
+        if raw_line.trim_start().starts_with('>') {
+            if in_p {
+                out.push_str("</p>");
+                in_p = false;
+            }
+            if !in_quote {
+                out.push_str("<blockquote>");
+                in_quote = true;
+            } else {
+                out.push_str("<br>");
+            }
+            let stripped = raw_line.trim_start().trim_start_matches('>').trim_start();
+            push_escaped_html(&mut out, stripped);
+        } else {
+            if in_quote {
+                out.push_str("</blockquote>");
+                in_quote = false;
+            }
+            if !in_p {
+                out.push_str("<p>");
+                in_p = true;
+            } else {
+                out.push_str("<br>");
+            }
+            push_escaped_html(&mut out, raw_line);
+        }
+    }
+    close_blocks(&mut out, &mut in_p, &mut in_quote);
+    if out.is_empty() {
+        "<p>(No message body)</p>".to_owned()
+    } else {
+        out
+    }
+}
+
+fn push_escaped_html(out: &mut String, s: &str) {
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
 }
 
 /// Write a sanitized CSP-hardened HTML email preview to a private temp file and open it
