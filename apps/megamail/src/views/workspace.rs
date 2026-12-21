@@ -12,7 +12,7 @@ use gpui_kit::{
     Task, Window, deferred, div, px,
 };
 
-use crate::store::{LayoutMode, MailStore, MessageItem, SplitKind};
+use crate::store::{ComposeDraft, LayoutMode, MailStore, MessageItem, SplitKind};
 use crate::ui::atoms::{action_btn, container_card, hairline_h, kbd_hint, surface, undo_toast};
 use crate::ui::icons;
 use crate::ui::motion;
@@ -31,8 +31,8 @@ use crate::views::thread_reader::{ReaderEvent, ThreadReaderView};
 use crate::views::{
     Archive, BackToList, Compose, CycleLayout, CycleReaderMode, Escape, FocusSearch, Forward,
     NextThread, OpenPalette, OpenSettings, OpenThread, PrevThread, Reply, ReplyAll, ScreenerAllow,
-    ScreenerBlock, SelectAll, SyncNow, ToggleNav, ToggleRead, ToggleShortcuts, ToggleStar, Trash,
-    Undo, Unsubscribe,
+    ScreenerBlock, SelectAll, SyncNow, ToggleNav, TogglePin, ToggleRead, ToggleShortcuts,
+    ToggleStar, Trash, Undo, Unsubscribe,
 };
 
 enum ActiveOverlay {
@@ -94,6 +94,13 @@ impl WorkspaceView {
             window,
             |this, _, ev: &NavEvent, window, cx| match ev {
                 NavEvent::Compose => this.open_composer(None, false, false, window, cx),
+                NavEvent::OpenAgentDraft(id) => {
+                    let id = id.clone();
+                    let draft = this.store.update(cx, |s, _| s.open_agent_draft(&id));
+                    if let Some(draft) = draft {
+                        this.open_compose_draft(draft, window, cx);
+                    }
+                }
                 NavEvent::FolderSelected => {
                     this.subscriptions_view = None;
                     this.full_showing_reader = false;
@@ -273,6 +280,15 @@ impl WorkspaceView {
         let draft = self
             .store
             .update(cx, |s, _| s.start_compose(reply_to, reply_all, forward));
+        self.open_compose_draft(draft, window, cx);
+    }
+
+    fn open_compose_draft(
+        &mut self,
+        draft: ComposeDraft,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let composer = cx.new(|cx| ComposerView::new(draft, self.store.clone(), window, cx));
         cx.subscribe_in(
             &composer,
@@ -364,6 +380,27 @@ impl WorkspaceView {
     ) {
         match cmd {
             PaletteCommand::Compose => self.open_composer(None, false, false, window, cx),
+            PaletteCommand::ComposeMass => {
+                let mut draft = self.store.update(cx, |s, _| s.start_compose(None, false, false));
+                draft.mass_recipients = vec![crate::store::MassRecipient {
+                    email: "recipient@example.com".into(),
+                    name: "First Name".into(),
+                }];
+                self.open_compose_draft(draft, window, cx);
+            }
+            PaletteCommand::OpenFirstAgentDraft => {
+                let first_id = self
+                    .store
+                    .read(cx)
+                    .agent_drafts()
+                    .first()
+                    .map(|d| d.id.clone());
+                if let Some(id) = first_id {
+                    if let Some(draft) = self.store.update(cx, |s, _| s.open_agent_draft(&id)) {
+                        self.open_compose_draft(draft, window, cx);
+                    }
+                }
+            }
             PaletteCommand::Reply => {
                 let m = self.latest_message(cx);
                 self.open_composer(m.as_ref(), false, false, window, cx);
@@ -388,6 +425,30 @@ impl WorkspaceView {
                 s.toggle_star_selected();
                 cx.notify();
             }),
+            PaletteCommand::TogglePin => self.store.update(cx, |s, cx| {
+                s.toggle_pin_selected();
+                cx.notify();
+            }),
+            PaletteCommand::ToggleVip => {
+                let sender = self
+                    .store
+                    .read(cx)
+                    .selected_thread_id()
+                    .and_then(|id| {
+                        self.store
+                            .read(cx)
+                            .visible_threads()
+                            .iter()
+                            .find(|t| t.id == id)
+                            .map(|t| t.sender_email.clone())
+                    });
+                if let Some(email) = sender {
+                    self.store.update(cx, |s, cx| {
+                        s.toggle_vip_sender(&email);
+                        cx.notify();
+                    });
+                }
+            }
             PaletteCommand::ToggleRead => self.store.update(cx, |s, cx| {
                 s.toggle_read_selected();
                 cx.notify();
@@ -566,11 +627,12 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
         let ws = cx.entity();
-        let pairs: [(&str, &str); 15] = [
+        let pairs: [(&str, &str); 16] = [
             ("Next / Previous thread", "J / K"),
             ("Open / Back to list", "Enter / Esc"),
-            ("Archive", "E"),
+            ("Archive (auto-advance)", "E"),
             ("Move to Trash", "#"),
+            ("Pin / Set aside to top", "P"),
             ("Star / Unstar", "S"),
             ("Mark Read / Unread", "U"),
             ("Screener: Allow / Block sender", "Y / N"),
@@ -824,6 +886,14 @@ impl Render for WorkspaceView {
                 if this.overlay.is_none() {
                     this.store.update(cx, |s, cx| {
                         s.toggle_star_selected();
+                        cx.notify();
+                    });
+                }
+            }))
+            .on_action(cx.listener(|this, _: &TogglePin, _, cx| {
+                if this.overlay.is_none() {
+                    this.store.update(cx, |s, cx| {
+                        s.toggle_pin_selected();
                         cx.notify();
                     });
                 }

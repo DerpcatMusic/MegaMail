@@ -1,5 +1,6 @@
 //! Lean, unified mail store and domain engine backed by `megamail-core`.
 
+pub mod agent_drafts;
 pub mod avatars;
 pub mod demo;
 pub mod mailbox;
@@ -11,5 +12,8 @@ pub mod types;
 
 pub use mailbox::MailStore;
 pub use mcp::run_mcp_stdio;
-pub use signatures::{EmailSignature, SignatureStyle, compose_body_to_html, compose_body_to_plain};
+pub use signatures::{
+    ComposeFont, EmailSignature, MassRecipient, RichComposeOptions, SignatureStyle, TextAlign,
+    apply_merge_vars, compose_body_to_plain, compose_rich_to_html, parse_mass_recipients,
+};
 pub use types::*;

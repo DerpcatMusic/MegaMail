@@ -14,6 +14,11 @@ use megamail_core::models::{DraftOrigin, Folder, FolderKind, Message};
 use megamail_core::worker::{self, MailRequest, OutgoingMessage, SendOutcome, WorkerEvent};
 use serde_json::{Value, json};
 
+use crate::store::agent_drafts::{AgentDraft, AgentDraftStore};
+use crate::store::signatures::{
+    ComposeFont, EmailSignature, RichComposeOptions, SignatureStore, TextAlign, apply_merge_vars,
+    compose_body_to_plain, compose_rich_to_html, parse_mass_recipients,
+};
 use crate::store::triage::readable_text;
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -413,19 +418,62 @@ impl Server {
             json!({ "name": "read_message", "description": "Full message: headers and plain-text body.",
                 "inputSchema": { "type": "object", "required": ["uid"], "properties": { "account": account, "folder": folder, "uid": uid } },
                 "annotations": { "readOnlyHint": true } }),
+            json!({ "name": "list_signatures", "description": "List the user's saved reusable HTML email signatures (with id, name, style, full_name, role, company, website) so you can attach or swap them in drafts and sends.",
+                "inputSchema": { "type": "object", "properties": {} },
+                "annotations": { "readOnlyHint": true } }),
+            json!({ "name": "list_agent_drafts", "description": "List review drafts currently staged in MegaMail's Agent Drafts review queue.",
+                "inputSchema": { "type": "object", "properties": {} },
+                "annotations": { "readOnlyHint": true } }),
         ];
         if !self.read_only {
+            let align = json!({ "type": "string", "enum": ["left", "center", "right", "justify"], "description": "Optional paragraph alignment for the HTML body (default left)." });
+            let font = json!({ "type": "string", "enum": ["sans", "serif", "mono"], "description": "Optional typography family (default sans)." });
+            let font_size_px = json!({ "type": "integer", "description": "Optional font size in px (11..24, default 15)." });
+            let signature_id = s("Optional signature ID from list_signatures (pass 'none' for no signature).");
             let compose = json!({
                 "account": account,
                 "to": s("Comma-separated recipients."),
                 "cc": s("Comma-separated."),
                 "bcc": s("Comma-separated."),
                 "subject": s("Subject line."),
-                "body": s("Plain-text body."),
+                "body": s("Rich Markdown/plain body (supports **bold**, *italic*, __underline__, [btn: Label](url), lists)."),
+                "align": align,
+                "font": font,
+                "font_size_px": font_size_px,
+                "signature_id": signature_id,
                 "send_at": { "type": "integer", "description": "Optional unix time to send later." }
             });
             tools.extend([
-                json!({ "name": "send_message", "description": "Send a new email from an account. Delivered immediately unless send_at is set.",
+                json!({ "name": "stage_draft_for_review", "description": "Stage a rich HTML email (or individualized mass mail-merge campaign) directly into MegaMail's live Agent Drafts review queue so the user sees it immediately in the desktop Composer, can tweak formatting/signatures/alignment, and click Send.",
+                    "inputSchema": { "type": "object", "required": ["subject", "body"], "properties": {
+                        "account": account,
+                        "to": s("Comma-separated recipients (single/standard email)."),
+                        "cc": s("Comma-separated Cc."),
+                        "bcc": s("Comma-separated Bcc."),
+                        "subject": s("Subject line (supports {{first_name}}, {{name}}, {{email}} in mass mode)."),
+                        "body": s("Rich Markdown body (supports **bold**, *italic*, __underline__, [btn: Label](url), lists, {{first_name}})."),
+                        "align": align,
+                        "font": font,
+                        "font_size_px": font_size_px,
+                        "signature_id": signature_id,
+                        "mass_recipients": s("Optional newline/CSV list of recipients for individualized 1:1 mail-merge ('alice@co.com, Alice' or 'Alice <alice@co.com>')."),
+                        "note": s("Short explanation shown to the user above the staged draft."),
+                        "save_imap_draft": { "type": "boolean", "description": "Also save a copy to the account's IMAP Drafts folder (single-email only)." } } },
+                    "annotations": { "destructiveHint": false, "openWorldHint": false } }),
+                json!({ "name": "send_mass_email", "description": "Create or send an individualized 1:1 mail-merge campaign (zero BCC leak) with {{first_name}} / {{name}} / {{email}} variables and rich HTML + signature. Defaults to stage_for_review=true so the user inspects it in MegaMail first; pass stage_for_review=false to send immediately via SMTP.",
+                    "inputSchema": { "type": "object", "required": ["recipients", "subject", "body"], "properties": {
+                        "account": account,
+                        "recipients": s("Newline or CSV list: 'alice@example.com, Alice Chen' or 'Alice Chen <alice@example.com>'."),
+                        "subject": s("Subject template (supports {{first_name}}, {{name}}, {{email}})."),
+                        "body": s("Rich Markdown body template (supports {{first_name}}, {{name}}, {{email}}, [btn: Label](url))."),
+                        "align": align,
+                        "font": font,
+                        "font_size_px": font_size_px,
+                        "signature_id": signature_id,
+                        "note": s("Optional note shown in MegaMail when staged for review."),
+                        "stage_for_review": { "type": "boolean", "description": "Default true: stage into MegaMail Agent Drafts for user review instead of immediate SMTP delivery." } } },
+                    "annotations": { "destructiveHint": false, "openWorldHint": true } }),
+                json!({ "name": "send_message", "description": "Send a new multipart HTML+text email from an account. Delivered immediately unless send_at is set.",
                     "inputSchema": { "type": "object", "required": ["to", "subject", "body"], "properties": compose },
                     "annotations": { "destructiveHint": false, "openWorldHint": true } }),
                 json!({ "name": "reply", "description": "Reply (or reply-all) to a message, threaded correctly, quoting the original.",
@@ -439,11 +487,12 @@ impl Server {
                         "account": account, "folder": folder, "uid": uid, "to": s("Recipients."), "body": s("Note above the forwarded message."),
                         "draft": { "type": "boolean" } } },
                     "annotations": { "openWorldHint": true } }),
-                json!({ "name": "save_draft", "description": "Create a draft, or replace an existing draft when draft_uid is given.",
+                json!({ "name": "save_draft", "description": "Create an IMAP draft with rich HTML + optional signature, or replace an existing draft when draft_uid is given.",
                     "inputSchema": { "type": "object", "properties": {
                         "account": account, "to": s("Recipients."), "cc": s("Cc."), "bcc": s("Bcc."), "subject": s("Subject."), "body": s("Body."),
+                        "align": align, "font": font, "font_size_px": font_size_px, "signature_id": signature_id,
                         "draft_uid": { "type": "integer", "description": "UID of a draft in the Drafts folder to replace." } } } }),
-                json!({ "name": "update_messages", "description": "Mark read/unread, star/unstar, archive, trash, mark spam, or move messages.",
+                json!({ "name": "update_messages", "description": "Mark read/unread, star/unstar, archive, trash, mark spam, or move/categorize messages.",
                     "inputSchema": { "type": "object", "required": ["uids", "action"], "properties": {
                         "account": account, "folder": folder,
                         "uids": { "type": "array", "items": { "type": "integer" } },
@@ -467,6 +516,8 @@ impl Server {
         };
         let writes = [
             "send_message",
+            "stage_draft_for_review",
+            "send_mass_email",
             "reply",
             "forward",
             "save_draft",
@@ -476,6 +527,225 @@ impl Server {
             return Err("MegaMail MCP is running read-only".into());
         }
         match name {
+            "list_signatures" => {
+                let sig_store = load_signatures_for_accounts(&self.accounts);
+                Ok(json!({
+                    "signatures": sig_store.signatures.iter().map(|sig| json!({
+                        "id": sig.id,
+                        "name": sig.name,
+                        "style": sig.style,
+                        "full_name": sig.full_name,
+                        "role": sig.role,
+                        "company": sig.company,
+                        "website": sig.website,
+                        "tagline": sig.tagline,
+                        "accent_hex": sig.accent_hex,
+                    })).collect::<Vec<_>>(),
+                    "default_for_account": sig_store.default_for_account,
+                }))
+            }
+            "list_agent_drafts" => {
+                let store = AgentDraftStore::load();
+                Ok(json!({
+                    "count": store.drafts.len(),
+                    "drafts": store.drafts.iter().map(|d| json!({
+                        "id": d.id,
+                        "account": d.account,
+                        "to": d.to,
+                        "subject": d.subject,
+                        "align": d.align,
+                        "font": d.font,
+                        "signature_id": d.signature_id,
+                        "mass_recipient_count": d.mass_recipients.len(),
+                        "note": d.note,
+                        "created_at": d.created_at,
+                    })).collect::<Vec<_>>(),
+                }))
+            }
+            "stage_draft_for_review" => {
+                let subject = str_arg("subject").unwrap_or_default();
+                let body = str_arg("body").unwrap_or_default();
+                let to = str_arg("to").unwrap_or_default();
+                let cc = str_arg("cc").unwrap_or_default();
+                let bcc = str_arg("bcc").unwrap_or_default();
+                let note = str_arg("note").unwrap_or_default();
+                let opts = rich_options_from_args(args);
+                let mass_raw = str_arg("mass_recipients").unwrap_or_default();
+                let mass_recipients = parse_mass_recipients(&mass_raw);
+
+                let account_email = if let Some(key) = account_key.as_deref() {
+                    self.account(Some(key))?.config.email.clone()
+                } else {
+                    self.accounts
+                        .first()
+                        .map(|a| a.config.email.clone())
+                        .unwrap_or_default()
+                };
+                let sig_store = load_signatures_for_accounts(&self.accounts);
+                let sig = resolve_signature(&sig_store, args.get("signature_id").and_then(Value::as_str), &account_email);
+                let signature_id = sig.map(|s| s.id.clone());
+
+                let draft = AgentDraft {
+                    id: new_agent_draft_id(),
+                    account: account_email.clone(),
+                    to: to.clone(),
+                    cc: cc.clone(),
+                    bcc: bcc.clone(),
+                    subject: subject.clone(),
+                    body: body.clone(),
+                    align: opts.align,
+                    font: opts.font,
+                    font_size_px: opts.font_size_px,
+                    text_color_hex: opts.text_color_hex.clone(),
+                    signature_id: signature_id.clone(),
+                    attachments: Vec::new(),
+                    mass_recipients: mass_recipients.clone(),
+                    note: if note.is_empty() {
+                        if mass_recipients.is_empty() {
+                            "Staged by AI agent for your review in MegaMail".into()
+                        } else {
+                            format!(
+                                "Staged mass mail-merge campaign ({} recipients) for review",
+                                mass_recipients.len()
+                            )
+                        }
+                    } else {
+                        note
+                    },
+                    created_at: unix_now(),
+                };
+                let draft_id = draft.id.clone();
+                let mut queue = AgentDraftStore::load();
+                queue.stage(draft);
+                queue.save()?;
+
+                let save_imap = args
+                    .get("save_imap_draft")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let mut imap_saved = false;
+                if save_imap && mass_recipients.is_empty() && !self.accounts.is_empty() {
+                    if let Ok(mb) = self.account(account_key.as_deref()) {
+                        if mb.connect().is_ok() {
+                            let mut out = blank_message();
+                            out.to = to;
+                            out.cc = cc;
+                            out.bcc = bcc;
+                            out.subject = subject;
+                            out.body = compose_body_to_plain(&body, sig);
+                            out.html = compose_rich_to_html(&body, &opts, sig);
+                            if mb.save_draft(out).is_ok() {
+                                imap_saved = true;
+                            }
+                        }
+                    }
+                }
+
+                Ok(json!({
+                    "status": "staged_for_review",
+                    "draft_id": draft_id,
+                    "account": account_email,
+                    "signature_id": signature_id,
+                    "mass_recipient_count": mass_recipients.len(),
+                    "imap_draft_saved": imap_saved,
+                    "queue_path": AgentDraftStore::file_path().display().to_string(),
+                }))
+            }
+            "send_mass_email" => {
+                let recipients_raw = str_arg("recipients").ok_or("recipients is required")?;
+                let recipients = parse_mass_recipients(&recipients_raw);
+                if recipients.is_empty() {
+                    return Err("no valid recipient email addresses found in recipients".into());
+                }
+                let subject_tpl = str_arg("subject").ok_or("subject is required")?;
+                let body_tpl = str_arg("body").ok_or("body is required")?;
+                let opts = rich_options_from_args(args);
+                let stage_for_review = args
+                    .get("stage_for_review")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let sig_store = load_signatures_for_accounts(&self.accounts);
+
+                if stage_for_review {
+                    let account_email = if let Some(key) = account_key.as_deref() {
+                        self.account(Some(key))?.config.email.clone()
+                    } else {
+                        self.accounts
+                            .first()
+                            .map(|a| a.config.email.clone())
+                            .unwrap_or_default()
+                    };
+                    let sig = resolve_signature(
+                        &sig_store,
+                        args.get("signature_id").and_then(Value::as_str),
+                        &account_email,
+                    );
+                    let draft = AgentDraft {
+                        id: new_agent_draft_id(),
+                        account: account_email.clone(),
+                        subject: subject_tpl,
+                        body: body_tpl,
+                        align: opts.align,
+                        font: opts.font,
+                        font_size_px: opts.font_size_px,
+                        text_color_hex: opts.text_color_hex,
+                        signature_id: sig.map(|s| s.id.clone()),
+                        mass_recipients: recipients.clone(),
+                        note: str_arg("note").unwrap_or_else(|| {
+                            format!(
+                                "Individualized mass campaign ({} recipients) staged for your review",
+                                recipients.len()
+                            )
+                        }),
+                        created_at: unix_now(),
+                        ..Default::default()
+                    };
+                    let draft_id = draft.id.clone();
+                    let mut queue = AgentDraftStore::load();
+                    queue.stage(draft);
+                    queue.save()?;
+                    return Ok(json!({
+                        "status": "staged_for_review",
+                        "draft_id": draft_id,
+                        "account": account_email,
+                        "recipient_count": recipients.len(),
+                        "preview_first": recipients.first().map(|r| &r.email),
+                    }));
+                }
+
+                let mb = self.account(account_key.as_deref())?;
+                mb.connect()?;
+                let acct_email = mb.config.email.clone();
+                let sig = resolve_signature(
+                    &sig_store,
+                    args.get("signature_id").and_then(Value::as_str),
+                    &acct_email,
+                )
+                .cloned();
+                let mut sent = Vec::new();
+                let mut failed = Vec::new();
+                for r in &recipients {
+                    let merged_subj = apply_merge_vars(&subject_tpl, r);
+                    let merged_body = apply_merge_vars(&body_tpl, r);
+                    let mut out = blank_message();
+                    out.to = r.email.clone();
+                    out.subject = merged_subj;
+                    out.body = compose_body_to_plain(&merged_body, sig.as_ref());
+                    out.html = compose_rich_to_html(&merged_body, &opts, sig.as_ref());
+                    match mb.send_mail(out) {
+                        Ok(_) => sent.push(r.email.clone()),
+                        Err(err) => failed.push(json!({ "email": r.email, "error": err })),
+                    }
+                }
+                Ok(json!({
+                    "status": if failed.is_empty() { "sent" } else { "partial" },
+                    "from": acct_email,
+                    "sent_count": sent.len(),
+                    "failed_count": failed.len(),
+                    "sent": sent,
+                    "failed": failed,
+                }))
+            }
             "list_accounts" => {
                 Ok(json!(self
                 .accounts
@@ -587,14 +857,21 @@ impl Server {
                 Ok(value)
             }
             "send_message" | "save_draft" => {
+                let sig_store = load_signatures_for_accounts(&self.accounts);
+                let opts = rich_options_from_args(args);
+                let sig_arg = args.get("signature_id").and_then(Value::as_str);
                 let mb = self.account(account_key.as_deref())?;
                 mb.connect()?;
+                let acct_email = mb.config.email.clone();
+                let sig = resolve_signature(&sig_store, sig_arg, &acct_email);
+                let raw_body = str_arg("body").unwrap_or_default();
                 let mut out = blank_message();
                 out.to = str_arg("to").unwrap_or_default();
                 out.cc = str_arg("cc").unwrap_or_default();
                 out.bcc = str_arg("bcc").unwrap_or_default();
                 out.subject = str_arg("subject").unwrap_or_default();
-                out.body = str_arg("body").unwrap_or_default();
+                out.body = compose_body_to_plain(&raw_body, sig);
+                out.html = compose_rich_to_html(&raw_body, &opts, sig);
                 out.send_at = args.get("send_at").and_then(Value::as_i64);
                 if name == "send_message" {
                     if out.to.trim().is_empty() {
@@ -908,9 +1185,83 @@ pub fn run_mcp_stdio(read_only: bool) -> i32 {
     0
 }
 
+fn rich_options_from_args(args: &Value) -> RichComposeOptions {
+    let align = args
+        .get("align")
+        .and_then(Value::as_str)
+        .map(TextAlign::parse)
+        .unwrap_or_default();
+    let font = args
+        .get("font")
+        .and_then(Value::as_str)
+        .map(ComposeFont::parse)
+        .unwrap_or_default();
+    let font_size_px = args
+        .get("font_size_px")
+        .and_then(Value::as_u64)
+        .map(|n| (n as u16).clamp(11, 24))
+        .unwrap_or(15);
+    let text_color_hex = args
+        .get("text_color_hex")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    RichComposeOptions {
+        align,
+        font,
+        font_size_px,
+        text_color_hex,
+    }
+}
+
+fn load_signatures_for_accounts(accounts: &[Mailbox]) -> SignatureStore {
+    let primary_name = accounts
+        .first()
+        .map(|a| a.config.name.as_str())
+        .unwrap_or("Daniel");
+    let primary_domain = accounts
+        .first()
+        .and_then(|a| a.config.email.split('@').nth(1))
+        .unwrap_or("");
+    SignatureStore::load_or_seed(primary_name, primary_domain)
+}
+
+fn resolve_signature<'a>(
+    store: &'a SignatureStore,
+    sig_arg: Option<&str>,
+    account_email: &str,
+) -> Option<&'a EmailSignature> {
+    match sig_arg.map(str::trim) {
+        Some(s) if s.eq_ignore_ascii_case("none") || s.is_empty() => None,
+        Some(id) => store.get(id).or_else(|| {
+            let needle = id.to_ascii_lowercase();
+            store
+                .signatures
+                .iter()
+                .find(|s| s.name.to_ascii_lowercase() == needle)
+        }),
+        None => store.default_for(account_email),
+    }
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn new_agent_draft_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("agent-{}-{n}", unix_now())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::html_to_text;
+    use super::*;
 
     #[test]
     fn html_becomes_readable_text() {
@@ -921,5 +1272,50 @@ mod tests {
         assert!(text.contains("* One"), "{text}");
         assert!(text.contains("https://x.test/a"), "{text}");
         assert!(!text.contains("x()") && !text.contains("p{}"), "{text}");
+    }
+
+    #[test]
+    fn mcp_tools_expose_agent_drafts_signatures_and_mass_email() {
+        let server = Server {
+            accounts: Vec::new(),
+            read_only: false,
+        };
+        let tools_val = server.tools();
+        let names: Vec<&str> = tools_val["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(names.contains(&"list_signatures"));
+        assert!(names.contains(&"list_agent_drafts"));
+        assert!(names.contains(&"stage_draft_for_review"));
+        assert!(names.contains(&"send_mass_email"));
+    }
+
+    #[test]
+    fn mcp_rich_options_and_signature_resolution() {
+        let args = json!({
+            "align": "center",
+            "font": "serif",
+            "font_size_px": 17
+        });
+        let opts = rich_options_from_args(&args);
+        assert_eq!(opts.align, TextAlign::Center);
+        assert_eq!(opts.font, ComposeFont::Serif);
+        assert_eq!(opts.font_size_px, 17);
+
+        let store = SignatureStore::seeded("Daniel", "matari-audio.com");
+        assert!(resolve_signature(&store, Some("none"), "daniel@matari-audio.com").is_none());
+        assert_eq!(
+            resolve_signature(&store, Some("sig-executive"), "daniel@matari-audio.com")
+                .map(|s| s.id.as_str()),
+            Some("sig-executive")
+        );
+        assert_eq!(
+            resolve_signature(&store, Some("Executive Card"), "daniel@matari-audio.com")
+                .map(|s| s.id.as_str()),
+            Some("sig-executive")
+        );
     }
 }

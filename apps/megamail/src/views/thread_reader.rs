@@ -61,7 +61,7 @@ impl EventEmitter<ReaderEvent> for ThreadReaderView {}
 
 impl ThreadReaderView {
     pub fn new(store: Entity<MailStore>, _window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let html_pane = cx.new(|_| HtmlPane::new());
+        let html_pane = cx.new(HtmlPane::new);
         let sender_split_state = cx.new(|_| ResizableState::default());
         let obs = cx.observe(&store, |_, _, cx| cx.notify());
         Self {
@@ -96,6 +96,12 @@ impl Render for ThreadReaderView {
             .and_then(|id| store.visible_threads().iter().find(|t| t.id == id));
         let selected_starred = selected_row.map(|t| t.starred).unwrap_or(false);
         let selected_unread = selected_row.map(|t| t.unread).unwrap_or(false);
+        let selected_pinned = detail
+            .as_ref()
+            .is_some_and(|d| store.is_pinned(&d.thread_id));
+        let selected_vip = detail
+            .as_ref()
+            .is_some_and(|d| store.is_vip(&d.sender_email));
         let prefs_key = (prefs.dark_mode, prefs.theme_preset, prefs.density, prefs.ui_scale);
         let needs_pane_sync = self.last_synced_detail_version != detail_version
             || self.last_synced_mode != prefs.reader_mode
@@ -400,8 +406,11 @@ impl Render for ThreadReaderView {
                         let sh_text = store_handle.clone();
                         let sh_orig = store_handle.clone();
                         let sh_trust = store_handle.clone();
+                        let sh_pin = store_handle.clone();
+                        let sh_vip = store_handle.clone();
                         let re_unsub = reader_entity.clone();
                         let sender_email_trust = detail.sender_email.clone();
+                        let sender_email_vip = detail.sender_email.clone();
                         let show_sender = prefs.show_sender_panel;
                         let active_mode = prefs.reader_mode;
                         let images_allowed = detail.images_allowed;
@@ -415,7 +424,39 @@ impl Render for ThreadReaderView {
                         )
                         .dropdown_menu(move |mut menu, _window, _cx| {
                             let re_u = re_unsub.clone();
+                            let sh_p = sh_pin.clone();
+                            let sh_v = sh_vip.clone();
+                            let email_v = sender_email_vip.clone();
                             menu = menu
+                                .item(
+                                    PopupMenuItem::new(if selected_pinned {
+                                        "Unpin Thread (P)"
+                                    } else {
+                                        "Pin to Top (P)"
+                                    })
+                                    .icon(icons::sparkles())
+                                    .on_click(move |_, _, cx| {
+                                        sh_p.update(cx, |s, cx| {
+                                            s.toggle_pin_selected();
+                                            cx.notify();
+                                        });
+                                    }),
+                                )
+                                .item(
+                                    PopupMenuItem::new(if selected_vip {
+                                        "Remove VIP Sender"
+                                    } else {
+                                        "Mark Sender as VIP"
+                                    })
+                                    .icon(icons::star())
+                                    .on_click(move |_, _, cx| {
+                                        sh_v.update(cx, |s, cx| {
+                                            s.toggle_vip_sender(&email_v);
+                                            cx.notify();
+                                        });
+                                    }),
+                                )
+                                .separator()
                                 .item(
                                     PopupMenuItem::new("Unsubscribe (Ctrl+U)")
                                         .icon(icons::bell())

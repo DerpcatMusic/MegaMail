@@ -21,12 +21,16 @@ use crate::ui::tokens::{
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PaletteCommand {
     Compose,
+    ComposeMass,
+    OpenFirstAgentDraft,
     Reply,
     ReplyAll,
     Forward,
     Archive,
     Trash,
     ToggleStar,
+    TogglePin,
+    ToggleVip,
     ToggleRead,
     Snooze(SnoozePreset),
     Unsubscribe,
@@ -75,6 +79,20 @@ fn catalog() -> Vec<PaletteItem> {
             cmd: PaletteCommand::Compose,
         },
         PaletteItem {
+            title: "New Mass Email / Mail-Merge Campaign",
+            group: "Compose",
+            kbd: None,
+            icon: icons::send(),
+            cmd: PaletteCommand::ComposeMass,
+        },
+        PaletteItem {
+            title: "Open latest AI Agent Review Draft",
+            group: "Compose",
+            kbd: None,
+            icon: icons::sparkles(),
+            cmd: PaletteCommand::OpenFirstAgentDraft,
+        },
+        PaletteItem {
             title: "Reply to sender",
             group: "Compose",
             kbd: Some("R"),
@@ -115,6 +133,20 @@ fn catalog() -> Vec<PaletteItem> {
             kbd: Some("S"),
             icon: icons::star(),
             cmd: PaletteCommand::ToggleStar,
+        },
+        PaletteItem {
+            title: "Pin / Unpin thread to top",
+            group: "Triage",
+            kbd: Some("P"),
+            icon: icons::sparkles(),
+            cmd: PaletteCommand::TogglePin,
+        },
+        PaletteItem {
+            title: "Toggle VIP priority for sender",
+            group: "Triage",
+            kbd: None,
+            icon: icons::star(),
+            cmd: PaletteCommand::ToggleVip,
         },
         PaletteItem {
             title: "Toggle read / unread",

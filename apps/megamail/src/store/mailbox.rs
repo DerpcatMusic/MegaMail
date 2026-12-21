@@ -17,7 +17,11 @@ use megamail_core::worker::{self, MailRequest, OutgoingMessage, SendOutcome, Wor
 use crate::store::avatars;
 use crate::store::demo;
 use crate::store::preferences;
-use crate::store::signatures::{EmailSignature, SignatureStore};
+use crate::store::agent_drafts::{AgentDraft, AgentDraftStore};
+use crate::store::signatures::{
+    ComposeFont, EmailSignature, QuickSnippet, RichComposeOptions, SignatureStore, SnippetStore,
+    TextAlign, apply_merge_vars, compose_body_to_plain, compose_rich_to_html,
+};
 use crate::store::triage::{
     TriageState, app_password_guide, clean_app_password, clean_markdown_from_html,
     date_group_label, domain_of, normalize_email, open_external_url, plain_reader_text,
@@ -180,6 +184,9 @@ pub struct MailStore {
     prefs: UserPrefs,
     triage: TriageState,
     signatures: SignatureStore,
+    snippets: SnippetStore,
+    agent_drafts: AgentDraftStore,
+    agent_drafts_mtime: u128,
     wakeup_tx: futures::channel::mpsc::UnboundedSender<()>,
     wakeup_rx: Option<futures::channel::mpsc::UnboundedReceiver<()>>,
     accounts: Vec<AccountSummary>,
@@ -237,6 +244,9 @@ impl MailStore {
             prefs,
             triage,
             signatures: SignatureStore::default(),
+            snippets: SnippetStore::default(),
+            agent_drafts: AgentDraftStore::default(),
+            agent_drafts_mtime: 0,
             wakeup_tx,
             wakeup_rx: Some(wakeup_rx),
             accounts: Vec::new(),
@@ -295,6 +305,11 @@ impl MailStore {
         } else {
             SignatureStore::load_or_seed(&sig_name, &sig_domain)
         };
+        store.snippets = SnippetStore::load_or_seed();
+        if !cfg!(test) && !demo {
+            store.agent_drafts_mtime = AgentDraftStore::mtime_token();
+            store.agent_drafts = AgentDraftStore::load();
+        }
 
         store.recompute_views();
         if let Some(first_id) = store.visible_threads.first().map(|t| t.id.clone()) {
@@ -538,6 +553,13 @@ impl MailStore {
         }
 
         let mut changed = false;
+        // Detect any new review drafts staged by AI agents via `megamail mcp`.
+        let mtime = AgentDraftStore::mtime_token();
+        if mtime != self.agent_drafts_mtime {
+            self.agent_drafts_mtime = mtime;
+            self.agent_drafts = AgentDraftStore::load();
+            changed = true;
+        }
         let ids: Vec<u32> = self.workers.keys().copied().collect();
         let mut to_load_messages: Vec<(u32, u32, String)> = Vec::new();
         let mut rebuild_needed = false;
@@ -1378,7 +1400,7 @@ impl MailStore {
         }
 
         // Rebuild materialized visible thread list.
-        let mut rows: Vec<(bool, i64, ThreadRow)> = self
+        let mut rows: Vec<(bool, bool, i64, ThreadRow)> = self
             .all_threads
             .iter()
             .filter(|t| {
@@ -1396,15 +1418,22 @@ impl MailStore {
             })
             .map(|t| {
                 let mut row = t.row.clone();
-                row.date_group = date_group_label(row.timestamp_secs, now);
-                (t.row.unread, t.sort_ts, row)
+                let pinned = self.triage.is_pinned(&row.id);
+                row.date_group = if pinned {
+                    "Pinned".into()
+                } else {
+                    date_group_label(row.timestamp_secs, now)
+                };
+                (pinned, t.row.unread, t.sort_ts, row)
             })
             .collect();
         match self.sort_mode {
-            SortMode::Newest => rows.sort_by(|a, b| b.1.cmp(&a.1)),
-            SortMode::UnreadFirst => rows.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1))),
+            SortMode::Newest => rows.sort_by(|a, b| b.0.cmp(&a.0).then(b.2.cmp(&a.2))),
+            SortMode::UnreadFirst => {
+                rows.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2)))
+            }
         }
-        self.visible_threads = rows.into_iter().map(|(_, _, r)| r).collect();
+        self.visible_threads = rows.into_iter().map(|(_, _, _, r)| r).collect();
         self.list_version = self.list_version.wrapping_add(1);
     }
 
@@ -1646,6 +1675,89 @@ impl MailStore {
     }
 
     fn commit_send_now(&mut self, draft: ComposeDraft) {
+        if let Some(ad_id) = draft.agent_draft_id.as_deref() {
+            self.discard_agent_draft(ad_id);
+        }
+
+        // Individualized mass mail-merge send (private 1:1 emails per recipient, zero BCC leak).
+        if !draft.mass_recipients.is_empty() {
+            let count = draft.mass_recipients.len();
+            if self.demo {
+                self.status_line = format!("Sent individualized mass email to {count} recipients");
+                return;
+            }
+            let target_acc = draft
+                .account_id
+                .parse::<u32>()
+                .ok()
+                .or_else(|| self.workers.keys().copied().next());
+            let Some(acc_id) = target_acc else {
+                self.status_line = "No account available to send".into();
+                return;
+            };
+            let Some(w) = self.workers.get(&acc_id) else {
+                self.status_line = "Account worker not running".into();
+                return;
+            };
+            let send_at = draft
+                .send_later
+                .map(|preset| send_later_ts(preset, unix_now()));
+            let sent_path = w
+                .folder_by_core_kind(CoreFolderKind::Sent)
+                .map(|f| f.path.clone());
+            let sig = draft
+                .signature_id
+                .as_deref()
+                .and_then(|id| self.signatures.get(id))
+                .cloned();
+            let opts = RichComposeOptions {
+                align: draft.align,
+                font: draft.font,
+                font_size_px: draft.font_size_px,
+                text_color_hex: draft.text_color_hex.clone(),
+            };
+            for rec in &draft.mass_recipients {
+                let merged_subject = apply_merge_vars(&draft.subject, rec);
+                let merged_raw_body = apply_merge_vars(&draft.body, rec);
+                let merged_plain = compose_body_to_plain(&merged_raw_body, sig.as_ref());
+                let merged_html = compose_rich_to_html(&merged_raw_body, &opts, sig.as_ref());
+                let req_id = self.next_send_req_id;
+                self.next_send_req_id += 1;
+                let out = OutgoingMessage {
+                    client_message_id: None,
+                    from_account_id: acc_id,
+                    from_alias: None,
+                    to: if rec.name.trim().is_empty() {
+                        rec.email.clone()
+                    } else {
+                        format!("{} <{}>", rec.name.trim(), rec.email.trim())
+                    },
+                    cc: draft.cc.clone(),
+                    bcc: draft.bcc.clone(),
+                    reply_to: String::new(),
+                    subject: merged_subject,
+                    body: merged_plain,
+                    html: merged_html,
+                    attachments: draft.attachments.clone(),
+                    in_reply_to: String::new(),
+                    references: String::new(),
+                    draft_origin: None,
+                    outbox_origin: None,
+                    sign: false,
+                    encrypt: false,
+                    send_at,
+                    calendar: None,
+                };
+                w.send(MailRequest::Send {
+                    message: Box::new(out),
+                    sent_path: sent_path.clone(),
+                    request_id: Some(req_id),
+                });
+            }
+            self.status_line = format!("Queued individualized mass email to {count} recipients");
+            return;
+        }
+
         if self.demo {
             self.status_line = match draft.send_later {
                 Some(preset) => format!("Scheduled for {} (to {})", preset.label(), draft.to),
@@ -2080,9 +2192,30 @@ impl MailStore {
             dest_kind.label().to_ascii_lowercase()
         };
 
-        self.all_threads[idx].folder_kind = dest_kind;
+        let prev_visible_pos = self
+            .visible_threads
+            .iter()
+            .position(|t| t.id == tid);
+
+        self.all_threads[idx].folder_kind = dest_kind.clone();
         self.all_threads[idx].row.folder_id = dest_path.clone();
         self.all_threads[idx].folder_path = dest_path.clone();
+        // Spark/Superhuman "Done" behavior: archiving automatically marks the thread read.
+        if dest_kind == FolderKind::Archive && self.all_threads[idx].row.unread {
+            self.all_threads[idx].row.unread = false;
+            if !self.demo
+                && let Some(w) = self.workers.get(&acc_num)
+            {
+                let read_uids = thread_uids_in_folder(&self.workers, &self.all_threads[idx]);
+                for uid in read_uids {
+                    w.send(MailRequest::SetSeen {
+                        path: prev_path.clone(),
+                        uid,
+                        seen: true,
+                    });
+                }
+            }
+        }
 
         self.set_undo(
             label,
@@ -2098,7 +2231,18 @@ impl MailStore {
             },
         );
         self.recompute_views();
-        let next = self.visible_threads.first().map(|t| t.id.clone());
+        let next = if self.prefs.auto_advance {
+            prev_visible_pos
+                .and_then(|pos| {
+                    self.visible_threads
+                        .get(pos)
+                        .or_else(|| self.visible_threads.last())
+                })
+                .or_else(|| self.visible_threads.first())
+                .map(|t| t.id.clone())
+        } else {
+            self.visible_threads.first().map(|t| t.id.clone())
+        };
         self.select_thread(next);
     }
 
@@ -2108,6 +2252,106 @@ impl MailStore {
 
     pub fn trash_selected(&mut self) {
         self.move_selected_to(FolderKind::Trash, "Moved to Trash");
+    }
+
+    /// Spark-style Pin / Set Aside: pins or unpins the active thread at the top of the list.
+    pub fn toggle_pin_selected(&mut self) {
+        let Some(tid) = self.selected_thread_id.clone() else {
+            return;
+        };
+        let pinned = self.triage.toggle_pin(&tid);
+        self.save_triage();
+        self.recompute_views();
+        self.status_line = if pinned {
+            "Pinned thread to top".into()
+        } else {
+            "Unpinned thread".into()
+        };
+    }
+
+    pub fn is_pinned(&self, thread_id: &str) -> bool {
+        self.triage.is_pinned(thread_id)
+    }
+
+    /// Toggle VIP priority status for a sender address.
+    pub fn toggle_vip_sender(&mut self, sender_email: &str) {
+        let is_vip = self.triage.toggle_vip(sender_email);
+        self.save_triage();
+        self.list_version = self.list_version.wrapping_add(1);
+        self.status_line = if is_vip {
+            format!("Marked {sender_email} as VIP")
+        } else {
+            format!("Removed {sender_email} from VIP")
+        };
+    }
+
+    pub fn is_vip(&self, sender_email: &str) -> bool {
+        self.triage.is_vip(sender_email)
+    }
+
+    /// AI-staged review drafts waiting in `~/.config/megamail/agent-drafts.json`.
+    pub fn agent_drafts(&self) -> &[AgentDraft] {
+        &self.agent_drafts.drafts
+    }
+
+    /// Reusable quick reply snippets (`~/.config/megamail/snippets.json`).
+    pub fn snippets(&self) -> &[QuickSnippet] {
+        &self.snippets.snippets
+    }
+
+    /// Convert a staged [`AgentDraft`] into an editable [`ComposeDraft`] for the GUI Composer.
+    pub fn open_agent_draft(&mut self, id: &str) -> Option<ComposeDraft> {
+        let ad = self.agent_drafts.get(id)?.clone();
+        let account_id = self
+            .accounts
+            .iter()
+            .find(|a| {
+                a.email.eq_ignore_ascii_case(&ad.account)
+                    || a.label.eq_ignore_ascii_case(&ad.account)
+                    || a.id == ad.account
+            })
+            .or_else(|| self.accounts.first())
+            .map(|a| a.id.clone())
+            .unwrap_or_default();
+        let signature_id = ad.signature_id.clone().or_else(|| {
+            self.signatures
+                .default_for(&account_id)
+                .map(|s| s.id.clone())
+        });
+        let draft_id = format!("draft-{}", self.next_draft_id);
+        self.next_draft_id += 1;
+        Some(ComposeDraft {
+            id: draft_id,
+            account_id,
+            to: ad.to,
+            cc: ad.cc,
+            bcc: ad.bcc,
+            subject: ad.subject,
+            body: ad.body,
+            html_body: String::new(),
+            signature_id,
+            align: ad.align,
+            font: ad.font,
+            font_size_px: ad.font_size_px,
+            text_color_hex: ad.text_color_hex,
+            mass_recipients: ad.mass_recipients,
+            agent_draft_id: Some(ad.id),
+            archive_after_send: false,
+            attachments: ad.attachments,
+            in_reply_to: None,
+            send_later: None,
+            remind_if_no_reply: false,
+        })
+    }
+
+    pub fn discard_agent_draft(&mut self, id: &str) {
+        if self.agent_drafts.remove(id) {
+            if !cfg!(test) && !self.demo {
+                let _ = self.agent_drafts.save();
+                self.agent_drafts_mtime = AgentDraftStore::mtime_token();
+            }
+            self.status_line = "Removed agent review draft".into();
+        }
     }
 
     // --- Multi-Select & Mass Relabel / Bulk Triage Actions ---
@@ -2772,6 +3016,13 @@ impl MailStore {
                 body: String::new(),
                 html_body: String::new(),
                 signature_id: default_sig,
+                align: TextAlign::Left,
+                font: ComposeFont::Sans,
+                font_size_px: 15,
+                text_color_hex: None,
+                mass_recipients: Vec::new(),
+                agent_draft_id: None,
+                archive_after_send: false,
                 attachments: Vec::new(),
                 in_reply_to: None,
                 send_later: None,
@@ -2799,6 +3050,13 @@ impl MailStore {
                 body,
                 html_body: String::new(),
                 signature_id: default_sig,
+                align: TextAlign::Left,
+                font: ComposeFont::Sans,
+                font_size_px: 15,
+                text_color_hex: None,
+                mass_recipients: Vec::new(),
+                agent_draft_id: None,
+                archive_after_send: false,
                 attachments: Vec::new(),
                 in_reply_to: None,
                 send_later: None,
@@ -2843,17 +3101,30 @@ impl MailStore {
             subject,
             body: String::new(),
             html_body: String::new(),
+            align: TextAlign::Left,
+            font: ComposeFont::Sans,
+            font_size_px: 15,
+            text_color_hex: None,
             signature_id: default_sig,
             attachments: Vec::new(),
             in_reply_to,
             send_later: None,
             remind_if_no_reply: false,
+            mass_recipients: Vec::new(),
+            agent_draft_id: None,
+            archive_after_send: false,
         }
     }
 
     /// Optimistically inserts the outgoing reply into `active_detail` immediately
     /// and queues a 10-second Undo Send timer before committing to SMTP.
     pub fn send_draft(&mut self, draft: ComposeDraft) {
+        let should_archive = draft.archive_after_send;
+        if !draft.mass_recipients.is_empty() {
+            self.flush_pending_send_if_any();
+            self.commit_send_now(draft);
+            return;
+        }
         self.flush_pending_send_if_any();
         let msg_uid = self.next_local_uid;
         self.next_local_uid += 1;
@@ -3028,6 +3299,9 @@ impl MailStore {
         self.recompute_views();
         self.refresh_active_detail();
         self.status_line = status_msg;
+        if should_archive {
+            self.archive_selected();
+        }
     }
 
     pub fn undo_last(&mut self) {
@@ -3278,6 +3552,51 @@ impl MailStore {
         if let Some(item) = self.subscriptions.get_mut(idx) {
             item.selected = !item.selected;
         }
+    }
+
+    pub fn select_all_subscriptions(&mut self, select: bool) {
+        for item in &mut self.subscriptions {
+            if !item.unsubscribed {
+                item.selected = select;
+            }
+        }
+    }
+
+    /// Mass Unsubscribe 2.0: unsubscribe every checked newsletter AND archive/trash
+    /// all matching threads from those senders in a single sweep.
+    pub fn unsubscribe_and_cleanup_selected(&mut self, trash: bool) -> String {
+        let senders: Vec<String> = self
+            .subscriptions
+            .iter()
+            .filter(|i| i.selected && !i.unsubscribed)
+            .map(|i| normalize_email(&i.sender_email))
+            .collect();
+        let unsub_msg = self.unsubscribe_selected_subscriptions();
+        if senders.is_empty() {
+            return unsub_msg;
+        }
+        let sender_set: HashSet<String> = senders.into_iter().collect();
+        self.checked_threads.clear();
+        for t in &self.all_threads {
+            if sender_set.contains(&normalize_email(&t.row.sender_email))
+                && t.folder_kind != FolderKind::Trash
+                && (trash || t.folder_kind != FolderKind::Archive)
+            {
+                self.checked_threads.insert(t.row.id.clone());
+            }
+        }
+        let cleaned = self.checked_threads.len();
+        if cleaned > 0 {
+            if trash {
+                self.bulk_trash_checked();
+            } else {
+                self.bulk_archive_checked();
+            }
+        }
+        let verb = if trash { "trashed" } else { "archived" };
+        let summary = format!("{unsub_msg} · {verb} {cleaned} threads");
+        self.status_line = summary.clone();
+        summary
     }
 
     pub fn unsubscribe_single_subscription(&mut self, idx: usize) -> String {

@@ -20,8 +20,9 @@ use gpui_kit::{
 };
 
 use crate::store::{
-    ComposeDraft, EmailSignature, MailStore, SendLaterPreset, SignatureStyle, compose_body_to_html,
-    compose_body_to_plain,
+    ComposeDraft, ComposeFont, EmailSignature, MailStore, RichComposeOptions, SendLaterPreset,
+    SignatureStyle, TextAlign, apply_merge_vars, compose_body_to_plain, compose_rich_to_html,
+    parse_mass_recipients,
 };
 use crate::ui::atoms::{
     action_btn, container_card, hairline_h, hairline_v, kit_btn, pill_tag, row_bond, row_peer,
@@ -34,8 +35,8 @@ use crate::ui::tokens::{
     TYPE_BODY_S, TYPE_DETAIL, TYPE_TITLE_M, TYPE_TITLE_S, WEIGHT_BOLD, WEIGHT_MEDIUM,
     parse_css_color,
 };
+use crate::views::blitz_pane::render_static_preview_tiles;
 use crate::views::format_bytes;
-use crate::views::rich_html::RichDoc;
 
 /// Events emitted by [`ComposerView`] to [`WorkspaceView`].
 #[derive(Clone, Debug)]
@@ -53,19 +54,53 @@ const SIG_ACCENT_HEXES: [&str; 6] = [
     "#18181B", // Obsidian Ink
 ];
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ComposerViewMode {
+    #[default]
+    Write,
+    SplitLive,
+    Preview,
+}
+
+impl ComposerViewMode {
+    fn index(self) -> usize {
+        match self {
+            Self::Write => 0,
+            Self::SplitLive => 1,
+            Self::Preview => 2,
+        }
+    }
+
+    fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => Self::SplitLive,
+            2 => Self::Preview,
+            _ => Self::Write,
+        }
+    }
+}
+
 pub struct ComposerView {
     focus_handle: FocusHandle,
     store: Entity<MailStore>,
     draft_id: String,
     account_id: String,
     in_reply_to: Option<String>,
+    agent_draft_id: Option<String>,
+    agent_note: Option<String>,
     to_input: Entity<InputState>,
     cc_input: Entity<InputState>,
     bcc_input: Entity<InputState>,
     subject_input: Entity<InputState>,
     body_input: Entity<TextareaState>,
+    mass_mode: bool,
+    mass_recipients_input: Entity<TextareaState>,
     show_cc_bcc: bool,
-    preview_mode: bool,
+    view_mode: ComposerViewMode,
+    align: TextAlign,
+    font: ComposeFont,
+    font_size_px: u16,
+    text_color_hex: Option<String>,
     attachments: Vec<String>,
     signature_id: Option<String>,
     show_sig_studio: bool,
@@ -139,6 +174,34 @@ impl ComposerView {
             .cloned()
             .unwrap_or_default();
 
+        let mass_mode = !draft.mass_recipients.is_empty();
+        let mass_seed: String = draft
+            .mass_recipients
+            .iter()
+            .map(|r| {
+                if r.name.trim().is_empty() {
+                    r.email.clone()
+                } else {
+                    format!("{}, {}", r.email, r.name)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mass_recipients_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("One recipient per line: alice@domain.com, Alice  (or Alice <alice@domain.com>)")
+                .default_value(mass_seed)
+        });
+        let agent_note = draft.agent_draft_id.as_deref().and_then(|aid| {
+            store
+                .read(cx)
+                .agent_drafts()
+                .iter()
+                .find(|d| d.id == aid)
+                .map(|d| d.note.clone())
+                .filter(|n| !n.trim().is_empty())
+        });
+
         let sig_name_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Signature preset name")
@@ -184,13 +247,25 @@ impl ComposerView {
             draft_id: draft.id,
             account_id: draft.account_id,
             in_reply_to: draft.in_reply_to,
+            agent_draft_id: draft.agent_draft_id,
+            agent_note,
             to_input,
             cc_input,
             bcc_input,
             subject_input,
             body_input,
+            mass_mode,
+            mass_recipients_input,
             show_cc_bcc,
-            preview_mode: false,
+            view_mode: if mass_mode {
+                ComposerViewMode::SplitLive
+            } else {
+                ComposerViewMode::Write
+            },
+            align: draft.align,
+            font: draft.font,
+            font_size_px: draft.font_size_px.clamp(12, 22),
+            text_color_hex: draft.text_color_hex,
             attachments: draft.attachments,
             signature_id: draft.signature_id,
             show_sig_studio: false,
@@ -307,11 +382,30 @@ impl ComposerView {
         .detach();
     }
 
-    fn build_draft(&self, cx: &Context<Self>) -> ComposeDraft {
+    fn rich_options(&self) -> RichComposeOptions {
+        RichComposeOptions {
+            align: self.align,
+            font: self.font,
+            font_size_px: self.font_size_px,
+            text_color_hex: self.text_color_hex.clone(),
+        }
+    }
+
+    fn build_draft(&self, archive_after_send: bool, cx: &Context<Self>) -> ComposeDraft {
         let raw_body = self.body_input.read(cx).value().to_string();
         let active_sig = self.active_signature(cx);
-        let plain = compose_body_to_plain(&raw_body, active_sig.as_ref());
-        let html = compose_body_to_html(&raw_body, active_sig.as_ref());
+        let opts = self.rich_options();
+        let mass_recipients = if self.mass_mode {
+            parse_mass_recipients(&self.mass_recipients_input.read(cx).value().to_string())
+        } else {
+            Vec::new()
+        };
+        let plain = if mass_recipients.is_empty() {
+            compose_body_to_plain(&raw_body, active_sig.as_ref())
+        } else {
+            raw_body.clone()
+        };
+        let html = compose_rich_to_html(&raw_body, &opts, active_sig.as_ref());
 
         ComposeDraft {
             id: self.draft_id.clone(),
@@ -323,6 +417,13 @@ impl ComposerView {
             body: plain,
             html_body: html,
             signature_id: self.signature_id.clone(),
+            align: self.align,
+            font: self.font,
+            font_size_px: self.font_size_px,
+            text_color_hex: self.text_color_hex.clone(),
+            mass_recipients,
+            agent_draft_id: self.agent_draft_id.clone(),
+            archive_after_send,
             attachments: self.attachments.clone(),
             in_reply_to: self.in_reply_to.clone(),
             send_later: self.send_later,
@@ -330,9 +431,17 @@ impl ComposerView {
         }
     }
 
-    fn submit(&mut self, cx: &mut Context<Self>) {
-        let draft = self.build_draft(cx);
-        if draft.to.trim().is_empty() {
+    fn submit(&mut self, archive_after_send: bool, cx: &mut Context<Self>) {
+        let draft = self.build_draft(archive_after_send, cx);
+        if self.mass_mode {
+            if draft.mass_recipients.is_empty() {
+                self.error_message = Some(
+                    "Paste at least one valid email recipient (one per line: email, Name).".into(),
+                );
+                cx.notify();
+                return;
+            }
+        } else if draft.to.trim().is_empty() {
             self.error_message = Some("Add at least one recipient in To.".into());
             cx.notify();
             return;
@@ -352,7 +461,7 @@ impl ComposerView {
         } else if ev.keystroke.key == "enter"
             && (ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform)
         {
-            self.submit(cx);
+            self.submit(ev.keystroke.modifiers.shift, cx);
         }
     }
 }
@@ -552,6 +661,7 @@ impl Render for ComposerView {
         let prefs = store.prefs().clone();
         let accounts = store.accounts().to_vec();
         let signatures = store.signatures().to_vec();
+        let snippets = store.snippets().to_vec();
         let _ = store;
 
         let tokens = S2Tokens::from_prefs(window, &prefs);
@@ -559,8 +669,19 @@ impl Render for ComposerView {
         let active_sig = self.active_signature(cx);
 
         let vp = window.viewport_size();
-        let dialog_w = (f32::from(vp.width) - 48.0).clamp(560.0, 820.0);
-        let dialog_h = (f32::from(vp.height) - 48.0).clamp(480.0, 760.0);
+        let max_w = if self.view_mode == ComposerViewMode::SplitLive {
+            1160.0
+        } else {
+            860.0
+        };
+        let dialog_w = (f32::from(vp.width) - 40.0).clamp(600.0, max_w);
+        let dialog_h = (f32::from(vp.height) - 40.0).clamp(500.0, 820.0);
+
+        let parsed_mass = if self.mass_mode {
+            parse_mass_recipients(&self.mass_recipients_input.read(cx).value().to_string())
+        } else {
+            Vec::new()
+        };
 
         let active_account_label = accounts
             .iter()
@@ -575,12 +696,23 @@ impl Render for ComposerView {
             .or_else(|| accounts.first().map(|a| a.email.clone()))
             .unwrap_or_else(|| "Default Account".into());
 
-        let send_label = match self.send_later {
-            Some(preset) => format!("Schedule · {}", preset.label()),
-            None => "Send".to_owned(),
+        let send_label = if self.mass_mode {
+            match self.send_later {
+                Some(preset) => format!("Schedule {} · {}", parsed_mass.len(), preset.label()),
+                None => format!("Send to {}", parsed_mass.len()),
+            }
+        } else {
+            match self.send_later {
+                Some(preset) => format!("Schedule · {}", preset.label()),
+                None => "Send".to_owned(),
+            }
         };
 
-        let title = if self.in_reply_to.is_some() {
+        let title = if self.agent_draft_id.is_some() {
+            "Agent Draft Review"
+        } else if self.mass_mode {
+            "Mass Campaign"
+        } else if self.in_reply_to.is_some() {
             "Reply"
         } else {
             "New Message"
@@ -612,6 +744,14 @@ impl Render for ComposerView {
                     })
                     .child({
                         let e = entity.clone();
+                        kit_btn("fmt-under", ButtonTone::Quiet, None, Some("U"), Some("Underline (__text__)"))
+                            .xsmall()
+                            .on_click(move |_, window, cx| {
+                                e.update(cx, |this, cx| this.append_snippet("__underlined__", window, cx));
+                            })
+                    })
+                    .child({
+                        let e = entity.clone();
                         kit_btn("fmt-h2", ButtonTone::Quiet, None, Some("H"), Some("Heading (## )"))
                             .xsmall()
                             .on_click(move |_, window, cx| {
@@ -627,13 +767,95 @@ impl Render for ComposerView {
                             })
                     })
                     .child(hairline_v(&tokens))
+                    // Writing alignment cluster (Left | Center | Right | Justify)
+                    .children(TextAlign::ALL.into_iter().map(|al| {
+                        let e = entity.clone();
+                        let active = self.align == al;
+                        kit_btn(
+                            ("fmt-align", al as usize),
+                            if active {
+                                ButtonTone::Secondary
+                            } else {
+                                ButtonTone::Quiet
+                            },
+                            None,
+                            Some(al.short()),
+                            Some(&format!("Align {}", al.label())),
+                        )
+                        .xsmall()
+                        .on_click(move |_, _, cx| {
+                            e.update(cx, |this, cx| {
+                                this.align = al;
+                                this.preview_rev = this.preview_rev.wrapping_add(1);
+                                cx.notify();
+                            });
+                        })
+                    }))
+                    .child(hairline_v(&tokens))
+                    // Typography & blocks cluster
+                    .child({
+                        let e = entity.clone();
+                        let next_font = match self.font {
+                            ComposeFont::Sans => ComposeFont::Serif,
+                            ComposeFont::Serif => ComposeFont::Mono,
+                            ComposeFont::Mono => ComposeFont::Sans,
+                        };
+                        kit_btn(
+                            "fmt-font",
+                            ButtonTone::Quiet,
+                            None,
+                            Some(self.font.label()),
+                            Some("Cycle font (Sans / Serif / Mono)"),
+                        )
+                        .xsmall()
+                        .on_click(move |_, _, cx| {
+                            e.update(cx, |this, cx| {
+                                this.font = next_font;
+                                this.preview_rev = this.preview_rev.wrapping_add(1);
+                                cx.notify();
+                            });
+                        })
+                    })
+                    .child({
+                        let e = entity.clone();
+                        let next_sz = match self.font_size_px {
+                            ..=13 => 15,
+                            14..=15 => 17,
+                            _ => 13,
+                        };
+                        let sz_label = format!("{}px", self.font_size_px);
+                        kit_btn(
+                            "fmt-size",
+                            ButtonTone::Quiet,
+                            None,
+                            Some(&sz_label),
+                            Some("Cycle font size (13 / 15 / 17px)"),
+                        )
+                        .xsmall()
+                        .on_click(move |_, _, cx| {
+                            e.update(cx, |this, cx| {
+                                this.font_size_px = next_sz;
+                                this.preview_rev = this.preview_rev.wrapping_add(1);
+                                cx.notify();
+                            });
+                        })
+                    })
+                    .child(hairline_v(&tokens))
                     // Structure cluster
                     .child({
                         let e = entity.clone();
-                        kit_btn("fmt-list", ButtonTone::Quiet, None, Some("• List"), Some("Bulleted list"))
+                        kit_btn("fmt-list", ButtonTone::Quiet, None, Some("•"), Some("Bulleted list"))
                             .xsmall()
                             .on_click(move |_, window, cx| {
                                 e.update(cx, |this, cx| this.append_snippet("\n- ", window, cx));
+                            })
+                    })
+                    .child({
+                        let e = entity.clone();
+                        kit_btn("fmt-numlist", ButtonTone::Quiet, None, Some("1."), Some("Numbered list"))
+                            .xsmall()
+                            .on_click(move |_, window, cx| {
+                                e.update(cx, |this, cx| this.append_snippet("\n1. ", window, cx));
                             })
                     })
                     .child({
@@ -642,6 +864,47 @@ impl Render for ComposerView {
                             .xsmall()
                             .on_click(move |_, window, cx| {
                                 e.update(cx, |this, cx| this.append_snippet("\n> ", window, cx));
+                            })
+                    })
+                    .child({
+                        let e = entity.clone();
+                        kit_btn("fmt-cta", ButtonTone::Quiet, None, Some("CTA"), Some("Insert styled CTA button"))
+                            .xsmall()
+                            .on_click(move |_, window, cx| {
+                                e.update(cx, |this, cx| {
+                                    this.append_snippet("\n[btn: View Details](https://example.com)\n", window, cx);
+                                });
+                            })
+                    })
+                    .child({
+                        let snips = snippets.clone();
+                        let e_sn = entity.clone();
+                        kit_btn("fmt-snippets", ButtonTone::Quiet, None, Some("Templates"), Some("Insert reusable snippet"))
+                            .xsmall()
+                            .dropdown_caret(true)
+                            .dropdown_menu(move |mut menu, _window, _cx| {
+                                for sn in &snips {
+                                    let body = sn.body.clone();
+                                    let subj = sn.subject.clone();
+                                    let e_p = e_sn.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(sn.name.clone()).on_click(
+                                            move |_, window, cx| {
+                                                let body = body.clone();
+                                                let subj = subj.clone();
+                                                e_p.update(cx, |this, cx| {
+                                                    if this.subject_input.read(cx).value().trim().is_empty() {
+                                                        this.subject_input.update(cx, |i, cx| {
+                                                            i.set_value(subj, window, cx);
+                                                        });
+                                                    }
+                                                    this.append_snippet(&body, window, cx);
+                                                });
+                                            },
+                                        ),
+                                    );
+                                }
+                                menu
                             })
                     })
                     .child({
@@ -743,15 +1006,19 @@ impl Render for ComposerView {
                         TabBar::new("composer-mode-tabs")
                             .segmented()
                             .xsmall()
-                            .selected_index(usize::from(self.preview_mode))
+                            .selected_index(self.view_mode.index())
                             .on_click(move |&idx, _, cx| {
                                 e.update(cx, |this, cx| {
-                                    this.preview_mode = idx == 1;
+                                    this.view_mode = ComposerViewMode::from_index(idx);
                                     this.preview_rev = this.preview_rev.wrapping_add(1);
                                     cx.notify();
                                 });
                             })
-                            .children([Tab::new().label("Write"), Tab::new().label("Preview")])
+                            .children([
+                                Tab::new().label("Write"),
+                                Tab::new().label("Split"),
+                                Tab::new().label("Preview"),
+                            ])
                     }),
             );
 
@@ -1119,11 +1386,27 @@ impl Render for ComposerView {
             Some(strip)
         };
 
-        // Main editor body OR live HTML preview
-        let editor_area = if self.preview_mode {
+        // Main editor body: Write | Split Live (Side-by-side Blitz HTML) | Full Blitz Preview
+        let build_blitz_preview = |preview_w: f32| {
             let raw_body = self.body_input.read(cx).value().to_string();
-            let preview_html = compose_body_to_html(&raw_body, active_sig.as_ref());
-            let rich = RichDoc::from_html(&preview_html, true);
+            let merged_body = if let Some(first) = parsed_mass.first() {
+                apply_merge_vars(&raw_body, first)
+            } else {
+                raw_body
+            };
+            let preview_html = compose_rich_to_html(
+                &merged_body,
+                &self.rich_options(),
+                active_sig.as_ref(),
+            );
+            let theme = tokens.blitz_theme();
+            let tiles = render_static_preview_tiles(
+                &preview_html,
+                preview_w,
+                window.scale_factor(),
+                false,
+                theme,
+            );
             div()
                 .id("composer-preview-scroll")
                 .flex_1()
@@ -1131,29 +1414,85 @@ impl Render for ComposerView {
                 .w_full()
                 .overflow_y_scroll()
                 .p(px(SP_12))
-                .child(rich.render(&tokens, self.preview_rev))
-        } else {
-            let sig_card = active_sig
-                .as_ref()
-                .map(|sig| render_signature_preview(&tokens, sig, entity.clone()));
-            div()
-                .id("composer-write-scroll")
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .overflow_y_scroll()
-                .px(px(tokens.pad_x() + 4.0))
-                .py(px(SP_8))
-                .flex()
-                .flex_col()
-                .gap(px(SP_8))
                 .child(
-                    Textarea::new(&self.body_input)
-                        .appearance(false)
-                        .bordered(false)
-                        .h(px(230.0)),
+                    div()
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .rounded(px(RADIUS_MD))
+                        .border_1()
+                        .border_color(tokens.border)
+                        .overflow_hidden()
+                        .children(tiles.into_iter().map(|tile| {
+                            gpui_kit::img(tile.image)
+                                .w(px(tile.css_w))
+                                .h(px(tile.css_h))
+                        })),
                 )
-                .when_some(sig_card, |el, card| el.child(card))
+        };
+
+        let editor_area = match self.view_mode {
+            ComposerViewMode::Preview => build_blitz_preview((dialog_w - 48.0).clamp(360.0, 820.0)),
+            ComposerViewMode::SplitLive => {
+                let half_w = ((dialog_w - 64.0) * 0.5).clamp(280.0, 560.0);
+                div()
+                    .id("composer-split-live")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .child(
+                        div()
+                            .id("composer-write-half")
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .overflow_y_scroll()
+                            .px(px(tokens.pad_x() + 4.0))
+                            .py(px(SP_8))
+                            .border_r_1()
+                            .border_color(tokens.border)
+                            .child(
+                                Textarea::new(&self.body_input)
+                                    .appearance(false)
+                                    .bordered(false)
+                                    .h(px(300.0)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .child(build_blitz_preview(half_w)),
+                    )
+            }
+            ComposerViewMode::Write => {
+                let sig_card = active_sig
+                    .as_ref()
+                    .map(|sig| render_signature_preview(&tokens, sig, entity.clone()));
+                div()
+                    .id("composer-write-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scroll()
+                    .px(px(tokens.pad_x() + 4.0))
+                    .py(px(SP_8))
+                    .flex()
+                    .flex_col()
+                    .gap(px(SP_8))
+                    .child(
+                        Textarea::new(&self.body_input)
+                            .appearance(false)
+                            .bordered(false)
+                            .h(px(230.0)),
+                    )
+                    .when_some(sig_card, |el, card| el.child(card))
+            }
         };
 
         div()
@@ -1256,6 +1595,28 @@ impl Render for ComposerView {
                                     })
                                     .child({
                                         let e = entity.clone();
+                                        let mass = self.mass_mode;
+                                        action_btn(
+                                            "composer-mass-toggle",
+                                            &tokens,
+                                            ButtonTone::Secondary,
+                                            None,
+                                            Some(if mass { "Mass Send ✓" } else { "Mass Send" }),
+                                            Some("Individualized 1:1 mail-merge with {{first_name}}"),
+                                            mass,
+                                            move |_, cx| {
+                                                e.update(cx, |this, cx| {
+                                                    this.mass_mode = !this.mass_mode;
+                                                    if this.mass_mode {
+                                                        this.view_mode = ComposerViewMode::SplitLive;
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            },
+                                        )
+                                    })
+                                    .child({
+                                        let e = entity.clone();
                                         kit_btn(
                                             "composer-close",
                                             ButtonTone::Quiet,
@@ -1271,9 +1632,110 @@ impl Render for ComposerView {
                             ),
                     )
                     .child(hairline_h(&tokens))
-                    // Compact recipient & subject fields
-                    .child(field_row(&tokens, "To", &self.to_input))
-                    .child(hairline_h(&tokens))
+                    // Optional Agent Draft Review context banner
+                    .when_some(self.agent_note.clone(), |el, note| {
+                        let e_disc = entity.clone();
+                        let aid = self.agent_draft_id.clone();
+                        el.child(
+                            div()
+                                .w_full()
+                                .px(px(SP_12))
+                                .py(px(SP_6))
+                                .bg(tokens.accent_soft)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(SP_8))
+                                .child(
+                                    row_peer(&tokens)
+                                        .child(icons::icon(icons::sparkles(), 14.0, tokens.accent))
+                                        .child(
+                                            div()
+                                                .text_size(px(tokens.text(TYPE_DETAIL)))
+                                                .text_color(tokens.text_primary)
+                                                .child(format!("Agent Draft: {note}")),
+                                        ),
+                                )
+                                .when_some(aid, |r, id| {
+                                    r.child(
+                                        kit_btn(
+                                            "discard-agent-draft",
+                                            ButtonTone::Quiet,
+                                            None,
+                                            Some("Delete Draft"),
+                                            None,
+                                        )
+                                        .xsmall()
+                                        .on_click(move |_, _, cx| {
+                                            let id = id.clone();
+                                            e_disc.update(cx, |this, cx| {
+                                                this.store.update(cx, |s, cx| {
+                                                    s.discard_agent_draft(&id);
+                                                    cx.notify();
+                                                });
+                                                cx.emit(ComposerEvent::Discard);
+                                            });
+                                        }),
+                                    )
+                                }),
+                        )
+                        .child(hairline_h(&tokens))
+                    })
+                    // Compact recipient OR Mass Mail-Merge recipients box
+                    .when(!self.mass_mode, |el| {
+                        el.child(field_row(&tokens, "To", &self.to_input))
+                            .child(hairline_h(&tokens))
+                    })
+                    .when(self.mass_mode, |el| {
+                        let e_var = entity.clone();
+                        el.child(
+                            div()
+                                .w_full()
+                                .px(px(SP_12))
+                                .py(px(SP_6))
+                                .bg(tokens.surface(SurfaceLayer::Layer1))
+                                .flex()
+                                .flex_col()
+                                .gap(px(SP_4))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_size(px(tokens.text(TYPE_DETAIL)))
+                                                .font_weight(WEIGHT_MEDIUM)
+                                                .text_color(tokens.text_secondary)
+                                                .child(format!(
+                                                    "Mass Recipients ({} parsed · individualized private 1:1 emails)",
+                                                    parsed_mass.len()
+                                                )),
+                                        )
+                                        .child(
+                                            kit_btn(
+                                                "insert-merge-name",
+                                                ButtonTone::Secondary,
+                                                None,
+                                                Some("+ {{first_name}}"),
+                                                Some("Insert recipient first-name merge variable"),
+                                            )
+                                            .xsmall()
+                                            .on_click(move |_, window, cx| {
+                                                e_var.update(cx, |this, cx| {
+                                                    this.append_snippet("{{first_name}}", window, cx);
+                                                });
+                                            }),
+                                        ),
+                                )
+                                .child(
+                                    Textarea::new(&self.mass_recipients_input)
+                                        .h(px(68.0)),
+                                ),
+                        )
+                        .child(hairline_h(&tokens))
+                    })
                     .when(self.show_cc_bcc, |el| {
                         el.child(field_row(&tokens, "Cc", &self.cc_input))
                             .child(hairline_h(&tokens))
@@ -1393,9 +1855,24 @@ impl Render for ComposerView {
                                             Some("Ctrl+Enter"),
                                             false,
                                             move |_, cx| {
-                                                e.update(cx, |this, cx| this.submit(cx));
+                                                e.update(cx, |this, cx| this.submit(false, cx));
                                             },
                                         )
+                                    })
+                                    .when(!self.mass_mode && self.in_reply_to.is_some(), |row| {
+                                        let e = entity.clone();
+                                        row.child(action_btn(
+                                            "composer-send-archive",
+                                            &tokens,
+                                            ButtonTone::Secondary,
+                                            Some(icons::archive()),
+                                            Some("Send & Archive"),
+                                            Some("Ctrl+Shift+Enter"),
+                                            false,
+                                            move |_, cx| {
+                                                e.update(cx, |this, cx| this.submit(true, cx));
+                                            },
+                                        ))
                                     })
                                     .child({
                                         let e = entity.clone();

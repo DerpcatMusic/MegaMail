@@ -196,12 +196,16 @@ impl ThreadListView {
                         let row = threads.get(*thread_idx)?;
                         let selected = selected_id == Some(row.id.as_str());
                         let checked = store.is_checked(&row.id);
+                        let pinned = store.is_pinned(&row.id);
+                        let is_vip = store.is_vip(&row.sender_email);
                         Some(
                             render_thread_row(
                                 *thread_idx,
                                 row,
                                 selected,
                                 checked,
+                                pinned,
+                                is_vip,
                                 any_checked,
                                 is_screener,
                                 &move_targets,
@@ -224,6 +228,8 @@ fn render_thread_row(
     row: &ThreadRow,
     selected: bool,
     checked: bool,
+    pinned: bool,
+    is_vip: bool,
     any_checked: bool,
     is_screener: bool,
     move_targets: &[FolderKind],
@@ -432,6 +438,8 @@ fn render_thread_row(
     let move_targets_ctx = move_targets.to_vec();
     let starred_ctx = row.starred;
     let unread_ctx = row.unread;
+    let pinned_ctx = pinned;
+    let vip_ctx = is_vip;
 
     let snippet_tail = if row.snippet.trim().is_empty() {
         String::new()
@@ -580,6 +588,22 @@ fn render_thread_row(
                                     };
                                     el.child(pill_tag(tokens, bg, fg, lbl))
                                 })
+                                .when(pinned, |el| {
+                                    el.child(pill_tag(
+                                        tokens,
+                                        tokens.accent_soft,
+                                        tokens.accent,
+                                        "Pinned",
+                                    ))
+                                })
+                                .when(is_vip, |el| {
+                                    el.child(pill_tag(
+                                        tokens,
+                                        tokens.notice_soft,
+                                        tokens.notice,
+                                        "VIP",
+                                    ))
+                                })
                                 .when(row.starred, |el| {
                                     el.child(icons::icon(icons::star_filled(), 12.0, tokens.notice))
                                 })
@@ -674,6 +698,10 @@ fn render_thread_row(
             let tid_arch = tid_ctx.clone();
             let sh_star = store_ctx.clone();
             let tid_star = tid_ctx.clone();
+            let sh_pin = store_ctx.clone();
+            let tid_pin = tid_ctx.clone();
+            let sh_vip = store_ctx.clone();
+            let email_vip = sender_email_ctx.clone();
             let sh_read = store_ctx.clone();
             let tid_read = tid_ctx.clone();
             let sh_snooze = store_ctx.clone();
@@ -763,6 +791,35 @@ fn render_thread_row(
                         sh_star.update(cx, |s, cx| {
                             s.select_thread(Some(tid_star.clone()));
                             s.toggle_star_selected();
+                            cx.notify();
+                        });
+                    }),
+                )
+                .item(
+                    PopupMenuItem::new(if pinned_ctx {
+                        "Unpin Thread (P)"
+                    } else {
+                        "Pin to Top (P)"
+                    })
+                    .icon(icons::sparkles())
+                    .on_click(move |_, _, cx| {
+                        sh_pin.update(cx, |s, cx| {
+                            s.select_thread(Some(tid_pin.clone()));
+                            s.toggle_pin_selected();
+                            cx.notify();
+                        });
+                    }),
+                )
+                .item(
+                    PopupMenuItem::new(if vip_ctx {
+                        "Remove VIP Sender"
+                    } else {
+                        "Mark Sender as VIP"
+                    })
+                    .icon(icons::star())
+                    .on_click(move |_, _, cx| {
+                        sh_vip.update(cx, |s, cx| {
+                            s.toggle_vip_sender(&email_vip);
                             cx.notify();
                         });
                     }),

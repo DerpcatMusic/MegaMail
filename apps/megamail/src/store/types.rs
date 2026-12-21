@@ -433,6 +433,13 @@ pub struct ComposeDraft {
     pub body: String,
     pub html_body: String,
     pub signature_id: Option<String>,
+    pub align: crate::store::signatures::TextAlign,
+    pub font: crate::store::signatures::ComposeFont,
+    pub font_size_px: u16,
+    pub text_color_hex: Option<String>,
+    pub mass_recipients: Vec<crate::store::signatures::MassRecipient>,
+    pub agent_draft_id: Option<String>,
+    pub archive_after_send: bool,
     pub attachments: Vec<String>,
     pub in_reply_to: Option<String>,
     pub send_later: Option<SendLaterPreset>,
@@ -474,6 +481,7 @@ pub struct UserPrefs {
     pub reduced_motion: bool,
     pub auto_load_images: bool,
     pub show_sender_panel: bool,
+    pub auto_advance: bool,
 }
 
 impl Default for UserPrefs {
@@ -489,6 +497,7 @@ impl Default for UserPrefs {
             reduced_motion: false,
             auto_load_images: true,
             show_sender_panel: false,
+            auto_advance: true,
         }
     }
 }

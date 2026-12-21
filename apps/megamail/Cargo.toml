@@ -18,8 +18,15 @@ tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 html2text = { version = "0.17", features = ["css"] }
-css-inline = { version = "0.21.2", default-features = false }
-html5ever = "0.39"
-markup5ever_rcdom = "0.39.0"
+blitz-dom = { version = "0.3.0-beta.8", default-features = false, features = ["default", "svg"] }
+blitz-html = "0.3.0-beta.8"
+blitz-paint = "0.3.0-beta.8"
+blitz-traits = "0.3.0-beta.8"
+anyrender = "0.16"
+anyrender_vello_cpu = "0.20"
+peniko = "0.6"
+kurbo = "0.13"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+smallvec = "1"
 ureq = { version = "2", default-features = false, features = ["tls"] }
 dirs = "5"

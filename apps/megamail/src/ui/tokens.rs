@@ -730,3 +730,147 @@ pub fn parse_css_color(raw: &str) -> Option<Hsla> {
     };
     Some(hex(named))
 }
+
+/// Theme colors passed from `S2Tokens` into the Blitz HTML/CSS renderer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BlitzThemeColors {
+    pub dark_ui: bool,
+    pub canvas: [u8; 3],
+    pub surface_elevated: [u8; 3],
+    pub fg: [u8; 3],
+    pub fg_muted: [u8; 3],
+    pub link: [u8; 3],
+    pub border: [u8; 3],
+}
+
+impl S2Tokens {
+    pub fn blitz_theme(&self) -> BlitzThemeColors {
+        BlitzThemeColors {
+            dark_ui: self.mode == ThemeMode::Dark,
+            canvas: hsla_to_rgb8(self.surface(SurfaceLayer::Layer2)),
+            surface_elevated: hsla_to_rgb8(self.surface(SurfaceLayer::Elevated)),
+            fg: hsla_to_rgb8(self.text_primary),
+            fg_muted: hsla_to_rgb8(self.text_secondary),
+            link: hsla_to_rgb8(self.accent),
+            border: hsla_to_rgb8(self.border),
+        }
+    }
+}
+
+pub fn hsla_to_rgb8(c: Hsla) -> [u8; 3] {
+    let rgba = c.to_rgb();
+    [
+        (rgba.r.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (rgba.g.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (rgba.b.clamp(0.0, 1.0) * 255.0).round() as u8,
+    ]
+}
+
+pub fn rgb8_to_hex(c: [u8; 3]) -> String {
+    format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2])
+}
+
+pub fn blend_rgb8(fg: [u8; 3], alpha: f32, bg: [u8; 3]) -> [u8; 3] {
+    let a = alpha.clamp(0.0, 1.0);
+    [
+        (fg[0] as f32 * a + bg[0] as f32 * (1.0 - a)).round() as u8,
+        (fg[1] as f32 * a + bg[1] as f32 * (1.0 - a)).round() as u8,
+        (fg[2] as f32 * a + bg[2] as f32 * (1.0 - a)).round() as u8,
+    ]
+}
+
+pub fn rgb8_luminance(c: [u8; 3]) -> f32 {
+    let lin = |v: u8| {
+        let s = v as f32 / 255.0;
+        if s <= 0.03928 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2])
+}
+
+pub fn rgb8_contrast(a: [u8; 3], b: [u8; 3]) -> f32 {
+    let la = rgb8_luminance(a);
+    let lb = rgb8_luminance(b);
+    let (hi, lo) = if la > lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+pub fn adapt_light_surface_to_dark(c: [u8; 3], theme: BlitzThemeColors) -> [u8; 3] {
+    let (h, s, l) = rgb8_to_hsl(c);
+    if s < 0.16 {
+        let t = ((1.0 - l) / 0.45).clamp(0.0, 1.0);
+        let a = theme.canvas;
+        let b = theme.surface_elevated;
+        let f = (t * 0.85 + 0.15).clamp(0.0, 1.0);
+        [
+            (a[0] as f32 + (b[0] as f32 - a[0] as f32) * f).round() as u8,
+            (a[1] as f32 + (b[1] as f32 - a[1] as f32) * f).round() as u8,
+            (a[2] as f32 + (b[2] as f32 - a[2] as f32) * f).round() as u8,
+        ]
+    } else {
+        hsl_to_rgb8(h, (s * 0.65).clamp(0.18, 0.55), 0.18 + (1.0 - l) * 0.10)
+    }
+}
+
+pub fn adapt_accent_ink_for_dark(c: [u8; 3], theme: BlitzThemeColors) -> [u8; 3] {
+    let (h, s, l) = rgb8_to_hsl(c);
+    if s > 0.35 {
+        hsl_to_rgb8(h, s.min(0.85), 0.72)
+    } else if l > 0.35 {
+        theme.fg_muted
+    } else {
+        theme.fg
+    }
+}
+
+fn rgb8_to_hsl(c: [u8; 3]) -> (f32, f32, f32) {
+    let r = c[0] as f32 / 255.0;
+    let g = c[1] as f32 / 255.0;
+    let b = c[2] as f32 / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = (max + min) * 0.5;
+    if (max - min).abs() < 1e-6 {
+        return (0.0, 0.0, l);
+    }
+    let d = max - min;
+    let s = if l > 0.5 { d / (2.0 - max - min) } else { d / (max + min) };
+    let h = if (max - r).abs() < 1e-6 {
+        ((g - b) / d + if g < b { 6.0 } else { 0.0 }) / 6.0
+    } else if (max - g).abs() < 1e-6 {
+        ((b - r) / d + 2.0) / 6.0
+    } else {
+        ((r - g) / d + 4.0) / 6.0
+    };
+    (h, s, l)
+}
+
+fn hsl_to_rgb8(h: f32, s: f32, l: f32) -> [u8; 3] {
+    if s <= 1e-6 {
+        let v = (l.clamp(0.0, 1.0) * 255.0).round() as u8;
+        return [v, v, v];
+    }
+    let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s };
+    let p = 2.0 * l - q;
+    let ch = |mut t: f32| {
+        if t < 0.0 { t += 1.0; }
+        if t > 1.0 { t -= 1.0; }
+        if t < 1.0 / 6.0 {
+            p + (q - p) * 6.0 * t
+        } else if t < 0.5 {
+            q
+        } else if t < 2.0 / 3.0 {
+            p + (q - p) * (2.0 / 3.0 - t) * 6.0
+        } else {
+            p
+        }
+    };
+    [
+        (ch(h + 1.0 / 3.0).clamp(0.0, 1.0) * 255.0).round() as u8,
+        (ch(h).clamp(0.0, 1.0) * 255.0).round() as u8,
+        (ch(h - 1.0 / 3.0).clamp(0.0, 1.0) * 255.0).round() as u8,
+    ]
+}
