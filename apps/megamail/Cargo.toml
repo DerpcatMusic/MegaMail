@@ -6,28 +6,19 @@ edition = "2024"
 license = "AGPL-3.0-or-later"
 publish = false
 
-[workspace]
-
 [dependencies]
-gpui-kit = "=0.7.1"
+gpui-kit = { version = "1.1", default-features = false, features = ["gpui-fast", "component", "assets", "x11"] }
+gpui-webview = { version = "1.1", default-features = false, features = ["gpui-fast"] }
+wry = "0.57"
 megamail-core = { path = "../../crates/mail-core" }
-zeron-theme = { path = "../../crates/zeron-theme" }
-image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 futures = "0.3"
-libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-base64 = "0.22"
-tokio = { version = "1", features = ["sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-
-[profile.dev]
-debug = 0
-
-[patch.crates-io]
-gpui-base = { path = "../../vendor/gpui-base" }
-gpui-pre = { path = "../../vendor/gpui-pre" }
-gpui-pre-wgpu = { path = "../../vendor/gpui-pre-wgpu" }
-
-cosmic-text = { path = "../../vendor/cosmic-text" }
+html2text = { version = "0.17", features = ["css"] }
+ureq = { version = "2", default-features = false, features = ["tls"] }
+dirs = "5"

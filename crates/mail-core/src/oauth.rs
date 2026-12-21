@@ -87,11 +87,11 @@ fn oauth_agent() -> &'static ureq::Agent {
 // accounts migrated from Thunderbird were issued under.
 const GOOGLE_CLIENT_ID: &str = match option_env!("MEGAMAIL_GOOGLE_CLIENT_ID") {
     Some(v) => v,
-    None => crate::thunderbird_migrate::THUNDERBIRD_GOOGLE_CLIENT_ID,
+    None => "406964657835-aq8lmia8j95dhl1a2bvharmfk3t1hgqj.apps.googleusercontent.com",
 };
 const GOOGLE_CLIENT_SECRET: &str = match option_env!("MEGAMAIL_GOOGLE_CLIENT_SECRET") {
     Some(v) => v,
-    None => crate::thunderbird_migrate::THUNDERBIRD_GOOGLE_CLIENT_SECRET,
+    None => "kSmqreRr0qwBWJgbf5Y-PjSU",
 };
 // Microsoft is a public client (PKCE, no secret). Keep the default empty until
 // MegaMail has its own registered client; never borrow another mail client's ID.

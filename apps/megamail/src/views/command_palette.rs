@@ -1,0 +1,529 @@
+//! Spectrum 2 Command Palette (`Ctrl+K`) with live filter and keyboard execution.
+
+use gpui_kit::component::IconName;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
+};
+
+use crate::store::{FolderKind, SnoozePreset};
+use crate::ui::atoms::{container_card, hairline_h, kbd_hint};
+use crate::ui::icons;
+use crate::ui::motion;
+use crate::ui::tokens::{
+    RADIUS_MD, S2Tokens, SP_4, SP_8, SP_12, SurfaceLayer, TYPE_BODY_S, TYPE_DETAIL, WEIGHT_MEDIUM,
+};
+
+/// Command triggered from the palette.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PaletteCommand {
+    Compose,
+    Reply,
+    ReplyAll,
+    Forward,
+    Archive,
+    Trash,
+    ToggleStar,
+    ToggleRead,
+    Snooze(SnoozePreset),
+    Unsubscribe,
+    ScreenerAllow,
+    ScreenerBlock,
+    OpenFolder(FolderKind),
+    OpenSubscriptions,
+    CycleLayout,
+    CycleReaderMode,
+    ToggleNav,
+    ToggleDarkMode,
+    OpenSettings,
+    OpenAddAccount,
+    SyncNow,
+    Undo,
+    ToggleShortcuts,
+}
+
+/// Events emitted by [`CommandPaletteView`] back to [`WorkspaceView`].
+#[derive(Clone, Debug)]
+pub enum PaletteEvent {
+    Execute(PaletteCommand),
+    Close,
+}
+
+#[derive(Clone)]
+struct PaletteItem {
+    title: &'static str,
+    group: &'static str,
+    kbd: Option<&'static str>,
+    icon: IconName,
+    cmd: PaletteCommand,
+}
+
+fn catalog() -> Vec<PaletteItem> {
+    vec![
+        PaletteItem {
+            title: "Compose new message",
+            group: "Compose",
+            kbd: Some("C"),
+            icon: icons::compose(),
+            cmd: PaletteCommand::Compose,
+        },
+        PaletteItem {
+            title: "Reply to sender",
+            group: "Compose",
+            kbd: Some("R"),
+            icon: icons::reply(),
+            cmd: PaletteCommand::Reply,
+        },
+        PaletteItem {
+            title: "Reply all",
+            group: "Compose",
+            kbd: Some("A"),
+            icon: icons::reply(),
+            cmd: PaletteCommand::ReplyAll,
+        },
+        PaletteItem {
+            title: "Forward thread",
+            group: "Compose",
+            kbd: Some("F"),
+            icon: icons::forward(),
+            cmd: PaletteCommand::Forward,
+        },
+        PaletteItem {
+            title: "Archive thread",
+            group: "Triage",
+            kbd: Some("E"),
+            icon: icons::archive(),
+            cmd: PaletteCommand::Archive,
+        },
+        PaletteItem {
+            title: "Move to Trash",
+            group: "Triage",
+            kbd: Some("#"),
+            icon: icons::trash(),
+            cmd: PaletteCommand::Trash,
+        },
+        PaletteItem {
+            title: "Toggle star",
+            group: "Triage",
+            kbd: Some("S"),
+            icon: icons::star(),
+            cmd: PaletteCommand::ToggleStar,
+        },
+        PaletteItem {
+            title: "Toggle read / unread",
+            group: "Triage",
+            kbd: Some("U"),
+            icon: icons::mail(),
+            cmd: PaletteCommand::ToggleRead,
+        },
+        PaletteItem {
+            title: "Snooze: Later today",
+            group: "Snooze",
+            kbd: None,
+            icon: icons::clock(),
+            cmd: PaletteCommand::Snooze(SnoozePreset::LaterToday),
+        },
+        PaletteItem {
+            title: "Snooze: Tomorrow morning",
+            group: "Snooze",
+            kbd: None,
+            icon: icons::clock(),
+            cmd: PaletteCommand::Snooze(SnoozePreset::TomorrowMorning),
+        },
+        PaletteItem {
+            title: "Snooze: Next week",
+            group: "Snooze",
+            kbd: None,
+            icon: icons::clock(),
+            cmd: PaletteCommand::Snooze(SnoozePreset::NextWeek),
+        },
+        PaletteItem {
+            title: "Snooze: 3 days",
+            group: "Snooze",
+            kbd: None,
+            icon: icons::clock(),
+            cmd: PaletteCommand::Snooze(SnoozePreset::ThreeDays),
+        },
+        PaletteItem {
+            title: "Screener: Allow sender",
+            group: "Screener",
+            kbd: Some("Y"),
+            icon: icons::check(),
+            cmd: PaletteCommand::ScreenerAllow,
+        },
+        PaletteItem {
+            title: "Screener: Block sender",
+            group: "Screener",
+            kbd: Some("N"),
+            icon: icons::close(),
+            cmd: PaletteCommand::ScreenerBlock,
+        },
+        PaletteItem {
+            title: "Unsubscribe from sender",
+            group: "Triage",
+            kbd: Some("Ctrl+U"),
+            icon: icons::bell(),
+            cmd: PaletteCommand::Unsubscribe,
+        },
+        PaletteItem {
+            title: "Undo last action",
+            group: "Triage",
+            kbd: Some("Z"),
+            icon: icons::reply(),
+            cmd: PaletteCommand::Undo,
+        },
+        PaletteItem {
+            title: "Go to Inbox",
+            group: "Navigate",
+            kbd: None,
+            icon: icons::inbox(),
+            cmd: PaletteCommand::OpenFolder(FolderKind::Inbox),
+        },
+        PaletteItem {
+            title: "Go to Starred",
+            group: "Navigate",
+            kbd: None,
+            icon: icons::star(),
+            cmd: PaletteCommand::OpenFolder(FolderKind::Starred),
+        },
+        PaletteItem {
+            title: "Go to Snoozed",
+            group: "Navigate",
+            kbd: None,
+            icon: icons::clock(),
+            cmd: PaletteCommand::OpenFolder(FolderKind::Snoozed),
+        },
+        PaletteItem {
+            title: "Go to Sent",
+            group: "Navigate",
+            kbd: None,
+            icon: icons::send(),
+            cmd: PaletteCommand::OpenFolder(FolderKind::Sent),
+        },
+        PaletteItem {
+            title: "Go to Drafts",
+            group: "Navigate",
+            kbd: None,
+            icon: icons::file_text(),
+            cmd: PaletteCommand::OpenFolder(FolderKind::Drafts),
+        },
+        PaletteItem {
+            title: "Go to Archive",
+            group: "Navigate",
+            kbd: None,
+            icon: icons::archive(),
+            cmd: PaletteCommand::OpenFolder(FolderKind::Archive),
+        },
+        PaletteItem {
+            title: "Manage Subscriptions (Mass Unsubscriber)",
+            group: "Navigate",
+            kbd: None,
+            icon: icons::bell(),
+            cmd: PaletteCommand::OpenSubscriptions,
+        },
+        PaletteItem {
+            title: "Cycle layout (Full / Right / Below)",
+            group: "View",
+            kbd: Some("F8"),
+            icon: icons::command(),
+            cmd: PaletteCommand::CycleLayout,
+        },
+        PaletteItem {
+            title: "Cycle reader mode (Original / Clean / Text)",
+            group: "View",
+            kbd: Some("V"),
+            icon: icons::eye(),
+            cmd: PaletteCommand::CycleReaderMode,
+        },
+        PaletteItem {
+            title: "Toggle navigation rail",
+            group: "View",
+            kbd: Some("Ctrl+B"),
+            icon: icons::panel_left(),
+            cmd: PaletteCommand::ToggleNav,
+        },
+        PaletteItem {
+            title: "Toggle Light / Dark theme",
+            group: "View",
+            kbd: None,
+            icon: icons::palette(),
+            cmd: PaletteCommand::ToggleDarkMode,
+        },
+        PaletteItem {
+            title: "Sync all accounts now",
+            group: "Mail",
+            kbd: Some("Ctrl+R"),
+            icon: icons::refresh(),
+            cmd: PaletteCommand::SyncNow,
+        },
+        PaletteItem {
+            title: "Add email account",
+            group: "Account",
+            kbd: None,
+            icon: icons::user(),
+            cmd: PaletteCommand::OpenAddAccount,
+        },
+        PaletteItem {
+            title: "Open Settings",
+            group: "App",
+            kbd: Some("Ctrl+,"),
+            icon: icons::settings(),
+            cmd: PaletteCommand::OpenSettings,
+        },
+        PaletteItem {
+            title: "Show keyboard shortcuts",
+            group: "Help",
+            kbd: Some("?"),
+            icon: icons::info(),
+            cmd: PaletteCommand::ToggleShortcuts,
+        },
+    ]
+}
+
+pub struct CommandPaletteView {
+    focus_handle: FocusHandle,
+    query_input: Entity<InputState>,
+    all_items: Vec<PaletteItem>,
+    filtered: Vec<usize>,
+    selected_idx: usize,
+    override_dark: Option<bool>,
+    reduced_motion: bool,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<PaletteEvent> for CommandPaletteView {}
+
+impl CommandPaletteView {
+    pub fn new(
+        override_dark: Option<bool>,
+        reduced_motion: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let query_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder("Type a command or search actions…"));
+        let all_items = catalog();
+        let filtered: Vec<usize> = (0..all_items.len()).collect();
+
+        query_input.update(cx, |input, cx| input.focus(window, cx));
+
+        let sub = cx.subscribe_in(
+            &query_input,
+            window,
+            |this, input, ev: &InputEvent, _, cx| match ev {
+                InputEvent::Change => {
+                    let q = input.read(cx).value().to_string();
+                    this.apply_filter(&q);
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.execute_selected(cx);
+                }
+                _ => {}
+            },
+        );
+
+        Self {
+            focus_handle: cx.focus_handle(),
+            query_input,
+            all_items,
+            filtered,
+            selected_idx: 0,
+            override_dark,
+            reduced_motion,
+            _subscriptions: vec![sub],
+        }
+    }
+
+    fn apply_filter(&mut self, query: &str) {
+        let needle = query.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            self.filtered = (0..self.all_items.len()).collect();
+        } else {
+            self.filtered = self
+                .all_items
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| {
+                    item.title.to_ascii_lowercase().contains(&needle)
+                        || item.group.to_ascii_lowercase().contains(&needle)
+                })
+                .map(|(i, _)| i)
+                .collect();
+        }
+        self.selected_idx = 0;
+    }
+
+    fn execute_selected(&mut self, cx: &mut Context<Self>) {
+        if let Some(&item_idx) = self.filtered.get(self.selected_idx) {
+            let cmd = self.all_items[item_idx].cmd.clone();
+            cx.emit(PaletteEvent::Execute(cmd));
+        }
+    }
+
+    fn on_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        match ev.keystroke.key.as_str() {
+            "escape" => cx.emit(PaletteEvent::Close),
+            "down" => {
+                if !self.filtered.is_empty() {
+                    self.selected_idx = (self.selected_idx + 1) % self.filtered.len();
+                    cx.notify();
+                }
+            }
+            "up" => {
+                if !self.filtered.is_empty() {
+                    self.selected_idx = if self.selected_idx == 0 {
+                        self.filtered.len() - 1
+                    } else {
+                        self.selected_idx - 1
+                    };
+                    cx.notify();
+                }
+            }
+            "enter" => self.execute_selected(cx),
+            _ => {}
+        }
+    }
+}
+
+impl Focusable for CommandPaletteView {
+    fn focus_handle(&self, _cx: &gpui_kit::App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for CommandPaletteView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tokens = S2Tokens::from_window(window, self.override_dark);
+        let entity = cx.entity();
+
+        let mut list = div()
+            .id("palette-list")
+            .w_full()
+            .max_h(px(330.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(SP_4 / 2.0))
+            .p(px(SP_4));
+
+        if self.filtered.is_empty() {
+            list = list.child(
+                div()
+                    .w_full()
+                    .py(px(24.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(TYPE_BODY_S))
+                    .text_color(tokens.text_muted)
+                    .child("No matching commands"),
+            );
+        } else {
+            for (pos, &idx) in self.filtered.iter().enumerate() {
+                let item = &self.all_items[idx];
+                let selected = pos == self.selected_idx;
+                let cmd = item.cmd.clone();
+                let entity_click = entity.clone();
+
+                list = list.child(
+                    div()
+                        .id(("palette-row", idx))
+                        .w_full()
+                        .h(px(34.0))
+                        .px(px(SP_8))
+                        .rounded(px(RADIUS_MD))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(SP_8))
+                        .cursor_pointer()
+                        .when(selected, |el| {
+                            el.bg(tokens.selected_bg).text_color(tokens.selected_fg)
+                        })
+                        .when(!selected, |el| {
+                            el.text_color(tokens.text_primary)
+                                .hover(move |s| s.bg(tokens.hover_bg))
+                        })
+                        .on_click(move |_, _, cx| {
+                            entity_click.update(cx, |_, cx| {
+                                cx.emit(PaletteEvent::Execute(cmd.clone()));
+                            });
+                        })
+                        .child(icons::icon(
+                            item.icon.clone(),
+                            14.0,
+                            if selected {
+                                tokens.selected_fg
+                            } else {
+                                tokens.text_muted
+                            },
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .truncate()
+                                .text_size(px(TYPE_BODY_S))
+                                .font_weight(WEIGHT_MEDIUM)
+                                .child(item.title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(TYPE_DETAIL))
+                                .text_color(tokens.text_muted)
+                                .child(item.group),
+                        )
+                        .when_some(item.kbd, |el, k| el.child(kbd_hint(&tokens, k))),
+                );
+            }
+        }
+
+        let reduced = motion::prefers_reduced(self.reduced_motion, cx);
+        let card = container_card(&tokens, SurfaceLayer::Elevated)
+            .id("palette-dialog")
+            .w(px(540.0))
+            .p_0()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .w_full()
+                    .px(px(SP_12))
+                    .py(px(SP_8))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(SP_8))
+                    .child(icons::icon(icons::search(), 15.0, tokens.text_muted))
+                    .child(
+                        div().flex_1().child(
+                            Input::new(&self.query_input)
+                                .appearance(false)
+                                .bordered(false),
+                        ),
+                    )
+                    .child(kbd_hint(&tokens, "Esc")),
+            )
+            .child(hairline_h(&tokens))
+            .child(list);
+
+        div()
+            .id("palette-backdrop")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_start()
+            .justify_center()
+            .pt(px(72.0))
+            .bg(tokens.active_bg)
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .on_click(cx.listener(|_, _, _, cx| cx.emit(PaletteEvent::Close)))
+            .child(motion::reveal_modal(card, "palette-modal-reveal", reduced))
+    }
+}
