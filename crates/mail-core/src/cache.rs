@@ -3005,26 +3005,29 @@ impl Cache {
         uids: &[u32],
         keep_path: &str,
     ) -> usize {
+        if uids.is_empty() {
+            return 0;
+        }
         let mut copies: Vec<(String, u32)> = Vec::new();
+        let Ok(mut msgid_stmt) = self.conn.prepare(
+            "SELECT message_id FROM messages WHERE account_id = ?1 AND folder_path = ?2 AND uid = ?3",
+        ) else {
+            return 0;
+        };
+        let Ok(mut copy_stmt) = self.conn.prepare(
+            "SELECT folder_path, uid FROM messages \
+             WHERE account_id = ?1 AND message_id = ?2 AND folder_path <> ?3 AND folder_path <> ?4",
+        ) else {
+            return 0;
+        };
         for uid in uids {
-            let msgid: Option<String> = self
-                .conn
-                .query_row(
-                    "SELECT message_id FROM messages WHERE account_id = ?1 AND folder_path = ?2 AND uid = ?3",
-                    params![account_id, from_path, uid],
-                    |row| row.get(0),
-                )
+            let msgid: Option<String> = msgid_stmt
+                .query_row(params![account_id, from_path, uid], |row| row.get(0))
                 .ok();
             let Some(msgid) = msgid.filter(|m| !m.is_empty()) else {
                 continue;
             };
-            let Ok(mut stmt) = self.conn.prepare(
-                "SELECT folder_path, uid FROM messages \
-                 WHERE account_id = ?1 AND message_id = ?2 AND folder_path <> ?3 AND folder_path <> ?4",
-            ) else {
-                continue;
-            };
-            let found: Vec<(String, u32)> = stmt
+            let found: Vec<(String, u32)> = copy_stmt
                 .query_map(params![account_id, msgid, from_path, keep_path], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?))
                 })
@@ -3032,10 +3035,73 @@ impl Cache {
                 .unwrap_or_default();
             copies.extend(found);
         }
-        for (path, uid) in &copies {
-            self.delete_message(account_id, path, *uid);
+        drop(msgid_stmt);
+        drop(copy_stmt);
+        if copies.is_empty() {
+            return 0;
+        }
+        if let Ok(tx) = self.conn.unchecked_transaction() {
+            let del_msgs = tx.prepare(
+                "DELETE FROM messages WHERE account_id = ?1 AND folder_path = ?2 AND uid = ?3",
+            );
+            let del_bodies = tx.prepare(
+                "DELETE FROM bodies WHERE account_id = ?1 AND folder_path = ?2 AND uid = ?3",
+            );
+            let del_att = tx.prepare(
+                "DELETE FROM attachments WHERE account_id = ?1 AND folder_path = ?2 AND uid = ?3",
+            );
+            let del_chk = tx.prepare(
+                "DELETE FROM attachments_checked WHERE account_id = ?1 AND folder_path = ?2 AND uid = ?3",
+            );
+            if let (Ok(mut s1), Ok(mut s2), Ok(mut s3), Ok(mut s4)) =
+                (del_msgs, del_bodies, del_att, del_chk)
+            {
+                for (path, uid) in &copies {
+                    let _ = s1.execute(params![account_id, path, *uid]);
+                    let _ = s2.execute(params![account_id, path, *uid]);
+                    let _ = s3.execute(params![account_id, path, *uid]);
+                    let _ = s4.execute(params![account_id, path, *uid]);
+                }
+            }
+            let _ = tx.commit();
         }
         copies.len()
+    }
+
+    /// Batch-delete messages and their bodies/attachments in a single SQLite transaction.
+    pub fn delete_messages_batch(&self, account_id: u32, folder_path: &str, uids: &[u32]) {
+        if uids.is_empty() {
+            return;
+        }
+        let Ok(tx) = self.conn.unchecked_transaction() else {
+            for &uid in uids {
+                self.delete_message(account_id, folder_path, uid);
+            }
+            return;
+        };
+        let del_msgs = tx.prepare(
+            "DELETE FROM messages WHERE account_id = ?1 AND folder_path = ?2 AND uid = ?3",
+        );
+        let del_bodies = tx.prepare(
+            "DELETE FROM bodies WHERE account_id = ?1 AND folder_path = ?2 AND uid = ?3",
+        );
+        let del_att = tx.prepare(
+            "DELETE FROM attachments WHERE account_id = ?1 AND folder_path = ?2 AND uid = ?3",
+        );
+        let del_chk = tx.prepare(
+            "DELETE FROM attachments_checked WHERE account_id = ?1 AND folder_path = ?2 AND uid = ?3",
+        );
+        if let (Ok(mut s1), Ok(mut s2), Ok(mut s3), Ok(mut s4)) =
+            (del_msgs, del_bodies, del_att, del_chk)
+        {
+            for &uid in uids {
+                let _ = s1.execute(params![account_id, folder_path, uid]);
+                let _ = s2.execute(params![account_id, folder_path, uid]);
+                let _ = s3.execute(params![account_id, folder_path, uid]);
+                let _ = s4.execute(params![account_id, folder_path, uid]);
+            }
+        }
+        let _ = tx.commit();
     }
 
     pub fn delete_message(&self, account_id: u32, folder_path: &str, uid: u32) {

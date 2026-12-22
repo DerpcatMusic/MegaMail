@@ -57,6 +57,7 @@ pub enum PaletteCommand {
     OpenSettings,
     OpenAddAccount,
     SyncNow,
+    RunAutoOrganize,
     Undo,
     ToggleShortcuts,
 }
@@ -162,6 +163,7 @@ pub const STATIC_COMMANDS: &[CommandSpec] = {
         spec("scale-large", "UI Scale: Large (112%)", "112% typography scale", None, "View", I::Settings2, C::SetUiScale(Sc::Large)),
         spec("select-all", "Select all visible threads", "Check every thread in list", Some("Ctrl+A"), "Bulk", I::Check, C::SelectAllVisible),
         spec("sync-now", "Sync all accounts now", "Fetch new mail immediately", Some("Ctrl+R"), "Mail", I::RefreshCw, C::SyncNow),
+        spec("auto-organize", "Auto-Organize & Clean All Mailboxes", "Run live IMAP bot trash, Gmail Important hygiene & category labels", None, "Triage", I::Asterisk, C::RunAutoOrganize),
         spec("add-account", "Add email account", "Connect IMAP/SMTP account", None, "Account", I::User, C::OpenAddAccount),
         spec("settings", "Open Settings", "Theme, signatures & templates", Some("Ctrl+,"), "App", I::Settings, C::OpenSettings),
         spec("shortcuts", "Show keyboard shortcuts", "Open shortcut cheat sheet", Some("?"), "Help", I::Info, C::ToggleShortcuts),

@@ -487,6 +487,19 @@ pub enum MailRequest {
         uids: Vec<u32>,
         dest: String,
     },
+    /// Copy many messages to a destination mailbox/label without removing them
+    /// from the source mailbox (non-destructive Gmail label / IMAP category filing).
+    CopyMessages {
+        path: String,
+        uids: Vec<u32>,
+        dest: String,
+    },
+    /// Strip Gmail's `\Important` label (`-X-GM-LABELS.SILENT (\Important)`) from
+    /// messages on Gmail IMAP without deleting or archiving them.
+    RemoveGmailImportant {
+        path: String,
+        uids: Vec<u32>,
+    },
     /// Assemble a conversation from the local cache across every folder of the
     /// account: the messages whose Message-ID or references match `ids`. Answers
     /// with [`WorkerEvent::Related`]; never touches the network.
@@ -1110,6 +1123,8 @@ fn imap_uid_request_path(req: &MailRequest) -> Option<&str> {
         | MailRequest::MarkHamMany { path, .. }
         | MailRequest::MoveMessage { path, .. }
         | MailRequest::MoveMessages { path, .. }
+        | MailRequest::CopyMessages { path, .. }
+        | MailRequest::RemoveGmailImportant { path, .. }
         | MailRequest::PurgeMessages { path, .. }
         | MailRequest::ExportRaw { path, .. }
         | MailRequest::DeleteAttachment { path, .. } => Some(path),
@@ -1189,6 +1204,8 @@ async fn validate_imap_uid_request(
             uid: *uid,
         }),
         MailRequest::MoveMessages { .. }
+        | MailRequest::CopyMessages { .. }
+        | MailRequest::RemoveGmailImportant { .. }
         | MailRequest::PurgeMessages { .. }
         | MailRequest::MarkHamMany { .. } => emit(WorkerEvent::BulkComplete),
         MailRequest::ExportRaw { token, .. } => emit(WorkerEvent::RawExported {
@@ -3100,6 +3117,41 @@ async fn run_imap(
                     }
                 }
                 // Always signal completion so the UI's bulk spinner clears.
+                emit(WorkerEvent::BulkComplete);
+            }
+
+            MailRequest::CopyMessages { path, uids, dest } => {
+                let sess = session.as_mut().unwrap();
+                let wire_dest = dest.replace('&', "&-");
+                match copy_messages(sess, &path, &uids, &wire_dest).await {
+                    Ok(created) => {
+                        if created {
+                            refresh_folders(account_id, &account, sess, cache.as_ref(), &emit)
+                                .await;
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "copy failed: {path:?} -> {dest:?} set={} ({e})",
+                            uid_set(&uids)
+                        );
+                    }
+                }
+                emit(WorkerEvent::BulkComplete);
+            }
+
+            MailRequest::RemoveGmailImportant { path, uids } => {
+                let sess = session.as_mut().unwrap();
+                if let Err(e) = remove_gmail_important(sess, &path, &uids).await {
+                    tracing::warn!(
+                        "remove gmail important failed: {path:?} set={} ({e})",
+                        uid_set(&uids)
+                    );
+                } else if path.to_ascii_lowercase().contains("important") {
+                    if let Some(c) = cache.as_ref() {
+                        c.delete_messages_batch(account_id, &path, &uids);
+                    }
+                }
                 emit(WorkerEvent::BulkComplete);
             }
 
@@ -7531,7 +7583,8 @@ async fn move_messages(
     sel(session, path).await?;
     let mut created = false;
     let mut ensured_dest = false;
-    for chunk in uids.chunks(300) {
+    // Gmail IMAP rejects very large single UID MOVE sets (~200+); chunks of 80 stay rock-solid.
+    for chunk in uids.chunks(80) {
         let set = uid_set(chunk);
         if uid_move(session, &set, dest).await.is_ok() {
             continue;
@@ -7547,6 +7600,291 @@ async fn move_messages(
         uid_move(session, &set, dest).await?;
     }
     Ok(created)
+}
+
+/// Non-destructively copy messages to `dest` (creating & subscribing if needed).
+/// On Gmail IMAP, `UID COPY` applies the destination label without removing from source.
+async fn copy_messages(
+    session: &mut ImapSession,
+    path: &str,
+    uids: &[u32],
+    dest: &str,
+) -> Result<bool, async_imap::error::Error> {
+    if uids.is_empty() {
+        return Ok(false);
+    }
+    sel(session, path).await?;
+    let mut created = false;
+    let mut ensured_dest = false;
+    for chunk in uids.chunks(100) {
+        let set = uid_set(chunk);
+        if copy_uids(session, &set, dest).await.is_ok() {
+            continue;
+        }
+        if !ensured_dest {
+            created = create_box(session, dest).await.is_ok();
+            let _ = subscribe_box(session, dest).await;
+            ensured_dest = true;
+            // Gmail IMAP occasionally needs a short beat before a brand-new label
+            // is visible to UID COPY on the same session.
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            sel(session, path).await?;
+        }
+        if copy_uids(session, &set, dest).await.is_err() {
+            tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+            let _ = create_box(session, dest).await;
+            let _ = subscribe_box(session, dest).await;
+            sel(session, path).await?;
+            copy_uids(session, &set, dest).await?;
+        }
+    }
+    Ok(created)
+}
+
+/// Strip Gmail's `\Important` label off a batch of UIDs without deleting them.
+///
+/// On Gmail IMAP, `[Gmail]/Important` is a virtual label view: marking `\Deleted`
+/// and running `UID EXPUNGE` *inside* `[Gmail]/Important` removes only the
+/// `\Important` marker while leaving every message untouched in `[Gmail]/All Mail`,
+/// `INBOX`, and any other labels.
+async fn remove_gmail_important(
+    session: &mut ImapSession,
+    path: &str,
+    uids: &[u32],
+) -> Result<(), async_imap::error::Error> {
+    use futures::StreamExt as _;
+    if uids.is_empty() {
+        return Ok(());
+    }
+    let low = path.to_ascii_lowercase();
+    if low != "[gmail]/important" && low != "[google mail]/important" {
+        return Ok(());
+    }
+    sel(session, path).await?;
+    for chunk in uids.chunks(150) {
+        let set = uid_set(chunk);
+        {
+            let mut stream = store_uids(session, &set, "+FLAGS.SILENT (\\Deleted)").await?;
+            while let Some(item) = stream.next().await {
+                let _ = item?;
+            }
+        }
+        let uid_expunged = match expunge_uids(session, &set).await {
+            Ok(stream) => stream.try_collect::<Vec<u32>>().await.is_ok(),
+            Err(_) => false,
+        };
+        if !uid_expunged {
+            let _: Vec<u32> = expunge_all(session).await?.try_collect().await?;
+        }
+    }
+    Ok(())
+}
+
+/// Action executed by [`organize_account_imap`] against matched server-side UIDs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ServerRuleAction {
+    /// Mark read and move matched messages to the account's Trash folder.
+    Trash,
+    /// Strip Gmail's `\Important` label off matched messages in `[Gmail]/Important`.
+    StripGmailImportant,
+    /// Non-destructively apply an IMAP label/folder (`UID COPY`, creating it if needed).
+    CopyLabel(String),
+}
+
+/// Server-side IMAP organization rule (evaluated with IMAP `UID SEARCH`).
+#[derive(Clone, Debug)]
+pub struct ServerOrganizeRule {
+    pub id: String,
+    pub name: String,
+    /// IMAP `UID SEARCH` queries OR'd together (e.g. `FROM "coderabbitai[bot]"`).
+    pub search_queries: Vec<String>,
+    pub action: ServerRuleAction,
+    pub gmail_only: bool,
+}
+
+/// Summary of one rule's server execution.
+#[derive(Clone, Debug)]
+pub struct RuleRunStat {
+    pub rule_id: String,
+    pub rule_name: String,
+    pub matched: usize,
+    pub applied: usize,
+}
+
+/// Summary of running [`organize_account_imap`] on one account.
+#[derive(Clone, Debug, Default)]
+pub struct AccountOrganizeReport {
+    pub account_email: String,
+    pub is_gmail: bool,
+    pub stats: Vec<RuleRunStat>,
+    pub total_trashed: usize,
+    pub total_de_importanted: usize,
+    pub total_labeled: usize,
+    pub warnings: Vec<String>,
+}
+
+/// Connect directly to an IMAP account using `mail-core`'s stored credentials and execute
+/// server-side organization rules (bulk bot trash, Gmail `\Important` cleanup, and
+/// non-destructive category labeling) across arbitrarily large mailboxes.
+pub async fn organize_account_imap(
+    account_id: u32,
+    account: &AccountConfig,
+    rules: &[ServerOrganizeRule],
+    apply: bool,
+) -> Result<AccountOrganizeReport, String> {
+    use futures::StreamExt as _;
+    let mut sess = connect(account).await.map_err(|e| e.to_string())?;
+    let folders = list_folders(account_id, &mut sess, &account.folder_roles, &account.hidden_folders)
+        .await
+        .map_err(|e| format!("list_folders failed: {e}"))?;
+
+    let is_gmail = account.imap_host.to_ascii_lowercase().contains("gmail")
+        || folders
+            .iter()
+            .any(|f| f.path.to_ascii_lowercase().starts_with("[gmail]/"));
+
+    let trash_path = folders
+        .iter()
+        .find(|f| f.kind == FolderKind::Trash)
+        .map(|f| f.path.clone());
+    let important_path = folders
+        .iter()
+        .find(|f| {
+            let low = f.path.to_ascii_lowercase();
+            low == "[gmail]/important" || low == "[google mail]/important"
+        })
+        .map(|f| f.path.clone());
+    let all_mail_path = folders
+        .iter()
+        .find(|f| {
+            let low = f.path.to_ascii_lowercase();
+            low == "[gmail]/all mail" || low == "[google mail]/all mail"
+        })
+        .map(|f| f.path.clone());
+
+    let cache = Cache::open().ok();
+    let mut report = AccountOrganizeReport {
+        account_email: account.email.clone(),
+        is_gmail,
+        ..Default::default()
+    };
+
+    // Order rules so Trash runs first, CopyLabel labels messages before
+    // StripGmailImportant removes them from [Gmail]/Important.
+    let mut ordered_rules: Vec<&ServerOrganizeRule> = rules.iter().collect();
+    ordered_rules.sort_by_key(|r| match r.action {
+        ServerRuleAction::Trash => 0u8,
+        ServerRuleAction::CopyLabel(_) => 1u8,
+        ServerRuleAction::StripGmailImportant => 2u8,
+    });
+
+    for rule in ordered_rules {
+        if rule.gmail_only && !is_gmail {
+            continue;
+        }
+        let source_path = match &rule.action {
+            ServerRuleAction::Trash => all_mail_path.as_deref().unwrap_or("INBOX"),
+            ServerRuleAction::StripGmailImportant => {
+                let Some(imp) = important_path.as_deref() else {
+                    continue;
+                };
+                imp
+            }
+            ServerRuleAction::CopyLabel(_) => {
+                if is_gmail {
+                    all_mail_path.as_deref().unwrap_or("INBOX")
+                } else {
+                    "INBOX"
+                }
+            }
+        };
+
+        if sel(&mut sess, source_path).await.is_err() {
+            continue;
+        }
+
+        let mut matched_set: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+        for q in &rule.search_queries {
+            if let Ok(uids) = search_uids(&mut sess, q).await {
+                matched_set.extend(uids);
+            }
+        }
+        let uids: Vec<u32> = matched_set.into_iter().collect();
+        let matched = uids.len();
+        let mut applied = 0usize;
+
+        if apply && !uids.is_empty() {
+            match &rule.action {
+                ServerRuleAction::Trash => {
+                    if let Some(trash) = trash_path.as_deref() {
+                        // Mark read before trashing so Trash badge stays quiet.
+                        for chunk in uids.chunks(250) {
+                            let set = uid_set(chunk);
+                            if let Ok(mut s) = store_uids(&mut sess, &set, "+FLAGS.SILENT (\\Seen)").await {
+                                while s.next().await.is_some() {}
+                            }
+                        }
+                        match move_messages(&mut sess, source_path, &uids, trash).await {
+                            Ok(_) => {
+                                applied = uids.len();
+                                report.total_trashed += applied;
+                                if let Some(c) = cache.as_ref() {
+                                    drop_gmail_label_copies(c, account_id, account, source_path, &uids, trash);
+                                    c.delete_messages_batch(account_id, source_path, &uids);
+                                }
+                            }
+                            Err(e) => {
+                                let msg = format!("Trash failed ({}): {e}", rule.name);
+                                tracing::warn!("organize {} — {msg}", account.email);
+                                report.warnings.push(msg);
+                            }
+                        }
+                    }
+                }
+                ServerRuleAction::StripGmailImportant => {
+                    match remove_gmail_important(&mut sess, source_path, &uids).await {
+                        Ok(()) => {
+                            applied = uids.len();
+                            report.total_de_importanted += applied;
+                            if let Some(c) = cache.as_ref() {
+                                c.delete_messages_batch(account_id, source_path, &uids);
+                            }
+                        }
+                        Err(e) => {
+                            let msg = format!("StripGmailImportant failed ({}): {e}", rule.name);
+                            tracing::warn!("organize {} — {msg}", account.email);
+                            report.warnings.push(msg);
+                        }
+                    }
+                }
+                ServerRuleAction::CopyLabel(label) => {
+                    // RFC 3501 Modified UTF-7 escapes literal '&' as '&-'.
+                    let wire_label = label.replace('&', "&-");
+                    match copy_messages(&mut sess, source_path, &uids, &wire_label).await {
+                        Ok(_) => {
+                            applied = uids.len();
+                            report.total_labeled += applied;
+                        }
+                        Err(e) => {
+                            let msg = format!("CopyLabel({label}) failed ({}): {e}", rule.name);
+                            tracing::warn!("organize {} — {msg}", account.email);
+                            report.warnings.push(msg);
+                        }
+                    }
+                }
+            }
+        }
+
+        report.stats.push(RuleRunStat {
+            rule_id: rule.id.clone(),
+            rule_name: rule.name.clone(),
+            matched,
+            applied,
+        });
+    }
+
+    let _ = sess.logout().await;
+    Ok(report)
 }
 
 /// Create (and subscribe to) a new mailbox.
@@ -10815,6 +11153,9 @@ async fn run_pop3(
             }
             // POP3 shows only its Inbox; there is no Trash or Junk to empty.
             MailRequest::EmptyFolder { .. } => {}
+            MailRequest::CopyMessages { .. } | MailRequest::RemoveGmailImportant { .. } => {
+                emit(WorkerEvent::BulkComplete);
+            }
             MailRequest::MoveMessages { uids, .. } | MailRequest::PurgeMessages { uids, .. } => {
                 for uid in uids {
                     if pop3_delete(&account, uid).await.is_ok() {
@@ -11256,6 +11597,8 @@ async fn run_mock(
             MailRequest::LoadOutbox => emit(WorkerEvent::Outbox { items: Vec::new() }),
             // Signal completion so the demo's bulk spinner clears.
             MailRequest::MoveMessages { .. }
+            | MailRequest::CopyMessages { .. }
+            | MailRequest::RemoveGmailImportant { .. }
             | MailRequest::MarkHamMany { .. }
             | MailRequest::PurgeMessages { .. }
             | MailRequest::UndoMove { .. } => {
