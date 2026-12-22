@@ -21,11 +21,77 @@ MegaMail — Linux-first native email client (GPUI Fast + Adobe Spectrum 2)
 Usage:
   megamail              Launch MegaMail desktop UI
   megamail --demo       Launch with built-in demo mailbox
+  megamail organize [--apply]
+                        Run server-side Auto-Rules (dry-run by default; --apply mutates IMAP)
   megamail mcp          Run MCP stdio server
   megamail mcp --read-only
                         Run MCP stdio server in read-only mode
   megamail --help       Show this help text
 ";
+
+fn run_organize_cli(apply: bool) -> i32 {
+    let rules = crate::store::RuleStore::load_or_seed();
+    let server_rules = rules.to_server_rules();
+    let accounts = match megamail_core::config::load_profiles_existing() {
+        Ok(a) if !a.is_empty() => a,
+        Ok(_) => {
+            eprintln!("No configured MegaMail accounts found.");
+            return 1;
+        }
+        Err(e) => {
+            eprintln!("Failed to load accounts: {e}");
+            return 1;
+        }
+    };
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        eprintln!("Failed to initialize async runtime.");
+        return 1;
+    };
+    println!(
+        "MegaMail Auto-Organize ({}) — {} account(s), {} enabled server rule(s)",
+        if apply { "LIVE APPLY" } else { "DRY-RUN" },
+        accounts.len(),
+        server_rules.len()
+    );
+    let mut failed = 0usize;
+    rt.block_on(async {
+        for (acc_id, acct) in accounts {
+            match megamail_core::worker::organize_account_imap(acc_id, &acct, &server_rules, apply)
+                .await
+            {
+                Ok(rep) => {
+                    println!(
+                        "\n[{}] gmail={} trashed={} de_importanted={} labeled={}",
+                        rep.account_email,
+                        rep.is_gmail,
+                        rep.total_trashed,
+                        rep.total_de_importanted,
+                        rep.total_labeled
+                    );
+                    for st in rep.stats {
+                        if st.matched > 0 || st.applied > 0 {
+                            println!(
+                                "  - {}: matched={} applied={}",
+                                st.rule_name, st.matched, st.applied
+                            );
+                        }
+                    }
+                    for w in rep.warnings {
+                        eprintln!("  [WARN] {w}");
+                    }
+                }
+                Err(e) => {
+                    failed += 1;
+                    eprintln!("[{}] ERROR: {e}", acct.email);
+                }
+            }
+        }
+    });
+    if failed == 0 { 0 } else { 1 }
+}
 
 /// Lightweight async `HttpClient` backed by `ureq` so GPUI Kit's native GPU `TextView::html`
 /// fetches remote `https://` email images off the UI thread without needing WebKitGTK.
@@ -101,6 +167,11 @@ fn main() {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         print!("{USAGE}");
         return;
+    }
+
+    if args.first().map(String::as_str) == Some("organize") {
+        let apply = args.iter().any(|a| a == "--apply");
+        std::process::exit(run_organize_cli(apply));
     }
 
     if args.first().map(String::as_str) == Some("mcp") {

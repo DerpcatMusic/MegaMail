@@ -822,6 +822,10 @@ pub(super) async fn run_graph(
                 emit(WorkerEvent::BulkComplete);
             }
 
+            MailRequest::CopyMessages { .. } | MailRequest::RemoveGmailImportant { .. } => {
+                emit(WorkerEvent::BulkComplete);
+            }
+
             MailRequest::EmptyFolder { folder_id, path } => {
                 // No bulk endpoint for an arbitrary folder: list it, then
                 // delete each message the way a purge does.

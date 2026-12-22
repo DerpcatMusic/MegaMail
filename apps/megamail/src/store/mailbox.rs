@@ -21,6 +21,9 @@ use crate::store::agent_drafts::{AgentDraft, AgentDraftStore};
 use crate::store::avatars;
 use crate::store::demo;
 use crate::store::preferences;
+use crate::store::rules::{
+    AutoRule, AutoRuleAction, RuleStore, is_high_priority_alert, is_noisy_ci_bot,
+};
 use crate::store::signatures::{
     ComposeFont, EmailSignature, QuickSnippet, RichComposeOptions, SignatureStore, SnippetStore,
     TextAlign, apply_merge_vars, compose_body_to_plain, compose_rich_to_html,
@@ -164,6 +167,10 @@ struct StoredThread {
     search_haystack: String,
     /// Precomputed Hey-style Paper Trail flag (receipts, invoices, orders, shipping, billing).
     is_paper_trail: bool,
+    /// Precomputed noisy CI/code bot flag (never shown inside `Important`).
+    is_noisy_bot: bool,
+    /// Precomputed security/2FA/failed-payment alert flag (always surfaced in `Important`).
+    is_priority_alert: bool,
 }
 
 impl StoredThread {
@@ -173,6 +180,8 @@ impl StoredThread {
         let subject_l = self.row.subject.to_ascii_lowercase();
         let snippet_l = self.row.snippet.to_ascii_lowercase();
         self.is_paper_trail = is_paper_trail_email(&sender_email_l, &subject_l, &snippet_l);
+        self.is_noisy_bot = is_noisy_ci_bot(&sender_email_l, &sender_name_l);
+        self.is_priority_alert = is_high_priority_alert(&sender_email_l, &subject_l);
         self.sender_lower = format!("{sender_name_l} {sender_email_l}");
         self.search_haystack = format!(
             "{} {} {} {} {}",
@@ -183,6 +192,17 @@ impl StoredThread {
             snippet_l
         );
         self.sender_email_lower = sender_email_l;
+    }
+
+    #[inline]
+    fn is_smart_important(&self, triage: &TriageState) -> bool {
+        if self.is_noisy_bot || matches!(self.folder_kind, FolderKind::Trash | FolderKind::Spam) {
+            return false;
+        }
+        self.folder_kind == FolderKind::Important
+            || self.is_priority_alert
+            || triage.is_vip(&self.sender_email_lower)
+            || triage.is_pinned(&self.row.id)
     }
 }
 
@@ -369,6 +389,11 @@ pub struct MailStore {
     logo_fetch_queued: HashSet<String>,
     logo_fetch_tx: Option<Sender<String>>,
     logo_fetch_rx: Option<Receiver<(String, Option<PathBuf>)>>,
+    rules: RuleStore,
+    /// `(account_id, folder_id, uid)` already processed by live auto-rules (prevents re-firing).
+    auto_ruled_uids: HashSet<(u32, u32, u32)>,
+    organize_rx: Option<Receiver<String>>,
+    organizing: bool,
     undo_banner: Option<UndoBanner>,
     undo_deadline: Option<Instant>,
     pending_undo: Option<(u64, PendingUndo)>,
@@ -440,6 +465,14 @@ impl MailStore {
             logo_fetch_queued: HashSet::new(),
             logo_fetch_tx: None,
             logo_fetch_rx: None,
+            rules: if cfg!(test) || demo {
+                RuleStore::seeded()
+            } else {
+                RuleStore::load_or_seed()
+            },
+            auto_ruled_uids: HashSet::new(),
+            organize_rx: None,
+            organizing: false,
             undo_banner: None,
             undo_deadline: None,
             pending_undo: None,
@@ -511,6 +544,8 @@ impl MailStore {
                     sender_lower: String::new(),
                     search_haystack: String::new(),
                     is_paper_trail: false,
+                    is_noisy_bot: false,
+                    is_priority_alert: false,
                 };
                 st.compute_indices();
                 st
@@ -1216,7 +1251,20 @@ impl MailStore {
             self.save_triage();
         }
 
+        // Drain server-wide Auto-Organize completion messages.
+        if let Some(rx) = &self.organize_rx {
+            while let Ok(summary) = rx.try_recv() {
+                self.organizing = false;
+                self.status_line = summary;
+                self.status_version = self.status_version.wrapping_add(1);
+                changed = true;
+            }
+        }
+
         if !dirty_workers.is_empty() {
+            if !self.demo {
+                self.apply_live_rules_for_workers(&dirty_workers);
+            }
             self.rebuild_threads_for_workers(&dirty_workers);
             self.recompute_views();
             if self.selected_thread_id.is_none()
@@ -1589,6 +1637,8 @@ impl MailStore {
                     sender_lower: String::new(),
                     search_haystack: String::new(),
                     is_paper_trail: false,
+                    is_noisy_bot: false,
+                    is_priority_alert: false,
                 };
                 st.compute_indices();
                 rebuilt.push(st);
@@ -1800,6 +1850,7 @@ impl MailStore {
         let reminded = due_reminders.contains(&t.row.id);
         match folder {
             FolderKind::Inbox => (t.folder_kind == FolderKind::Inbox || reminded) && !snoozed,
+            FolderKind::Important => t.is_smart_important(&self.triage),
             FolderKind::PaperTrail => {
                 t.is_paper_trail && !matches!(t.folder_kind, FolderKind::Trash | FolderKind::Spam)
             }
@@ -1913,7 +1964,7 @@ impl MailStore {
                 std_total[0] += 1;
                 std_unread[0] += u;
             }
-            if t.folder_kind == FolderKind::Important {
+            if t.is_smart_important(&self.triage) {
                 std_total[1] += 1;
                 std_unread[1] += u;
             }
@@ -2108,6 +2159,7 @@ impl MailStore {
                     let reminded = has_due && due_reminders.contains(&t.row.id);
                     (t.folder_kind == FolderKind::Inbox || reminded) && !snoozed
                 }
+                FolderKind::Important => t.is_smart_important(triage),
                 FolderKind::PaperTrail => {
                     t.is_paper_trail
                         && !matches!(t.folder_kind, FolderKind::Trash | FolderKind::Spam)
@@ -2539,6 +2591,271 @@ impl MailStore {
         if !cfg!(test) && !self.demo {
             let _ = preferences::save(&self.prefs);
         }
+    }
+
+    fn save_rules(&self) {
+        if !cfg!(test) && !self.demo {
+            let _ = self.rules.save();
+        }
+    }
+
+    pub fn rules(&self) -> &[AutoRule] {
+        &self.rules.rules
+    }
+
+    pub fn is_organizing(&self) -> bool {
+        self.organizing
+    }
+
+    pub fn toggle_rule(&mut self, id: &str) {
+        self.rules.toggle(id);
+        self.save_rules();
+        self.prefs_version = self.prefs_version.wrapping_add(1);
+    }
+
+    pub fn save_rule(&mut self, rule: AutoRule) {
+        self.rules.upsert(rule);
+        self.save_rules();
+        self.prefs_version = self.prefs_version.wrapping_add(1);
+    }
+
+    pub fn delete_rule(&mut self, id: &str) {
+        self.rules.delete(id);
+        self.save_rules();
+        self.prefs_version = self.prefs_version.wrapping_add(1);
+    }
+
+    /// Live event-driven rule execution: evaluates newly arrived messages across dirty
+    /// workers and fires real IMAP `MoveMessages` / `RemoveGmailImportant` / `CopyMessages`
+    /// commands once per `(account_id, folder_id, uid)`.
+    fn apply_live_rules_for_workers(&mut self, dirty: &HashSet<u32>) {
+        let enabled_rules: Vec<AutoRule> = self
+            .rules
+            .rules
+            .iter()
+            .filter(|r| r.enabled)
+            .cloned()
+            .collect();
+        if enabled_rules.is_empty() {
+            return;
+        }
+
+        let mut total_trashed = 0usize;
+        let mut total_stripped = 0usize;
+        let worker_ids: Vec<u32> = dirty.iter().copied().collect();
+        for acc_id in worker_ids {
+            let Some(w) = self.workers.get_mut(&acc_id) else {
+                continue;
+            };
+            let is_gmail = w
+                .folders
+                .iter()
+                .any(|f| f.path.to_ascii_lowercase().starts_with("[gmail]/"));
+            let trash_path = w
+                .folder_by_core_kind(CoreFolderKind::Trash)
+                .map(|f| f.path.clone());
+            let archive_path = w
+                .folder_by_core_kind(CoreFolderKind::Archive)
+                .map(|f| f.path.clone());
+            let folder_info: HashMap<u32, (FolderKind, String)> = w
+                .folders
+                .iter()
+                .map(|f| {
+                    (
+                        f.id,
+                        (map_core_folder_kind(f.kind, &f.name, &f.path), f.path.clone()),
+                    )
+                })
+                .collect();
+
+            let mut to_trash: HashMap<String, Vec<(u32, u32)>> = HashMap::new();
+            let mut to_archive: HashMap<String, Vec<(u32, u32)>> = HashMap::new();
+            let mut to_strip_imp: HashMap<String, Vec<(u32, u32)>> = HashMap::new();
+            let mut to_copy: HashMap<(String, String), Vec<u32>> = HashMap::new();
+
+            for (&(fid, uid), msg) in &w.messages {
+                if !self.auto_ruled_uids.insert((acc_id, fid, uid)) {
+                    continue;
+                }
+                let Some((fkind, fpath)) = folder_info.get(&fid) else {
+                    continue;
+                };
+                if matches!(
+                    fkind,
+                    FolderKind::Trash | FolderKind::Spam | FolderKind::Sent | FolderKind::Drafts
+                ) {
+                    continue;
+                }
+
+                for rule in &enabled_rules {
+                    if rule.gmail_only && !is_gmail {
+                        continue;
+                    }
+                    if !rule.matches(&msg.from_addr, &msg.from_name, &msg.subject) {
+                        continue;
+                    }
+                    match &rule.action {
+                        AutoRuleAction::Trash => {
+                            to_trash.entry(fpath.clone()).or_default().push((fid, uid));
+                            break;
+                        }
+                        AutoRuleAction::Archive => {
+                            if *fkind == FolderKind::Inbox {
+                                to_archive
+                                    .entry(fpath.clone())
+                                    .or_default()
+                                    .push((fid, uid));
+                            }
+                        }
+                        AutoRuleAction::StripGmailImportant => {
+                            if *fkind == FolderKind::Important && is_gmail {
+                                to_strip_imp
+                                    .entry(fpath.clone())
+                                    .or_default()
+                                    .push((fid, uid));
+                            }
+                        }
+                        AutoRuleAction::CopyLabel(label) => {
+                            if *fkind == FolderKind::Inbox {
+                                to_copy
+                                    .entry((fpath.clone(), label.clone()))
+                                    .or_default()
+                                    .push(uid);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(trash) = trash_path {
+                for (path, pairs) in to_trash {
+                    let uids: Vec<u32> = pairs.iter().map(|&(_, u)| u).collect();
+                    total_trashed += uids.len();
+                    for &(fid, uid) in &pairs {
+                        w.messages.remove(&(fid, uid));
+                    }
+                    for &uid in &uids {
+                        w.send(MailRequest::SetSeen {
+                            path: path.clone(),
+                            uid,
+                            seen: true,
+                        });
+                    }
+                    w.send(MailRequest::MoveMessages {
+                        path,
+                        uids,
+                        dest: trash.clone(),
+                    });
+                }
+            }
+            if let Some(arch) = archive_path {
+                for (path, pairs) in to_archive {
+                    let uids: Vec<u32> = pairs.iter().map(|&(_, u)| u).collect();
+                    for &(fid, uid) in &pairs {
+                        w.messages.remove(&(fid, uid));
+                    }
+                    w.send(MailRequest::MoveMessages {
+                        path,
+                        uids,
+                        dest: arch.clone(),
+                    });
+                }
+            }
+            for (path, pairs) in to_strip_imp {
+                let uids: Vec<u32> = pairs.iter().map(|&(_, u)| u).collect();
+                total_stripped += uids.len();
+                for &(fid, uid) in &pairs {
+                    w.messages.remove(&(fid, uid));
+                }
+                w.send(MailRequest::RemoveGmailImportant { path, uids });
+            }
+            for ((path, label), uids) in to_copy {
+                w.send(MailRequest::CopyMessages {
+                    path,
+                    uids,
+                    dest: label,
+                });
+            }
+        }
+
+        if total_trashed > 0 || total_stripped > 0 {
+            self.status_line = format!(
+                "Auto-Rules: trashed {total_trashed} bot msgs, cleaned {total_stripped} Gmail Important"
+            );
+            self.status_version = self.status_version.wrapping_add(1);
+        }
+    }
+
+    /// Run all enabled server-side Auto-Rules across every configured IMAP account in the
+    /// background (wipes full bot backlogs, strips Gmail `\Important` off automated noise,
+    /// and applies category labels on the real servers).
+    pub fn run_auto_organize_now(&mut self) {
+        if self.demo {
+            self.status_line = "Auto-Organize runs against live IMAP accounts".into();
+            self.status_version = self.status_version.wrapping_add(1);
+            return;
+        }
+        if self.organizing {
+            return;
+        }
+        let server_rules = self.rules.to_server_rules();
+        if server_rules.is_empty() {
+            self.status_line = "No enabled server rules to run".into();
+            self.status_version = self.status_version.wrapping_add(1);
+            return;
+        }
+        let accounts = config::load_profiles_existing().unwrap_or_default();
+        if accounts.is_empty() {
+            self.status_line = "No configured accounts found".into();
+            self.status_version = self.status_version.wrapping_add(1);
+            return;
+        }
+
+        self.organizing = true;
+        self.status_line = format!(
+            "Auto-Organizing {} account(s) on live IMAP servers…",
+            accounts.len()
+        );
+        self.status_version = self.status_version.wrapping_add(1);
+
+        let (tx, rx) = channel();
+        self.organize_rx = Some(rx);
+        let wake = self.wakeup_tx.clone();
+
+        std::thread::Builder::new()
+            .name("megamail-organize".into())
+            .spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    let _ = tx.send("Auto-Organize failed to start async runtime".into());
+                    let _ = wake.unbounded_send(());
+                    return;
+                };
+                let summary = rt.block_on(async move {
+                    let mut trashed = 0usize;
+                    let mut de_imp = 0usize;
+                    let mut labeled = 0usize;
+                    let mut ok_accts = 0usize;
+                    for (acc_id, acct) in accounts {
+                        if let Ok(rep) =
+                            worker::organize_account_imap(acc_id, &acct, &server_rules, true).await
+                        {
+                            ok_accts += 1;
+                            trashed += rep.total_trashed;
+                            de_imp += rep.total_de_importanted;
+                            labeled += rep.total_labeled;
+                        }
+                    }
+                    format!(
+                        "Auto-Organize complete ({ok_accts} accounts): trashed {trashed} bots, cleaned {de_imp} Important, labeled {labeled}"
+                    )
+                });
+                let _ = tx.send(summary);
+                let _ = wake.unbounded_send(());
+            })
+            .ok();
     }
 
     fn flush_pending_send_if_any(&mut self) {
@@ -4698,6 +5015,8 @@ impl MailStore {
                 sender_lower: String::new(),
                 search_haystack: String::new(),
                 is_paper_trail: false,
+                is_noisy_bot: false,
+                is_priority_alert: false,
             };
             new_st.compute_indices();
             self.all_threads.insert(0, new_st);

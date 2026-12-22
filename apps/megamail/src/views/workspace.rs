@@ -556,6 +556,9 @@ impl WorkspaceView {
             PaletteCommand::OpenSettings => self.open_settings(window, cx),
             PaletteCommand::OpenAddAccount => self.open_setup(window, cx),
             PaletteCommand::SyncNow => self.update_store(cx, MailStore::sync_now),
+            PaletteCommand::RunAutoOrganize => {
+                self.update_store(cx, MailStore::run_auto_organize_now)
+            }
             PaletteCommand::Undo => self.update_store(cx, MailStore::undo_last),
             PaletteCommand::ToggleShortcuts => self.open_shortcuts(window, cx),
             _ => {}

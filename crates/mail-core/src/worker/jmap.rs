@@ -2071,6 +2071,10 @@ pub(super) async fn run_jmap(
                 emit(WorkerEvent::BulkComplete);
             }
 
+            MailRequest::CopyMessages { .. } | MailRequest::RemoveGmailImportant { .. } => {
+                emit(WorkerEvent::BulkComplete);
+            }
+
             MailRequest::EmptyFolder { folder_id, path } => {
                 let Some(s) = jmap_session(&account, &mut state, &emit).await else { continue };
                 let Some((_, mailbox_id)) = state.folders.get(&path).cloned() else { continue };

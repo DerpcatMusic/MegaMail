@@ -14,12 +14,13 @@ use gpui_kit::{
 };
 
 use crate::store::{
-    CustomThemeColors, Density, LayoutMode, MailStore, ReaderMode, ThemePreset, UiScale,
+    AutoRule, AutoRuleAction, CustomThemeColors, Density, LayoutMode, MailStore, ReaderMode,
+    ThemePreset, UiScale,
 };
 use crate::ui::atoms::{
     DialogAlign, DialogBodyMode, DialogConfig, DialogHeight, account_default_row, action_btn,
-    dialog_shell, hairline_h, input_shell, kbd_hint, kit_btn, library_item_card, row_bond,
-    row_peer, section_header, setting_row,
+    dialog_shell, hairline_h, input_shell, kbd_hint, kit_btn, library_item_card, pill_tag,
+    row_bond, row_peer, section_header, setting_row,
 };
 use crate::ui::icons;
 use crate::ui::motion;
@@ -45,6 +46,7 @@ enum SettingsTab {
     Signatures,
     Templates,
     Keybinds,
+    Rules,
 }
 
 impl SettingsTab {
@@ -54,6 +56,7 @@ impl SettingsTab {
             SettingsTab::Signatures => 1,
             SettingsTab::Templates => 2,
             SettingsTab::Keybinds => 3,
+            SettingsTab::Rules => 4,
         }
     }
 
@@ -62,7 +65,34 @@ impl SettingsTab {
             1 => SettingsTab::Signatures,
             2 => SettingsTab::Templates,
             3 => SettingsTab::Keybinds,
+            4 => SettingsTab::Rules,
             _ => SettingsTab::General,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RuleActionChoice {
+    Trash,
+    Archive,
+    StripGmailImportant,
+    CopyLabel,
+}
+
+impl RuleActionChoice {
+    const ALL: [Self; 4] = [
+        Self::Trash,
+        Self::Archive,
+        Self::StripGmailImportant,
+        Self::CopyLabel,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Trash => "Auto-Trash",
+            Self::Archive => "Auto-Archive",
+            Self::StripGmailImportant => "Strip Important",
+            Self::CopyLabel => "Apply Label",
         }
     }
 }
@@ -87,6 +117,11 @@ pub struct SettingsModal {
     theme_text_input: Entity<InputState>,
     theme_border_input: Entity<InputState>,
     recording_keybind_id: Option<&'static str>,
+    show_new_rule: bool,
+    rule_name_input: Entity<InputState>,
+    rule_patterns_input: Entity<InputState>,
+    rule_label_input: Entity<InputState>,
+    rule_action_choice: RuleActionChoice,
     _obs: Subscription,
 }
 
@@ -125,6 +160,14 @@ impl SettingsModal {
                 .placeholder("#2E3347")
                 .default_value(ct.border)
         });
+        let rule_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Rule name (e.g. Mute CI Bots)"));
+        let rule_patterns_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Comma-separated sender domains or names (e.g. bot@ci.io, newsletter@)")
+        });
+        let rule_label_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("IMAP label (e.g. Finance & Tax)"));
 
         Self {
             focus_handle,
@@ -138,6 +181,11 @@ impl SettingsModal {
             theme_text_input,
             theme_border_input,
             recording_keybind_id: None,
+            show_new_rule: false,
+            rule_name_input,
+            rule_patterns_input,
+            rule_label_input,
+            rule_action_choice: RuleActionChoice::Trash,
             _obs: obs,
         }
     }
@@ -349,6 +397,8 @@ impl Render for SettingsModal {
         let accounts = store_r.accounts().to_vec();
         let signatures = store_r.signatures().to_vec();
         let snippets = store_r.snippets().to_vec();
+        let rules = store_r.rules().to_vec();
+        let organizing = store_r.is_organizing();
         let acct_sig_defaults: Vec<(String, Option<String>)> = accounts
             .iter()
             .map(|a| {
@@ -1350,6 +1400,320 @@ impl Render for SettingsModal {
 
                 body
             }
+
+            SettingsTab::Rules => {
+                let sh_run = store_handle.clone();
+                let m_add = modal.clone();
+                let mut body = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(SP_8))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(SP_8))
+                            .child(section_header(&tokens, "Auto-Rules & Server Hygiene"))
+                            .child(
+                                row_bond(&tokens)
+                                    .child(
+                                        kit_btn(
+                                            "settings-rule-new-btn",
+                                            ButtonTone::Secondary,
+                                            Some(icons::compose()),
+                                            Some(if self.show_new_rule {
+                                                "Hide Form"
+                                            } else {
+                                                "New Rule"
+                                            }),
+                                            Some("Create a new automatic sender rule"),
+                                        )
+                                        .xsmall()
+                                        .on_click(move |_, _, cx| {
+                                            m_add.update(cx, |this, cx| {
+                                                this.show_new_rule = !this.show_new_rule;
+                                                cx.notify();
+                                            });
+                                        }),
+                                    )
+                                    .child(
+                                        kit_btn(
+                                            "settings-rules-run-now",
+                                            ButtonTone::Accent,
+                                            Some(icons::sparkles()),
+                                            Some(if organizing {
+                                                "Organizing Servers…"
+                                            } else {
+                                                "Run Auto-Organize Now"
+                                            }),
+                                            Some("Sweep all accounts live on IMAP: wipe CI bots, strip bogus Gmail Important labels & apply category labels"),
+                                        )
+                                        .xsmall()
+                                        .on_click(move |_, _, cx| {
+                                            sh_run.update(cx, |s, cx| {
+                                                s.run_auto_organize_now();
+                                                cx.notify();
+                                            });
+                                        }),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(tokens.text(TYPE_DETAIL)))
+                            .text_color(tokens.text_muted)
+                            .child("Enabled rules run automatically on newly arriving mail AND across full server history when you click Run Auto-Organize Now. Changes apply on your real Gmail / Purelymail / Yahoo servers."),
+                    );
+
+                if self.show_new_rule {
+                    let m_act = modal.clone();
+                    let m_save = modal.clone();
+                    let m_cancel = modal.clone();
+                    let mut action_row = row_bond(&tokens);
+                    for choice in RuleActionChoice::ALL {
+                        let m_c = m_act.clone();
+                        action_row = action_row.child(action_btn(
+                            ("rule-act-choice", choice as usize),
+                            &tokens,
+                            ButtonTone::Secondary,
+                            None,
+                            Some(choice.label()),
+                            None,
+                            self.rule_action_choice == choice,
+                            move |_, cx| {
+                                m_c.update(cx, |this, cx| {
+                                    this.rule_action_choice = choice;
+                                    cx.notify();
+                                });
+                            },
+                        ));
+                    }
+
+                    let show_label = self.rule_action_choice == RuleActionChoice::CopyLabel;
+                    let form_fields = div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(SP_6))
+                        .child(input_shell(
+                            &tokens,
+                            Input::new(&self.rule_name_input).appearance(false).bordered(false),
+                        ))
+                        .child(input_shell(
+                            &tokens,
+                            Input::new(&self.rule_patterns_input)
+                                .appearance(false)
+                                .bordered(false),
+                        ))
+                        .when(show_label, |el| {
+                            el.child(input_shell(
+                                &tokens,
+                                Input::new(&self.rule_label_input)
+                                    .appearance(false)
+                                    .bordered(false),
+                            ))
+                        });
+
+                    body = body.child(inline_editor_card(
+                        &tokens,
+                        "Add Auto-Rule",
+                        action_row,
+                        form_fields,
+                        None,
+                        "settings-rule-cancel",
+                        "settings-rule-save",
+                        "Save Rule",
+                        move |_, cx| {
+                            m_cancel.update(cx, |this, cx| {
+                                this.show_new_rule = false;
+                                cx.notify();
+                            });
+                        },
+                        move |window, cx| {
+                            m_save.update(cx, |this, cx| {
+                                let name = this.rule_name_input.read(cx).value().trim().to_owned();
+                                let pats: Vec<String> = this
+                                    .rule_patterns_input
+                                    .read(cx)
+                                    .value()
+                                    .split(',')
+                                    .map(|s| s.trim().to_owned())
+                                    .filter(|s| !s.is_empty())
+                                    .collect();
+                                if pats.is_empty() {
+                                    return;
+                                }
+                                let lbl = this.rule_label_input.read(cx).value().trim().to_owned();
+                                let action = match this.rule_action_choice {
+                                    RuleActionChoice::Trash => AutoRuleAction::Trash,
+                                    RuleActionChoice::Archive => AutoRuleAction::Archive,
+                                    RuleActionChoice::StripGmailImportant => {
+                                        AutoRuleAction::StripGmailImportant
+                                    }
+                                    RuleActionChoice::CopyLabel => AutoRuleAction::CopyLabel(
+                                        if lbl.is_empty() {
+                                            "Auto-Labeled".into()
+                                        } else {
+                                            lbl
+                                        },
+                                    ),
+                                };
+                                let gmail_only = matches!(
+                                    action,
+                                    AutoRuleAction::StripGmailImportant
+                                        | AutoRuleAction::CopyLabel(_)
+                                );
+                                let rule = AutoRule {
+                                    id: crate::views::signature_editor::make_timestamp_id("rule"),
+                                    name: if name.is_empty() {
+                                        pats.first().cloned().unwrap_or_else(|| "Custom Rule".into())
+                                    } else {
+                                        name
+                                    },
+                                    description: format!("Matches: {}", pats.join(", ")),
+                                    enabled: true,
+                                    gmail_only,
+                                    sender_patterns: pats,
+                                    subject_patterns: Vec::new(),
+                                    exclude_patterns: Vec::new(),
+                                    action,
+                                };
+                                this.store.update(cx, |s, cx| {
+                                    s.save_rule(rule);
+                                    cx.notify();
+                                });
+                                this.rule_name_input
+                                    .update(cx, |i, cx| i.set_value("", window, cx));
+                                this.rule_patterns_input
+                                    .update(cx, |i, cx| i.set_value("", window, cx));
+                                this.rule_label_input
+                                    .update(cx, |i, cx| i.set_value("", window, cx));
+                                this.show_new_rule = false;
+                                cx.notify();
+                            });
+                        },
+                    ));
+                }
+
+                for (idx, rule) in rules.iter().enumerate() {
+                    let sh_tog = store_handle.clone();
+                    let sh_del = store_handle.clone();
+                    let rid_tog = rule.id.clone();
+                    let rid_del = rule.id.clone();
+                    let badge_text = rule.action.badge();
+                    let (badge_bg, badge_fg) = match rule.action {
+                        AutoRuleAction::Trash => (tokens.negative_soft, tokens.negative),
+                        AutoRuleAction::StripGmailImportant => {
+                            (tokens.notice_soft, tokens.notice)
+                        }
+                        _ => (tokens.accent_soft, tokens.accent),
+                    };
+                    let preview_pats = if rule.sender_patterns.len() > 5 {
+                        format!(
+                            "{} +{} more",
+                            rule.sender_patterns[..5].join(", "),
+                            rule.sender_patterns.len() - 5
+                        )
+                    } else {
+                        rule.sender_patterns.join(", ")
+                    };
+
+                    body = body.child(
+                        div()
+                            .id(("settings-rule-card", idx))
+                            .w_full()
+                            .p(px(SP_8))
+                            .rounded(px(RADIUS_MD))
+                            .bg(tokens.surface(SurfaceLayer::Layer1))
+                            .border_1()
+                            .border_color(if rule.enabled {
+                                tokens.border_strong
+                            } else {
+                                tokens.border
+                            })
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(SP_8))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.0))
+                                    .child(
+                                        row_bond(&tokens)
+                                            .child(
+                                                div()
+                                                    .text_size(px(tokens.text(TYPE_BODY_S)))
+                                                    .font_weight(WEIGHT_BOLD)
+                                                    .text_color(tokens.text_primary)
+                                                    .child(rule.name.clone()),
+                                            )
+                                            .child(pill_tag(&tokens, badge_bg, badge_fg, badge_text)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(tokens.text(TYPE_DETAIL)))
+                                            .text_color(tokens.text_secondary)
+                                            .child(rule.description.clone()),
+                                    )
+                                    .when(!preview_pats.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(tokens.text(TYPE_DETAIL)))
+                                                .text_color(tokens.text_muted)
+                                                .child(format!("Senders: {preview_pats}")),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                row_bond(&tokens)
+                                    .child(action_btn(
+                                        ("rule-toggle", idx),
+                                        &tokens,
+                                        ButtonTone::Secondary,
+                                        None,
+                                        Some(if rule.enabled { "Active" } else { "Off" }),
+                                        None,
+                                        rule.enabled,
+                                        move |_, cx| {
+                                            let id = rid_tog.clone();
+                                            sh_tog.update(cx, |s, cx| {
+                                                s.toggle_rule(&id);
+                                                cx.notify();
+                                            });
+                                        },
+                                    ))
+                                    .child(
+                                        kit_btn(
+                                            ("rule-delete", idx),
+                                            ButtonTone::Quiet,
+                                            Some(icons::trash()),
+                                            None,
+                                            Some("Delete rule"),
+                                        )
+                                        .xsmall()
+                                        .on_click(move |_, _, cx| {
+                                            let id = rid_del.clone();
+                                            sh_del.update(cx, |s, cx| {
+                                                s.delete_rule(&id);
+                                                cx.notify();
+                                            });
+                                        }),
+                                    ),
+                            ),
+                    );
+                }
+                body
+            }
         };
 
         let m_tabs = modal.clone();
@@ -1396,6 +1760,7 @@ impl Render for SettingsModal {
                         Tab::new().label("Signatures"),
                         Tab::new().label("Templates"),
                         Tab::new().label("Keybinds"),
+                        Tab::new().label("Rules"),
                     ]),
             )
             .child(action_btn(
