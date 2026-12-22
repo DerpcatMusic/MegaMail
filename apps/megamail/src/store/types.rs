@@ -142,14 +142,16 @@ pub enum ThemePreset {
     Superhuman,
     Paper,
     Midnight,
+    Custom,
 }
 
 impl ThemePreset {
-    pub const ALL: [ThemePreset; 4] = [
+    pub const ALL: [ThemePreset; 5] = [
         ThemePreset::Spectrum,
         ThemePreset::Superhuman,
         ThemePreset::Paper,
         ThemePreset::Midnight,
+        ThemePreset::Custom,
     ];
 
     #[allow(dead_code)]
@@ -159,6 +161,7 @@ impl ThemePreset {
             ThemePreset::Superhuman => "Superhuman",
             ThemePreset::Paper => "Paper",
             ThemePreset::Midnight => "Midnight",
+            ThemePreset::Custom => "Custom",
         }
     }
 
@@ -168,6 +171,30 @@ impl ThemePreset {
             ThemePreset::Superhuman => "Obsidian · Violet",
             ThemePreset::Paper => "Warm linen · Teal",
             ThemePreset::Midnight => "Deep slate · Sky",
+            ThemePreset::Custom => "Your own colors",
+        }
+    }
+}
+
+/// User-defined hex color palette used when [`ThemePreset::Custom`] is active.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomThemeColors {
+    pub bg_canvas: String,
+    pub bg_surface: String,
+    pub accent: String,
+    pub text_primary: String,
+    pub border: String,
+}
+
+impl Default for CustomThemeColors {
+    fn default() -> Self {
+        Self {
+            bg_canvas: "#14161F".into(),
+            bg_surface: "#1C1F2B".into(),
+            accent: "#7C6FFF".into(),
+            text_primary: "#F3F4F8".into(),
+            border: "#2E3347".into(),
         }
     }
 }
@@ -611,6 +638,10 @@ pub struct UserPrefs {
     pub reader_mode: ReaderMode,
     pub dark_mode: Option<bool>,
     pub theme_preset: ThemePreset,
+    pub custom_theme: CustomThemeColors,
+    /// User overrides mapping action/command ID (e.g. `"archive"`, `"compose"`) -> GPUI keystroke
+    /// string (e.g. `"e"`, `"ctrl-k"`, `"shift-d"`).
+    pub custom_keybinds: std::collections::BTreeMap<String, String>,
     pub density: Density,
     pub ui_scale: UiScale,
     pub nav_collapsed: bool,
@@ -627,6 +658,8 @@ impl Default for UserPrefs {
             reader_mode: ReaderMode::Original,
             dark_mode: None,
             theme_preset: ThemePreset::Spectrum,
+            custom_theme: CustomThemeColors::default(),
+            custom_keybinds: std::collections::BTreeMap::new(),
             density: Density::Comfortable,
             ui_scale: UiScale::Default,
             nav_collapsed: false,
@@ -635,5 +668,18 @@ impl Default for UserPrefs {
             show_sender_panel: false,
             auto_advance: true,
         }
+    }
+}
+
+impl UserPrefs {
+    /// Resolve the active shortcut string for a command ID (custom override or built-in default).
+    pub fn effective_shortcut(&self, cmd_id: &str, default: Option<&str>) -> Option<String> {
+        if let Some(custom) = self.custom_keybinds.get(cmd_id) {
+            let trimmed = custom.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+        default.map(str::to_owned)
     }
 }

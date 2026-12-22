@@ -63,6 +63,14 @@ const AUTOMATED_LOCAL: &[&str] = &[
     "automated",
     "robot",
     "bot",
+    "ci",
+    "builds",
+    "deploy",
+    "deployments",
+    "actions",
+    "coderabbit",
+    "dependabot",
+    "renovate",
     "system",
     "support",
     "billing",
@@ -89,6 +97,42 @@ const AUTOMATED_LOCAL: &[&str] = &[
     "status",
     "jobs",
     "careers",
+];
+
+/// Domains whose automated/transactional traffic belongs in `Updates` even when they
+/// include a `List-Unsubscribe` header (e.g. GitHub Actions, CodeRabbit, Cloudflare, Stripe).
+const UPDATE_DOMAINS: &[&str] = &[
+    "github.com",
+    "coderabbit.ai",
+    "cloudflare.com",
+    "vercel.com",
+    "netlify.com",
+    "supabase.io",
+    "supabase.com",
+    "stripe.com",
+    "paypal.com",
+    "linear.app",
+    "sentry.io",
+    "gitlab.com",
+    "bitbucket.org",
+    "npmjs.com",
+    "crates.io",
+    "amazonaws.com",
+    "accounts.google.com",
+    "paddle.com",
+    "lemonsqueezy.com",
+    "gumroad.com",
+    "wise.com",
+];
+
+const NEWSLETTER_DOMAINS: &[&str] = &[
+    "substack.com",
+    "beehiiv.com",
+    "convertkit.com",
+    "buttondown.email",
+    "revue.email",
+    "mailchimp.com",
+    "ghost.io",
 ];
 
 pub fn unix_now() -> i64 {
@@ -195,10 +239,27 @@ impl TriageState {
             return Some(SplitKind::People);
         }
         let local = local_part(&key);
+        let domain = domain_of(&key);
         let lower_name = name.to_ascii_lowercase();
-        if has_list_hint
+        let is_domain_match = |list: &[&str]| {
+            list.iter()
+                .any(|&d| domain == d || domain.ends_with(&format!(".{d}")))
+        };
+
+        // Transactional/CI/dev bots (GitHub Actions, CodeRabbit, Cloudflare, Stripe, etc.)
+        // always belong in Updates even when they carry a List-Unsubscribe header.
+        if is_domain_match(UPDATE_DOMAINS)
+            || lower_name.contains("coderabbit")
+            || lower_name.contains("github actions")
+            || lower_name.contains("dependabot")
+            || lower_name.contains("[bot]")
+        {
+            return Some(SplitKind::Updates);
+        }
+        if is_domain_match(NEWSLETTER_DOMAINS)
+            || has_list_hint
             || matches_word(&local, NEWSLETTER_LOCAL)
-            || ["newsletter", "digest", "weekly"]
+            || ["newsletter", "digest", "weekly", "roundup"]
                 .iter()
                 .any(|w| lower_name.contains(w))
         {

@@ -10,16 +10,10 @@ use std::time::Duration;
 
 use futures::future::BoxFuture;
 use gpui_kit::http_client::{self, AsyncBody, HttpClient};
-use gpui_kit::{AppContext as _, KeyBinding, TaskExt as _, WindowBounds, WindowOptions, px, size};
+use gpui_kit::{AppContext as _, TaskExt as _, WindowBounds, WindowOptions, px, size};
 
 use crate::store::{MailStore, run_mcp_stdio};
 use crate::views::workspace::WorkspaceView;
-use crate::views::{
-    Archive, BackToList, Compose, CycleLayout, CycleReaderMode, Escape, FocusSearch, Forward,
-    NextThread, OpenPalette, OpenSettings, OpenThread, PrevThread, Reply, ReplyAll, ScreenerAllow,
-    ScreenerBlock, SelectAll, SyncNow, ToggleNav, TogglePin, ToggleRead, ToggleShortcuts,
-    ToggleStar, Trash, Undo, Unsubscribe,
-};
 
 const USAGE: &str = "\
 MegaMail — Linux-first native email client (GPUI Fast + Adobe Spectrum 2)
@@ -32,40 +26,6 @@ Usage:
                         Run MCP stdio server in read-only mode
   megamail --help       Show this help text
 ";
-
-fn bind_shortcuts(cx: &mut gpui_kit::App) {
-    cx.bind_keys([
-        KeyBinding::new("j", NextThread, Some("Workspace && !Input")),
-        KeyBinding::new("down", NextThread, Some("Workspace && !Input")),
-        KeyBinding::new("k", PrevThread, Some("Workspace && !Input")),
-        KeyBinding::new("up", PrevThread, Some("Workspace && !Input")),
-        KeyBinding::new("enter", OpenThread, Some("Workspace && !Input")),
-        KeyBinding::new("backspace", BackToList, Some("Workspace && !Input")),
-        KeyBinding::new("escape", Escape, Some("Workspace")),
-        KeyBinding::new("e", Archive, Some("Workspace && !Input")),
-        KeyBinding::new("#", Trash, Some("Workspace && !Input")),
-        KeyBinding::new("s", ToggleStar, Some("Workspace && !Input")),
-        KeyBinding::new("p", TogglePin, Some("Workspace && !Input")),
-        KeyBinding::new("u", ToggleRead, Some("Workspace && !Input")),
-        KeyBinding::new("c", Compose, Some("Workspace && !Input")),
-        KeyBinding::new("r", Reply, Some("Workspace && !Input")),
-        KeyBinding::new("a", ReplyAll, Some("Workspace && !Input")),
-        KeyBinding::new("f", Forward, Some("Workspace && !Input")),
-        KeyBinding::new("y", ScreenerAllow, Some("Workspace && !Input")),
-        KeyBinding::new("n", ScreenerBlock, Some("Workspace && !Input")),
-        KeyBinding::new("f8", CycleLayout, Some("Workspace")),
-        KeyBinding::new("v", CycleReaderMode, Some("Workspace && !Input")),
-        KeyBinding::new("ctrl-b", ToggleNav, Some("Workspace")),
-        KeyBinding::new("ctrl-k", OpenPalette, Some("Workspace")),
-        KeyBinding::new("ctrl-,", OpenSettings, Some("Workspace")),
-        KeyBinding::new("/", FocusSearch, Some("Workspace && !Input")),
-        KeyBinding::new("ctrl-u", Unsubscribe, Some("Workspace")),
-        KeyBinding::new("z", Undo, Some("Workspace && !Input")),
-        KeyBinding::new("?", ToggleShortcuts, Some("Workspace && !Input")),
-        KeyBinding::new("ctrl-r", SyncNow, Some("Workspace")),
-        KeyBinding::new("ctrl-a", SelectAll, Some("Workspace && !Input")),
-    ]);
-}
 
 /// Lightweight async `HttpClient` backed by `ureq` so GPUI Kit's native GPU `TextView::html`
 /// fetches remote `https://` email images off the UI thread without needing WebKitGTK.
@@ -164,7 +124,8 @@ fn main() {
         .with_http_client(Arc::new(UreqHttpClient::new()))
         .run(move |cx| {
         gpui_kit::init(cx);
-        bind_shortcuts(cx);
+        let initial_prefs = crate::store::preferences::load();
+        crate::views::bind_shortcuts(cx, &initial_prefs);
 
         let window_options = WindowOptions {
             window_bounds: Some(WindowBounds::centered(

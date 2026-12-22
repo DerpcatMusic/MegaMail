@@ -7,7 +7,7 @@ use gpui_kit::{
     App, BoxShadow, FontWeight, Hsla, Pixels, Window, WindowAppearance, hsla, point, px, rgb, rgba,
 };
 
-use crate::store::{Density, ThemePreset, UiScale, UserPrefs};
+use crate::store::{CustomThemeColors, Density, ThemePreset, UiScale, UserPrefs};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThemeMode {
@@ -229,7 +229,7 @@ impl S2Tokens {
                 ),
                 (0x0B131E, 0x0B, 0x15),
             ),
-            (ThemePreset::Midnight, ThemeMode::Dark) => (
+            (ThemePreset::Midnight, ThemeMode::Dark) | (ThemePreset::Custom, ThemeMode::Dark) => (
                 [
                     0x070A0F, 0x0E131B, 0x141B26, 0x1D2635, 0x2A3649, 0x3A4961, 0x4E617E, 0x7085A3,
                     0x97ABC8, 0xC2D1E6, 0xEAF1FA, 0xFFFFFF,
@@ -239,6 +239,17 @@ impl S2Tokens {
                     0xF87171, 0x26, 0xFBBF24, 0xFBBF24, 0x24, 0x34D399, 0x34D399, 0x24, 0x38BDF8,
                 ),
                 (0xE0F2FE, 0x10, 0x1A),
+            ),
+            (ThemePreset::Custom, ThemeMode::Light) => (
+                [
+                    0xFFFFFF, 0xF5F6FA, 0xECEEF5, 0xE2E5F0, 0xD4D8E6, 0xC3C9DC, 0xABB3CB, 0x7B84A0,
+                    0x535C77, 0x3E465E, 0x1D2232, 0x0D1019,
+                ],
+                (0x5B52F0, 0x4940D8, 0x1E, 0xFFFFFF),
+                (
+                    0xDC2626, 0x1C, 0xB45309, 0xD97706, 0x1F, 0x047857, 0x10B981, 0x1C, 0x5B52F0,
+                ),
+                (0x1D2232, 0x0B, 0x15),
             ),
         };
         let g = grays.map(hex);
@@ -299,7 +310,98 @@ impl S2Tokens {
         })
     }
 
+    /// Build a custom Spectrum 2 token palette from user-chosen hex colors with automatic
+    /// luminance-derived surface ladder, accessible accent text, and subtle hover/active overlays.
+    pub fn from_custom(
+        custom: &CustomThemeColors,
+        density: Density,
+        ui_scale: UiScale,
+    ) -> Self {
+        let canvas = parse_css_color(&custom.bg_canvas).unwrap_or_else(|| hex(0x14161F));
+        let surface = parse_css_color(&custom.bg_surface).unwrap_or_else(|| hex(0x1C1F2B));
+        let accent = parse_css_color(&custom.accent).unwrap_or_else(|| hex(0x7C6FFF));
+        let ink = parse_css_color(&custom.text_primary).unwrap_or_else(|| hex(0xF3F4F8));
+        let border = parse_css_color(&custom.border).unwrap_or_else(|| hex(0x2E3347));
+
+        let is_dark = hs_luma(surface) < 0.45;
+        let mode = if is_dark {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
+        };
+        let mut t = Self::for_preset(mode, ThemePreset::Custom, density, ui_scale);
+
+        let mix = |a: Hsla, b: Hsla, w: f32| -> Hsla {
+            let ar = a.to_rgb();
+            let br = b.to_rgb();
+            let t = w.clamp(0.0, 1.0);
+            gpui_kit::Rgba {
+                r: ar.r + (br.r - ar.r) * t,
+                g: ar.g + (br.g - ar.g) * t,
+                b: ar.b + (br.b - ar.b) * t,
+                a: 1.0,
+            }
+            .into()
+        };
+
+        if is_dark {
+            t.gray_25 = mix(canvas, hex(0x000000), 0.25);
+            t.gray_50 = canvas;
+            t.gray_75 = surface;
+            t.gray_100 = mix(surface, border, 0.48);
+            t.gray_200 = border;
+            t.gray_300 = mix(border, ink, 0.12);
+            t.gray_400 = mix(border, ink, 0.24);
+            t.gray_500 = mix(surface, ink, 0.45);
+            t.gray_600 = mix(surface, ink, 0.62);
+            t.gray_700 = mix(surface, ink, 0.80);
+            t.gray_800 = ink;
+            t.gray_900 = mix(ink, hex(0xFFFFFF), 0.35);
+            t.hover_bg = ink.opacity(0.07);
+            t.active_bg = hex(0x000000).opacity(0.45);
+        } else {
+            t.gray_25 = surface;
+            t.gray_50 = canvas;
+            t.gray_75 = mix(canvas, border, 0.35);
+            t.gray_100 = mix(canvas, border, 0.65);
+            t.gray_200 = border;
+            t.gray_300 = mix(border, ink, 0.12);
+            t.gray_400 = mix(border, ink, 0.25);
+            t.gray_500 = mix(surface, ink, 0.45);
+            t.gray_600 = mix(surface, ink, 0.62);
+            t.gray_700 = mix(surface, ink, 0.78);
+            t.gray_800 = ink;
+            t.gray_900 = mix(ink, hex(0x000000), 0.35);
+            t.hover_bg = ink.opacity(0.06);
+            t.active_bg = hex(0x000000).opacity(0.28);
+        }
+
+        t.accent = accent;
+        t.accent_hover = if is_dark {
+            mix(accent, hex(0xFFFFFF), 0.16)
+        } else {
+            mix(accent, hex(0x000000), 0.14)
+        };
+        t.accent_soft = accent.opacity(if is_dark { 0.18 } else { 0.14 });
+        t.on_accent = if hs_luma(accent) > 0.52 {
+            hex(0x0D1017)
+        } else {
+            hex(0xFFFFFF)
+        };
+        t.border = border;
+        t.border_strong = t.gray_400;
+        t.text_primary = t.gray_800;
+        t.text_secondary = t.gray_700;
+        t.text_muted = t.gray_600;
+        t.selected_bg = accent.opacity(if is_dark { 0.22 } else { 0.14 });
+        t.selected_fg = t.gray_900;
+        t
+    }
+
     pub fn from_prefs(window: &Window, prefs: &UserPrefs) -> Self {
+        if prefs.theme_preset == ThemePreset::Custom {
+            return Self::from_custom(&prefs.custom_theme, prefs.density, prefs.ui_scale);
+        }
         let is_dark = prefs.dark_mode.unwrap_or_else(|| {
             matches!(
                 window.appearance(),
@@ -315,6 +417,24 @@ impl S2Tokens {
             prefs.theme_preset,
             prefs.density,
             prefs.ui_scale,
+        )
+    }
+
+    /// Preview swatch `(surface_bg, elevated_bg, accent)` for a theme preset card in Settings.
+    pub fn preset_swatch_for(
+        mode: ThemeMode,
+        preset: ThemePreset,
+        custom: &CustomThemeColors,
+    ) -> (Hsla, Hsla, Hsla) {
+        let t = if preset == ThemePreset::Custom {
+            Self::from_custom(custom, Density::Comfortable, UiScale::Default)
+        } else {
+            Self::for_preset(mode, preset, Density::Comfortable, UiScale::Default)
+        };
+        (
+            t.surface(SurfaceLayer::Layer1),
+            t.surface(SurfaceLayer::Layer2),
+            t.accent,
         )
     }
 
@@ -796,6 +916,11 @@ pub fn blend_rgb8(fg: [u8; 3], alpha: f32, bg: [u8; 3]) -> [u8; 3] {
         (fg[1] as f32 * a + bg[1] as f32 * (1.0 - a)).round() as u8,
         (fg[2] as f32 * a + bg[2] as f32 * (1.0 - a)).round() as u8,
     ]
+}
+
+fn hs_luma(c: Hsla) -> f32 {
+    let r = c.to_rgb();
+    0.2126 * r.r + 0.7152 * r.g + 0.0722 * r.b
 }
 
 pub fn rgb8_luminance(c: [u8; 3]) -> f32 {

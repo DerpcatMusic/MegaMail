@@ -3,6 +3,7 @@
 
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -20,8 +21,8 @@ use gpui_kit::{
 };
 
 use crate::store::{
-    ActionTarget, Density, DmarcStatus, FilterMode, FolderKind, LayoutMode, MailAction, MailStore,
-    SnoozePreset, SortMode, SplitKind, ThreadRow, UiScale,
+    ActionTarget, DmarcStatus, FilterMode, FolderKind, LayoutMode, MailAction, MailStore,
+    SnoozePreset, SortMode, SplitKind, ThreadRow,
 };
 use crate::ui::atoms::{
     date_group_header, empty_state, hairline_h, hairline_v, kit_btn, pill_tag, row_bond, row_peer,
@@ -170,12 +171,13 @@ enum ListEntry {
 }
 
 fn build_list_entries(
-    threads: &[ThreadRow],
+    threads: &[Arc<ThreadRow>],
     header_h: f32,
     row_h: f32,
-) -> (Vec<ListEntry>, Rc<Vec<Size<Pixels>>>) {
+) -> (Vec<ListEntry>, Rc<Vec<Size<Pixels>>>, Vec<usize>) {
     let mut entries = Vec::with_capacity(threads.len() + 4);
     let mut sizes = Vec::with_capacity(threads.len() + 4);
+    let mut thread_to_entry = vec![0usize; threads.len()];
 
     let mut i = 0;
     while i < threads.len() {
@@ -203,13 +205,14 @@ fn build_list_entries(
         });
         sizes.push(size(px(1.0), px(header_h)));
         for idx in i..end {
+            thread_to_entry[idx] = entries.len();
             entries.push(ListEntry::Thread(idx));
             sizes.push(size(px(1.0), px(row_h)));
         }
         i = end;
     }
 
-    (entries, Rc::new(sizes))
+    (entries, Rc::new(sizes), thread_to_entry)
 }
 
 pub struct ThreadListView {
@@ -217,10 +220,11 @@ pub struct ThreadListView {
     search_input: Entity<InputState>,
     scroll_handle: VirtualListScrollHandle,
     cached_version: u64,
-    cached_density: Density,
-    cached_scale: UiScale,
+    cached_row_height_bits: u32,
+    cached_header_height_bits: u32,
     entries: Vec<ListEntry>,
     item_sizes: Rc<Vec<Size<Pixels>>>,
+    thread_to_entry: Vec<usize>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -256,10 +260,11 @@ impl ThreadListView {
             search_input,
             scroll_handle: VirtualListScrollHandle::new(),
             cached_version: u64::MAX,
-            cached_density: Density::Comfortable,
-            cached_scale: UiScale::Default,
+            cached_row_height_bits: 0,
+            cached_header_height_bits: 0,
             entries: Vec::new(),
             item_sizes: Rc::new(Vec::new()),
+            thread_to_entry: Vec::new(),
             _subscriptions: vec![sub_input, sub_store],
         }
     }
@@ -278,11 +283,7 @@ impl ThreadListView {
         let Some(thread_idx) = threads.iter().position(|t| t.id == sel_id) else {
             return;
         };
-        if let Some(entry_idx) = self
-            .entries
-            .iter()
-            .position(|e| matches!(e, ListEntry::Thread(i) if *i == thread_idx))
-        {
+        if let Some(&entry_idx) = self.thread_to_entry.get(thread_idx) {
             self.scroll_handle
                 .scroll_to_item(entry_idx, ScrollStrategy::Nearest);
         }
@@ -299,7 +300,7 @@ impl ThreadListView {
         let selected_id = store.selected_thread_id();
         let is_screener = store.active_split() == SplitKind::Screener;
         let any_checked = store.checked_count() > 0;
-        let move_targets = store.available_move_targets();
+        let move_targets: Rc<[FolderKind]> = Rc::from(store.available_move_targets());
         let threads = store.visible_threads();
 
         let store_handle = self.store.clone();
@@ -321,14 +322,14 @@ impl ThreadListView {
                         Some(
                             render_thread_row(
                                 *thread_idx,
-                                row,
+                                row.as_ref(),
                                 selected,
                                 checked,
                                 pinned,
                                 is_vip,
                                 any_checked,
                                 is_screener,
-                                &move_targets,
+                                Rc::clone(&move_targets),
                                 &tokens,
                                 store_handle.clone(),
                                 list_entity.clone(),
@@ -352,7 +353,7 @@ fn render_thread_row(
     is_vip: bool,
     any_checked: bool,
     is_screener: bool,
-    move_targets: &[FolderKind],
+    move_targets: Rc<[FolderKind]>,
     tokens: &S2Tokens,
     store: Entity<MailStore>,
     list_entity: Entity<ThreadListView>,
@@ -500,7 +501,7 @@ fn render_thread_row(
     let list_ctx = list_entity;
     let tid_ctx = tid;
     let sender_email_ctx = row.sender_email.clone();
-    let move_targets_ctx = move_targets.to_vec();
+    let move_targets_ctx = move_targets;
     let starred_ctx = row.starred;
     let unread_ctx = row.unread;
     let pinned_ctx = pinned;
@@ -916,7 +917,7 @@ fn render_thread_row(
             }
             menu = menu.separator();
 
-            for dest in &move_targets_ctx {
+            for dest in move_targets_ctx.iter() {
                 if matches!(dest, FolderKind::Archive | FolderKind::Trash) {
                     continue;
                 }
@@ -951,28 +952,27 @@ impl Render for ThreadListView {
         let active_filter = store.filter_mode();
         let active_sort = store.sort_mode();
         let checked_count = store.checked_count();
-        let move_targets = store.available_move_targets();
-        let split_counts: Vec<(SplitKind, usize)> = SplitKind::ALL
-            .into_iter()
-            .map(|s| (s, store.split_count(s)))
-            .collect();
+        let move_targets = (checked_count > 0).then(|| store.available_move_targets());
+        let split_counts = show_splits.then(|| SplitKind::ALL.map(|s| (s, store.split_count(s))));
         let list_ver = store.list_version();
         let threads_snapshot = store.visible_threads();
         let thread_count = threads_snapshot.len();
+        let header_h = tokens.date_header_height();
+        let row_h = tokens.row_height();
+        let row_h_bits = row_h.to_bits();
+        let header_h_bits = header_h.to_bits();
         if self.cached_version != list_ver
-            || self.cached_density != prefs.density
-            || self.cached_scale != prefs.ui_scale
+            || self.cached_row_height_bits != row_h_bits
+            || self.cached_header_height_bits != header_h_bits
         {
-            let (entries, item_sizes) = build_list_entries(
-                threads_snapshot,
-                tokens.date_header_height(),
-                tokens.row_height(),
-            );
+            let (entries, item_sizes, thread_to_entry) =
+                build_list_entries(threads_snapshot, header_h, row_h);
             self.entries = entries;
             self.item_sizes = item_sizes;
+            self.thread_to_entry = thread_to_entry;
             self.cached_version = list_ver;
-            self.cached_density = prefs.density;
-            self.cached_scale = prefs.ui_scale;
+            self.cached_row_height_bits = row_h_bits;
+            self.cached_header_height_bits = header_h_bits;
         }
         let item_sizes = self.item_sizes.clone();
         let has_query = !store.search_query().trim().is_empty();
@@ -1077,7 +1077,7 @@ impl Render for ThreadListView {
             ));
 
         // Idiomatic pill TabBar for Inbox Splits
-        let split_bar = show_splits.then(|| {
+        let split_bar = split_counts.map(|split_counts| {
             let sh = store_handle.clone();
             let tabs = TabBar::new("inbox-split-tabs")
                 .pill()
@@ -1141,11 +1141,10 @@ impl Render for ThreadListView {
         };
 
         // Mass Action / Bulk Relabel bar routed through MailAction + ActionTarget::Selection
-        let bulk_bar = (checked_count > 0).then(|| {
+        let bulk_bar = move_targets.map(|targets| {
             let sh_all = store_handle.clone();
             let sh_move = store_handle.clone();
             let sh_clear = store_handle.clone();
-            let targets = move_targets.clone();
             let all_selected = thread_count > 0 && checked_count >= thread_count;
 
             let bulk_actions: [(&str, IconName, &str, MailAction); 5] = [

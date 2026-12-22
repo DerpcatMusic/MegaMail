@@ -308,7 +308,7 @@ fn palette_row(
     icon: IconName,
     title: impl Into<gpui_kit::SharedString>,
     category: &'static str,
-    shortcut: Option<&'static str>,
+    shortcut: Option<String>,
     cmd: PaletteCommand,
     entity: Entity<CommandPaletteView>,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
@@ -362,7 +362,7 @@ fn palette_row(
                 })
                 .child(category),
         )
-        .when_some(shortcut, |el, k| el.child(kbd_hint(tokens, k)))
+        .when_some(shortcut, |el, k| el.child(kbd_hint(tokens, &k)))
 }
 
 impl Render for CommandPaletteView {
@@ -426,6 +426,10 @@ impl Render for CommandPaletteView {
             let dyn_offset = self.dynamic_items.len();
             for (pos, &idx) in self.filtered.iter().enumerate() {
                 let item = &STATIC_COMMANDS[idx];
+                let effective_shortcut = self
+                    .prefs
+                    .effective_shortcut(item.id, item.shortcut)
+                    .map(|k| crate::views::display_keystroke(&k));
                 list = list.child(palette_row(
                     item.id,
                     &tokens,
@@ -434,7 +438,7 @@ impl Render for CommandPaletteView {
                     item.icon.clone(),
                     item.label,
                     item.category,
-                    item.shortcut,
+                    effective_shortcut,
                     item.action.clone(),
                     entity.clone(),
                 ));

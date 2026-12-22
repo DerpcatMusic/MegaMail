@@ -30,6 +30,7 @@ use futures::channel::mpsc::UnboundedSender;
 use gpui_kit::RenderImage;
 use image::{Frame, RgbaImage};
 use kurbo::{Affine, Rect};
+use parley::{Affinity, Cursor, Selection};
 use peniko::Fill;
 use smallvec::SmallVec;
 
@@ -148,6 +149,16 @@ pub struct LinkHitBox {
     pub w: f32,
     pub h: f32,
     pub href: String,
+}
+
+/// Text selection highlight rectangle in CSS pixels relative to the document origin `(0, 0)`.
+/// Rendered directly as GPU quads in GPUI so drag selection never triggers Vello CPU tile repaints.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SelectionRect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
 }
 
 /// Thread-safe (`Send + Sync`) rasterized Blitz snapshot ready for zero-copy GPU display
@@ -474,6 +485,7 @@ pub struct BlitzEmailSurface {
     pub hovered_link: Option<String>,
     pub selection_anchor: Option<(NodeId, usize)>,
     selection_focus: Option<(NodeId, usize)>,
+    pub selection_rects: Vec<SelectionRect>,
     pub is_dragging: bool,
 }
 
@@ -504,9 +516,40 @@ impl BlitzEmailSurface {
         surface
     }
 
+    /// Parse, sanitize, and resolve an interactive Blitz DOM for text selection while reusing
+    /// already-rasterized snapshot tiles so first-drag hydration performs zero CPU tile repaints.
+    /// Falls back to rasterizing tiles only when `existing_tiles` is empty.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_for_selection(
+        raw_html: &str,
+        css_width: f32,
+        scale: f32,
+        zoom: f32,
+        images_allowed: bool,
+        dark_adapt: bool,
+        theme: BlitzThemeColors,
+        wakeup_tx: Option<UnboundedSender<()>>,
+        existing_tiles: Vec<RenderedTile>,
+    ) -> Self {
+        let mut surface = Self::load_unpainted(
+            raw_html,
+            css_width,
+            scale,
+            zoom,
+            images_allowed,
+            dark_adapt,
+            theme,
+            wakeup_tx,
+        );
+        if existing_tiles.is_empty() {
+            surface.repaint_tiles();
+        } else {
+            surface.tiles = existing_tiles;
+        }
+        surface
+    }
+
     /// Parse, sanitize, resolve, and adapt appearance WITHOUT rasterizing tiles yet.
-    /// Used when lazily hydrating an interactive surface on drag start so selection can be
-    /// applied before the single tile paint (eliminating 2-3 back-to-back Vello CPU paints).
     #[allow(clippy::too_many_arguments)]
     pub fn load_unpainted(
         raw_html: &str,
@@ -571,6 +614,7 @@ impl BlitzEmailSurface {
             hovered_link: None,
             selection_anchor: None,
             selection_focus: None,
+            selection_rects: Vec::new(),
             is_dragging: false,
         };
         surface.resolve_layout();
@@ -611,6 +655,7 @@ impl BlitzEmailSurface {
     fn resolve_and_paint(&mut self) {
         self.resolve_layout();
         self.repaint_tiles();
+        self.recompute_selection_rects();
     }
 
     fn resolve_layout(&mut self) {
@@ -722,7 +767,18 @@ impl BlitzEmailSurface {
     }
 
     /// Rasterize the resolved Blitz document into vertical BGRA `RenderImage` tiles.
+    ///
+    /// Temporarily suspends any active DOM text selection during rasterization so selection
+    /// highlights are never baked into tile textures (GPUI renders `selection_rects` as
+    /// live GPU overlays on top of the tiles instead).
     pub fn repaint_tiles(&mut self) {
+        let saved_selection = if self.doc.has_text_selection() {
+            self.doc.clear_text_selection();
+            self.selection_anchor.zip(self.selection_focus)
+        } else {
+            None
+        };
+
         let eff_scale = (self.scale * self.zoom).clamp(0.5, 4.0);
         let tile_css_w = self.render_css_w.max(self.css_width);
         let phys_w = (tile_css_w * eff_scale).round().max(1.0) as u32;
@@ -775,6 +831,10 @@ impl BlitzEmailSurface {
             y_css += TILE_HEIGHT_CSS;
         }
         self.tiles = tiles;
+
+        if let Some(((a_node, a_off), (f_node, f_off))) = saved_selection {
+            self.doc.set_text_selection(a_node, a_off, f_node, f_off);
+        }
     }
 
     /// Extract all `<a href>` bounding boxes in CSS coordinates for instant snapshot hit-testing.
@@ -841,11 +901,86 @@ impl BlitzEmailSurface {
         None
     }
 
-    /// Anchor native text selection at a CSS point without repainting tiles.
+    /// Recompute CSS-space selection highlight rectangles directly from Parley's inline
+    /// text layout geometry (`< 0.05 ms`, zero Vello CPU tile rasterization).
+    fn recompute_selection_rects(&mut self) {
+        self.selection_rects.clear();
+        let ranges = self.doc.get_text_selection_ranges();
+        if ranges.is_empty() {
+            return;
+        }
+
+        for (node_id, sel_start, sel_end) in ranges {
+            if sel_start == sel_end {
+                continue;
+            }
+            let Some(node) = self.doc.get_node(node_id) else {
+                continue;
+            };
+            if !node.flags.is_inline_root() {
+                continue;
+            }
+            let Some(el) = node.element_data() else {
+                continue;
+            };
+            let Some(text_layout) = el.inline_layout_data.as_deref() else {
+                continue;
+            };
+            let Some(layout_data) = node.try_layout_data() else {
+                continue;
+            };
+            let Some(bbox) = self.doc.get_client_bounding_rect(node_id) else {
+                continue;
+            };
+
+            // `get_client_bounding_rect` returns CSS-pixel border-box coordinates with
+            // node/ancestor scroll offsets already applied. Add border + padding + Parley's
+            // subpixel and vertical-centering block offsets to match `blitz-paint`'s
+            // `draw_inline_layout` origin exactly.
+            let final_layout = &layout_data.final_layout;
+            let origin_x = bbox.x as f32
+                + final_layout.border.left
+                + final_layout.padding.left
+                + text_layout.content_box_subpixel_offset.x;
+            let origin_y = bbox.y as f32
+                + final_layout.border.top
+                + final_layout.padding.top
+                + text_layout.content_box_subpixel_offset.y
+                + text_layout.block_offset;
+
+            // Parley's `Layout` stores geometry in physical/scaled pixels (`layout.scale()`
+            // equals `viewport.hidpi_scale`), so divide by `layout.scale()` to recover exact
+            // CSS coordinates at any HiDPI scale or zoom level.
+            let layout_scale = text_layout.layout.scale();
+            if !layout_scale.is_finite() || layout_scale <= 0.0 {
+                continue;
+            }
+            let inv_scale = 1.0 / layout_scale;
+
+            let anchor =
+                Cursor::from_byte_index(&text_layout.layout, sel_start, Affinity::Downstream);
+            let focus = Cursor::from_byte_index(&text_layout.layout, sel_end, Affinity::Downstream);
+            let selection = Selection::new(anchor, focus);
+
+            selection.geometry_with(&text_layout.layout, |rect, _line_idx| {
+                let x = origin_x + rect.x0 as f32 * inv_scale;
+                let y = origin_y + rect.y0 as f32 * inv_scale;
+                let w = (rect.x1 - rect.x0) as f32 * inv_scale;
+                let h = (rect.y1 - rect.y0) as f32 * inv_scale;
+                if x.is_finite() && y.is_finite() && w > 0.5 && h > 0.5 {
+                    self.selection_rects.push(SelectionRect { x, y, w, h });
+                }
+            });
+        }
+    }
+
+    /// Begin native text selection at a CSS point on the rendered email surface.
+    /// Never repaints tiles; only recomputes GPU overlay rectangles.
     /// Returns `true` if a previously visible selection highlight was cleared.
-    pub fn begin_selection_unpainted(&mut self, local_x: f32, local_y: f32) -> bool {
-        let had_selection = self.doc.has_text_selection();
+    pub fn begin_selection(&mut self, local_x: f32, local_y: f32) -> bool {
+        let had_selection = self.doc.has_text_selection() || !self.selection_rects.is_empty();
         self.doc.clear_text_selection();
+        self.selection_rects.clear();
         self.is_dragging = true;
         if let Some((node_id, offset)) = self.doc.find_text_position(local_x, local_y) {
             self.selection_anchor = Some((node_id, offset));
@@ -856,44 +991,35 @@ impl BlitzEmailSurface {
             self.selection_anchor = None;
             self.selection_focus = None;
         }
+        self.recompute_selection_rects();
         had_selection
     }
 
-    /// Begin native text selection at a point on the rendered email surface.
-    /// Only repaints tiles when an existing visible selection was cleared.
-    pub fn begin_selection(&mut self, local_x: f32, local_y: f32) -> bool {
-        let changed = self.begin_selection_unpainted(local_x, local_y);
-        if changed {
-            self.repaint_tiles();
-        }
-        changed
-    }
-
-    /// Extend active text selection to a CSS point without repainting tiles yet.
-    /// Returns `true` only when the resolved selection focus actually changed.
-    pub fn extend_selection_unpainted(&mut self, local_x: f32, local_y: f32) -> bool {
-        if !self.is_dragging || self.selection_anchor.is_none() {
+    /// Extend active text selection while dragging the mouse.
+    /// Never repaints tiles; recomputes GPU overlay rectangles only when focus changes.
+    pub fn extend_selection(&mut self, local_x: f32, local_y: f32) -> bool {
+        if !self.is_dragging {
             return false;
         }
         let Some((node_id, offset)) = self.doc.find_text_position(local_x, local_y) else {
             return false;
         };
+        // If mouse-down landed in empty margin/padding just outside a text run, lazily
+        // anchor as soon as the pointer enters selectable text.
+        if self.selection_anchor.is_none() {
+            self.selection_anchor = Some((node_id, offset));
+            self.selection_focus = Some((node_id, offset));
+            self.doc
+                .set_text_selection(node_id, offset, node_id, offset);
+            return false;
+        }
         if self.selection_focus == Some((node_id, offset)) {
             return false;
         }
         self.selection_focus = Some((node_id, offset));
         self.doc.update_selection_focus(node_id, offset);
+        self.recompute_selection_rects();
         true
-    }
-
-    /// Extend active text selection while dragging the mouse.
-    /// Only repaints tiles when the text focus position actually changed.
-    pub fn extend_selection(&mut self, local_x: f32, local_y: f32) -> bool {
-        if self.extend_selection_unpainted(local_x, local_y) {
-            self.repaint_tiles();
-            return true;
-        }
-        false
     }
 
     /// Finish drag selection.
@@ -901,13 +1027,17 @@ impl BlitzEmailSurface {
         self.is_dragging = false;
     }
 
-    /// Clear selection highlight.
+    /// Clear selection highlight without repainting tiles.
     pub fn clear_selection(&mut self) {
-        if self.doc.has_text_selection() {
+        if self.doc.has_text_selection()
+            || !self.selection_rects.is_empty()
+            || self.selection_anchor.is_some()
+        {
             self.doc.clear_text_selection();
             self.selection_anchor = None;
             self.selection_focus = None;
-            self.repaint_tiles();
+            self.selection_rects.clear();
+            self.is_dragging = false;
         }
     }
 
@@ -1736,6 +1866,162 @@ mod tests {
         assert!(!surface.begin_selection(24.0, 24.0));
         // Repeating extend at the exact same point -> focus unchanged, no repaint.
         assert!(!surface.extend_selection(24.0, 24.0));
+    }
+
+    #[test]
+    fn selection_rects_single_and_multi_paragraph_zero_tile_repaints_and_fast() {
+        let html = r#"
+        <html><body style="margin:0;padding:16px;font-size:16px;line-height:1.5;">
+          <p id="p1" style="margin:0 0 12px 0;">First paragraph with <strong>bold inline span</strong> and trailing words for selection.</p>
+          <p id="p2" style="margin:0 0 12px 0;">Second paragraph underneath so multi-paragraph drag selection emits multiple rects.</p>
+          <p id="p3" style="margin:0;">Third paragraph to verify sustained high-frequency drag performance across lines.</p>
+        </body></html>"#;
+
+        let theme = BlitzThemeColors {
+            dark_ui: false,
+            canvas: [255, 255, 255],
+            surface_elevated: [245, 245, 245],
+            fg: [20, 20, 20],
+            fg_muted: [100, 100, 100],
+            link: [20, 115, 230],
+            border: [220, 220, 220],
+        };
+
+        // Render initial snapshot once, then hydrate interactive surface via `new_for_selection`
+        // reusing those exact tiles (zero CPU rasterization on drag start).
+        let snap = render_blitz_snapshot(html, 640.0, 1.0, 1.0, false, false, theme, None);
+        assert!(!snap.tiles.is_empty(), "snapshot must produce tiles");
+        let original_tiles: Vec<Arc<RenderImage>> =
+            snap.tiles.iter().map(|t| Arc::clone(&t.image)).collect();
+
+        let mut surface = BlitzEmailSurface::new_for_selection(
+            html, 640.0, 1.0, 1.0, false, false, theme, None, snap.tiles,
+        );
+        assert_eq!(surface.tiles.len(), original_tiles.len());
+        for (tile, orig) in surface.tiles.iter().zip(&original_tiles) {
+            assert!(
+                Arc::ptr_eq(&tile.image, orig),
+                "new_for_selection must reuse snapshot tiles without repainting"
+            );
+        }
+
+        // Single-paragraph selection (across inline <strong> span).
+        surface.begin_selection(20.0, 26.0);
+        assert!(
+            surface.extend_selection(360.0, 26.0),
+            "extending across first paragraph should update focus"
+        );
+        assert!(
+            !surface.selection_rects.is_empty(),
+            "single-paragraph selection must produce highlight rects"
+        );
+        for r in &surface.selection_rects {
+            assert!(r.w > 0.5 && r.h > 0.5, "invalid rect dimensions: {r:?}");
+            assert!(
+                r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= surface.render_css_w + 8.0,
+                "selection rect out of CSS bounds: {r:?}"
+            );
+        }
+
+        // Multi-paragraph selection across p1 -> p2 -> p3.
+        assert!(
+            surface.extend_selection(240.0, 62.0),
+            "extending across multiple paragraphs should update focus"
+        );
+        assert!(
+            surface.selection_rects.len() >= 2,
+            "multi-paragraph selection should emit >= 2 rects, got {:?}",
+            surface.selection_rects
+        );
+        assert!(
+            surface
+                .selected_text()
+                .is_some_and(|t| t.contains("First") && t.contains("Second")),
+            "expected multi-paragraph selected text, got {:?}",
+            surface.selected_text()
+        );
+
+        // Benchmark 100 extend_selection updates (alternating drag focus across paragraphs).
+        let start = std::time::Instant::now();
+        let mut updates = 0usize;
+        for i in 0..100 {
+            let x = 40.0 + ((i * 37) % 360) as f32;
+            let y = 26.0 + ((i % 3) as f32) * 36.0;
+            if surface.extend_selection(x, y) {
+                updates += 1;
+            }
+        }
+        let elapsed = start.elapsed();
+        let avg_ms = elapsed.as_secs_f64() * 1000.0 / 100.0;
+        assert!(
+            updates >= 50,
+            "expected >= 50 distinct focus updates, got {updates}"
+        );
+        assert!(
+            avg_ms < 5.0,
+            "extend_selection must run in < 5ms per update, got {avg_ms:.3}ms (total {:?})",
+            elapsed
+        );
+        eprintln!(
+            "selection perf: 100 drag moves ({updates} focus updates) in {:.3}ms ({:.4}ms/update)",
+            elapsed.as_secs_f64() * 1000.0,
+            avg_ms
+        );
+
+        // Zero tile repaints across all 100 selection updates!
+        for (tile, orig) in surface.tiles.iter().zip(&original_tiles) {
+            assert!(
+                Arc::ptr_eq(&tile.image, orig),
+                "extend_selection must never repaint tiles"
+            );
+        }
+
+        // Clearing selection empties selection_rects with zero tile repaints.
+        surface.clear_selection();
+        assert!(
+            surface.selection_rects.is_empty(),
+            "clear_selection must empty selection_rects"
+        );
+        assert!(surface.selected_text().is_none());
+        for (tile, orig) in surface.tiles.iter().zip(&original_tiles) {
+            assert!(
+                Arc::ptr_eq(&tile.image, orig),
+                "clear_selection must never repaint tiles"
+            );
+        }
+    }
+
+    #[test]
+    fn selection_rects_stay_in_css_coordinates_under_hidpi_and_zoom() {
+        let html = r#"
+        <html><body style="margin:0;padding:16px;font-size:14px;line-height:1.5;">
+          <p style="margin:0;">HiDPI 2x zoomed 1.5x text selection coordinate normalization check.</p>
+        </body></html>"#;
+
+        let theme = BlitzThemeColors {
+            dark_ui: false,
+            canvas: [255, 255, 255],
+            surface_elevated: [245, 245, 245],
+            fg: [20, 20, 20],
+            fg_muted: [100, 100, 100],
+            link: [20, 115, 230],
+            border: [220, 220, 220],
+        };
+
+        // eff_scale = 2.0 * 1.5 = 3.0 -> Parley layout coords are 3x CSS coords;
+        // selection_rects must be divided by layout.scale() back into CSS coordinates.
+        let mut surface =
+            BlitzEmailSurface::load_unpainted(html, 640.0, 2.0, 1.5, false, false, theme, None);
+        surface.begin_selection(20.0, 24.0);
+        assert!(surface.extend_selection(360.0, 24.0));
+        assert!(!surface.selection_rects.is_empty());
+        for r in &surface.selection_rects {
+            assert!(r.w > 0.5 && r.h > 0.5, "invalid rect: {r:?}");
+            assert!(
+                r.x + r.w <= 640.0 + 4.0 && r.h < 60.0,
+                "selection rect leaked physical scale instead of CSS coords: {r:?}"
+            );
+        }
     }
 
     #[test]

@@ -4,28 +4,34 @@
 //! [`SignatureForm`], [`TemplateForm`], and [`STATIC_COMMANDS`].
 
 use gpui_kit::component::Sizable as _;
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement as _,
-    IntoElement, KeyDownEvent, ParentElement as _, Render, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Window, div, px,
+    App, AppContext as _, Context, Div, Entity, EventEmitter, FocusHandle, Focusable,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
 
-use crate::store::{Density, LayoutMode, MailStore, ReaderMode, ThemePreset, UiScale};
+use crate::store::{
+    CustomThemeColors, Density, LayoutMode, MailStore, ReaderMode, ThemePreset, UiScale,
+};
 use crate::ui::atoms::{
     DialogAlign, DialogBodyMode, DialogConfig, DialogHeight, account_default_row, action_btn,
-    dialog_shell, hairline_h, kbd_hint, kit_btn, library_item_card, row_bond, section_header,
-    setting_row,
+    dialog_shell, hairline_h, input_shell, kbd_hint, kit_btn, library_item_card, row_bond,
+    row_peer, section_header, setting_row,
 };
 use crate::ui::icons;
 use crate::ui::motion;
 use crate::ui::tokens::{
     ButtonTone, RADIUS_MD, RADIUS_PILL, S2Tokens, SP_4, SP_6, SP_8, SP_12, SP_16, SurfaceLayer,
-    TYPE_BODY_S, TYPE_DETAIL, TYPE_TITLE_M, TYPE_TITLE_S, WEIGHT_BOLD, parse_css_color,
+    TYPE_BODY_S, TYPE_DETAIL, TYPE_TITLE_M, TYPE_TITLE_S, WEIGHT_BOLD, WEIGHT_MEDIUM,
+    parse_css_color,
 };
-use crate::views::command_palette::STATIC_COMMANDS;
 use crate::views::signature_editor::{SignatureForm, TemplateForm, signature_subtitle};
+use crate::views::{
+    Escape, KEYBIND_SPECS, bind_shortcuts, display_keystroke, format_keystroke_for_binding,
+};
 
 /// Events emitted by [`SettingsModal`].
 #[derive(Clone, Debug)]
@@ -38,6 +44,7 @@ enum SettingsTab {
     General,
     Signatures,
     Templates,
+    Keybinds,
 }
 
 impl SettingsTab {
@@ -46,6 +53,7 @@ impl SettingsTab {
             SettingsTab::General => 0,
             SettingsTab::Signatures => 1,
             SettingsTab::Templates => 2,
+            SettingsTab::Keybinds => 3,
         }
     }
 
@@ -53,10 +61,19 @@ impl SettingsTab {
         match i {
             1 => SettingsTab::Signatures,
             2 => SettingsTab::Templates,
+            3 => SettingsTab::Keybinds,
             _ => SettingsTab::General,
         }
     }
 }
+
+/// Curated starter palettes for the Custom Theme Studio.
+const CUSTOM_THEME_STARTERS: [(&str, &str, &str, &str, &str, &str); 4] = [
+    ("Matari Obsidian", "#111218", "#191B24", "#7C6FFF", "#F4F5FA", "#2A2E3F"),
+    ("Studio Amber", "#161311", "#201B18", "#F59E0B", "#FAF4EC", "#382F29"),
+    ("Emerald Console", "#0D1614", "#13201D", "#10B981", "#ECFDF5", "#243A34"),
+    ("Nordic Paper", "#F2F4F8", "#FFFFFF", "#2563EB", "#111827", "#D5DCE6"),
+];
 
 pub struct SettingsModal {
     focus_handle: FocusHandle,
@@ -64,6 +81,12 @@ pub struct SettingsModal {
     tab: SettingsTab,
     sig_form: SignatureForm,
     tpl_form: TemplateForm,
+    theme_canvas_input: Entity<InputState>,
+    theme_surface_input: Entity<InputState>,
+    theme_accent_input: Entity<InputState>,
+    theme_text_input: Entity<InputState>,
+    theme_border_input: Entity<InputState>,
+    recording_keybind_id: Option<&'static str>,
     _obs: Subscription,
 }
 
@@ -76,6 +99,32 @@ impl SettingsModal {
         let obs = cx.observe(&store, |_, _, cx| cx.notify());
         let sig_form = SignatureForm::new(window, cx);
         let tpl_form = TemplateForm::new(window, cx);
+        let ct = store.read(cx).prefs().custom_theme.clone();
+        let theme_canvas_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("#14161F")
+                .default_value(ct.bg_canvas)
+        });
+        let theme_surface_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("#1C1F2B")
+                .default_value(ct.bg_surface)
+        });
+        let theme_accent_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("#7C6FFF")
+                .default_value(ct.accent)
+        });
+        let theme_text_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("#F3F4F8")
+                .default_value(ct.text_primary)
+        });
+        let theme_border_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("#2E3347")
+                .default_value(ct.border)
+        });
 
         Self {
             focus_handle,
@@ -83,12 +132,78 @@ impl SettingsModal {
             tab: SettingsTab::General,
             sig_form,
             tpl_form,
+            theme_canvas_input,
+            theme_surface_input,
+            theme_accent_input,
+            theme_text_input,
+            theme_border_input,
+            recording_keybind_id: None,
             _obs: obs,
         }
     }
 
+    fn apply_custom_theme_from_inputs(&mut self, cx: &mut Context<Self>) {
+        let colors = CustomThemeColors {
+            bg_canvas: self.theme_canvas_input.read(cx).value().trim().to_owned(),
+            bg_surface: self.theme_surface_input.read(cx).value().trim().to_owned(),
+            accent: self.theme_accent_input.read(cx).value().trim().to_owned(),
+            text_primary: self.theme_text_input.read(cx).value().trim().to_owned(),
+            border: self.theme_border_input.read(cx).value().trim().to_owned(),
+        };
+        self.store.update(cx, |s, cx| {
+            s.set_custom_theme(colors);
+            cx.notify();
+        });
+    }
+
+    fn load_custom_theme_inputs(
+        &mut self,
+        colors: &CustomThemeColors,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (c, s, a, t, b) = (
+            colors.bg_canvas.clone(),
+            colors.bg_surface.clone(),
+            colors.accent.clone(),
+            colors.text_primary.clone(),
+            colors.border.clone(),
+        );
+        self.theme_canvas_input
+            .update(cx, |i, cx| i.set_value(c, window, cx));
+        self.theme_surface_input
+            .update(cx, |i, cx| i.set_value(s, window, cx));
+        self.theme_accent_input
+            .update(cx, |i, cx| i.set_value(a, window, cx));
+        self.theme_text_input
+            .update(cx, |i, cx| i.set_value(t, window, cx));
+        self.theme_border_input
+            .update(cx, |i, cx| i.set_value(b, window, cx));
+    }
+
     fn on_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(cmd_id) = self.recording_keybind_id {
+            cx.stop_propagation();
+            if ev.keystroke.key == "escape" {
+                self.recording_keybind_id = None;
+                cx.notify();
+                return;
+            }
+            if let Some(binding) = format_keystroke_for_binding(&ev.keystroke) {
+                self.recording_keybind_id = None;
+                let updated_prefs = self.store.update(cx, |s, cx| {
+                    s.set_custom_keybind(cmd_id, Some(binding));
+                    let p = s.prefs().clone();
+                    cx.notify();
+                    p
+                });
+                bind_shortcuts(cx, &updated_prefs);
+                cx.notify();
+            }
+            return;
+        }
         if ev.keystroke.key == "escape" {
+            cx.stop_propagation();
             cx.emit(SettingsEvent::Close);
         }
     }
@@ -227,51 +342,6 @@ fn inline_editor_card(
         )
 }
 
-fn render_shortcuts_grid(tokens: &S2Tokens) -> Div {
-    // Include navigation keys not represented as single-fire palette commands alongside STATIC_COMMANDS.
-    let mut rows: Vec<(&'static str, &'static str)> = vec![
-        ("Next / Previous thread", "J / K"),
-        ("Open / Clear selection / Back", "Enter / Esc"),
-        ("Command palette", "Ctrl+K"),
-    ];
-    for spec in STATIC_COMMANDS {
-        if let Some(kbd) = spec.shortcut {
-            rows.push((spec.label, kbd));
-        }
-    }
-
-    let mut grid = div()
-        .w_full()
-        .p(px(SP_8))
-        .rounded(px(RADIUS_MD))
-        .bg(tokens.surface(SurfaceLayer::Layer1))
-        .border_1()
-        .border_color(tokens.border)
-        .flex()
-        .flex_col()
-        .gap(px(SP_6));
-
-    for (desc, keys) in rows {
-        grid = grid.child(
-            div()
-                .w_full()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(SP_8))
-                .child(
-                    div()
-                        .text_size(px(tokens.text(TYPE_DETAIL)))
-                        .text_color(tokens.text_secondary)
-                        .child(desc),
-                )
-                .child(kbd_hint(tokens, keys)),
-        );
-    }
-    grid
-}
-
 impl Render for SettingsModal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let store_r = self.store.read(cx);
@@ -317,7 +387,8 @@ impl Render for SettingsModal {
                     .gap(px(SP_8));
                 for preset in ThemePreset::ALL {
                     let active = prefs.theme_preset == preset;
-                    let (l1, l2, acc) = S2Tokens::preset_swatch(tokens.mode, preset);
+                    let (l1, l2, acc) =
+                        S2Tokens::preset_swatch_for(tokens.mode, preset, &prefs.custom_theme);
                     let sh = store_handle.clone();
                     let hover_bg = tokens.hover_bg;
                     theme_cards = theme_cards.child(
@@ -496,12 +567,185 @@ impl Render for SettingsModal {
                 let sh_pnl = store_handle.clone();
                 let sh_mot = store_handle.clone();
 
+                let m_apply_theme = modal.clone();
+                let m_reset_theme = modal.clone();
+                let custom_theme_panel = (prefs.theme_preset == ThemePreset::Custom).then(|| {
+                    let mut starters = div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(SP_6));
+                    for (idx, &(label, c, s, a, t_col, b)) in
+                        CUSTOM_THEME_STARTERS.iter().enumerate()
+                    {
+                        let m_st = modal.clone();
+                        let col_dot = parse_css_color(a).unwrap_or(tokens.accent);
+                        starters = starters.child(
+                            div()
+                                .id(("custom-theme-starter", idx))
+                                .px(px(SP_8))
+                                .py(px(4.0))
+                                .rounded(px(RADIUS_PILL))
+                                .bg(tokens.surface(SurfaceLayer::Layer2))
+                                .border_1()
+                                .border_color(tokens.border)
+                                .cursor_pointer()
+                                .hover(|st| st.bg(tokens.hover_bg))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(SP_6))
+                                .on_click(move |_, window, cx| {
+                                    let colors = CustomThemeColors {
+                                        bg_canvas: c.to_owned(),
+                                        bg_surface: s.to_owned(),
+                                        accent: a.to_owned(),
+                                        text_primary: t_col.to_owned(),
+                                        border: b.to_owned(),
+                                    };
+                                    m_st.update(cx, |this, cx| {
+                                        this.load_custom_theme_inputs(&colors, window, cx);
+                                        this.store.update(cx, |st, cx| {
+                                            st.set_custom_theme(colors);
+                                            cx.notify();
+                                        });
+                                        cx.notify();
+                                    });
+                                })
+                                .child(div().w(px(10.0)).h(px(10.0)).rounded(px(RADIUS_PILL)).bg(col_dot))
+                                .child(
+                                    div()
+                                        .text_size(px(tokens.text(TYPE_DETAIL)))
+                                        .text_color(tokens.text_primary)
+                                        .child(label),
+                                ),
+                        );
+                    }
+
+                    let fields: [(&str, &Entity<InputState>, &str); 5] = [
+                        ("Canvas", &self.theme_canvas_input, &prefs.custom_theme.bg_canvas),
+                        ("Surface", &self.theme_surface_input, &prefs.custom_theme.bg_surface),
+                        ("Accent", &self.theme_accent_input, &prefs.custom_theme.accent),
+                        ("Text", &self.theme_text_input, &prefs.custom_theme.text_primary),
+                        ("Border", &self.theme_border_input, &prefs.custom_theme.border),
+                    ];
+                    let mut field_grid = div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(SP_8));
+                    for (label, input, hex_val) in fields {
+                        let dot_col = parse_css_color(hex_val).unwrap_or(tokens.accent);
+                        field_grid = field_grid.child(
+                            div()
+                                .flex_1()
+                                .min_w(px(125.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.0))
+                                .child(
+                                    row_bond(&tokens)
+                                        .child(
+                                            div()
+                                                .w(px(10.0))
+                                                .h(px(10.0))
+                                                .rounded(px(RADIUS_PILL))
+                                                .bg(dot_col)
+                                                .border_1()
+                                                .border_color(tokens.border_strong),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(tokens.text(TYPE_DETAIL)))
+                                                .font_weight(WEIGHT_MEDIUM)
+                                                .text_color(tokens.text_secondary)
+                                                .child(label),
+                                        ),
+                                )
+                                .child(input_shell(
+                                    &tokens,
+                                    Input::new(input).appearance(false).bordered(false),
+                                ).min_w(px(110.0))),
+                        );
+                    }
+
+                    div()
+                        .w_full()
+                        .p(px(SP_12))
+                        .rounded(px(RADIUS_MD))
+                        .bg(tokens.surface(SurfaceLayer::Layer1))
+                        .border_1()
+                        .border_color(tokens.border)
+                        .flex()
+                        .flex_col()
+                        .gap(px(SP_8))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(tokens.text(TYPE_BODY_S)))
+                                        .font_weight(WEIGHT_BOLD)
+                                        .text_color(tokens.text_primary)
+                                        .child("Custom Theme Studio"),
+                                )
+                                .child(
+                                    row_bond(&tokens)
+                                        .child(
+                                            kit_btn(
+                                                "custom-theme-reset",
+                                                ButtonTone::Quiet,
+                                                None,
+                                                Some("Reset"),
+                                                Some("Reset custom colors to default palette"),
+                                            )
+                                            .xsmall()
+                                            .on_click(move |_, window, cx| {
+                                                let def = CustomThemeColors::default();
+                                                m_reset_theme.update(cx, |this, cx| {
+                                                    this.load_custom_theme_inputs(&def, window, cx);
+                                                    this.store.update(cx, |s, cx| {
+                                                        s.set_custom_theme(def);
+                                                        cx.notify();
+                                                    });
+                                                    cx.notify();
+                                                });
+                                            }),
+                                        )
+                                        .child(
+                                            kit_btn(
+                                                "custom-theme-apply",
+                                                ButtonTone::Accent,
+                                                Some(icons::check()),
+                                                Some("Apply Colors"),
+                                                Some("Apply hex colors live across MegaMail"),
+                                            )
+                                            .xsmall()
+                                            .on_click(move |_, _, cx| {
+                                                m_apply_theme.update(cx, |this, cx| {
+                                                    this.apply_custom_theme_from_inputs(cx);
+                                                });
+                                            }),
+                                        ),
+                                ),
+                        )
+                        .child(starters)
+                        .child(field_grid)
+                });
+
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(SP_4))
                     .child(section_header(&tokens, "Theme & Palette"))
                     .child(theme_cards)
+                    .when_some(custom_theme_panel, |el, panel| el.child(panel))
                     .child(setting_row(
                         &tokens,
                         "Color mode",
@@ -596,9 +840,6 @@ impl Render for SettingsModal {
                             },
                         ),
                     ))
-                    .child(hairline_h(&tokens))
-                    .child(section_header(&tokens, "Keyboard Shortcuts"))
-                    .child(render_shortcuts_grid(&tokens))
             }
 
             SettingsTab::Signatures => {
@@ -669,22 +910,46 @@ impl Render for SettingsModal {
                 if self.sig_form.sig_edit_id.is_some() {
                     let m_st = modal.clone();
                     let m_col = modal.clone();
+                    let m_dk = modal.clone();
+                    let m_cd = modal.clone();
                     let m_save = modal.clone();
                     let m_cancel = modal.clone();
                     body = body.child(inline_editor_card(
                         &tokens,
-                        "Edit Signature",
+                        "Live Signature Studio",
                         self.sig_form.render_style_picker(
                             "settings-sig-style",
                             &tokens,
                             move |st, cx| {
                                 m_st.update(cx, |this, cx| {
                                     this.sig_form.style = st;
+                                    if st == crate::store::SignatureStyle::CustomHtml {
+                                        this.sig_form.show_html_code = true;
+                                    }
                                     cx.notify();
                                 });
                             },
                         ),
-                        self.sig_form.render_fields(&tokens, 120.0),
+                        self.sig_form.render_live_studio(
+                            "settings-sig-live",
+                            &tokens,
+                            window,
+                            cx,
+                            640.0,
+                            136.0,
+                            move |cx| {
+                                m_dk.update(cx, |this, cx| {
+                                    this.sig_form.preview_dark = !this.sig_form.preview_dark;
+                                    cx.notify();
+                                });
+                            },
+                            move |cx| {
+                                m_cd.update(cx, |this, cx| {
+                                    this.sig_form.show_html_code = !this.sig_form.show_html_code;
+                                    cx.notify();
+                                });
+                            },
+                        ),
                         Some(
                             self.sig_form
                                 .render_accent_picker(
@@ -917,6 +1182,174 @@ impl Render for SettingsModal {
                 }
                 body
             }
+
+            SettingsTab::Keybinds => {
+                let sh_reset_all = store_handle.clone();
+                let has_custom = !prefs.custom_keybinds.is_empty();
+                let mut body = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(SP_8))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(SP_8))
+                            .child(section_header(&tokens, "Custom Keyboard Shortcuts"))
+                            .when(has_custom, |el| {
+                                el.child(
+                                    kit_btn(
+                                        "settings-keybinds-reset-all",
+                                        ButtonTone::Secondary,
+                                        None,
+                                        Some("Reset All Defaults"),
+                                        Some("Restore every shortcut to its built-in default"),
+                                    )
+                                    .xsmall()
+                                    .on_click(move |_, _, cx| {
+                                        let updated = sh_reset_all.update(cx, |s, cx| {
+                                            s.reset_all_keybinds();
+                                            let p = s.prefs().clone();
+                                            cx.notify();
+                                            p
+                                        });
+                                        bind_shortcuts(cx, &updated);
+                                    }),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(tokens.text(TYPE_DETAIL)))
+                            .text_color(tokens.text_muted)
+                            .child(if self.recording_keybind_id.is_some() {
+                                "Press any key or chord (e.g. Ctrl+Shift+A) to assign. Press Esc to cancel."
+                            } else {
+                                "Click any keycap to rebind live across MegaMail. Changes take effect immediately."
+                            }),
+                    );
+
+                let mut last_cat: &str = "";
+                for (idx, spec) in KEYBIND_SPECS.iter().enumerate() {
+                    if spec.category != last_cat {
+                        last_cat = spec.category;
+                        body = body.child(
+                            div()
+                                .pt(px(SP_6))
+                                .text_size(px(tokens.text(TYPE_DETAIL)))
+                                .font_weight(WEIGHT_BOLD)
+                                .text_color(tokens.text_muted)
+                                .child(spec.category.to_ascii_uppercase()),
+                        );
+                    }
+                    let is_recording = self.recording_keybind_id == Some(spec.id);
+                    let custom_val = prefs.custom_keybinds.get(spec.id).map(String::as_str);
+                    let effective = custom_val.unwrap_or(spec.default_key);
+                    let is_overridden = custom_val
+                        .is_some_and(|v| !v.eq_ignore_ascii_case(spec.default_key));
+                    let label_key = if is_recording {
+                        "Press keys…".to_owned()
+                    } else {
+                        display_keystroke(effective)
+                    };
+
+                    let m_rec = modal.clone();
+                    let sh_rst = store_handle.clone();
+                    let cmd_id = spec.id;
+
+                    body = body.child(
+                        div()
+                            .w_full()
+                            .px(px(SP_8))
+                            .py(px(SP_6))
+                            .rounded(px(RADIUS_MD))
+                            .bg(if is_recording {
+                                tokens.accent_soft
+                            } else {
+                                tokens.surface(SurfaceLayer::Layer1)
+                            })
+                            .border_1()
+                            .border_color(if is_recording {
+                                tokens.accent
+                            } else {
+                                tokens.border
+                            })
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(SP_8))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(tokens.text(TYPE_BODY_S)))
+                                    .text_color(tokens.text_primary)
+                                    .child(spec.label),
+                            )
+                            .child(
+                                row_peer(&tokens)
+                                    .when(is_overridden, |r| {
+                                        r.child(
+                                            kit_btn(
+                                                ("kb-reset", idx),
+                                                ButtonTone::Quiet,
+                                                None,
+                                                Some("Reset"),
+                                                Some("Restore default keybind"),
+                                            )
+                                            .xsmall()
+                                            .on_click(move |_, _, cx| {
+                                                let updated = sh_rst.update(cx, |s, cx| {
+                                                    s.set_custom_keybind(cmd_id, None);
+                                                    let p = s.prefs().clone();
+                                                    cx.notify();
+                                                    p
+                                                });
+                                                bind_shortcuts(cx, &updated);
+                                            }),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .id(("kb-bind-btn", idx))
+                                            .cursor_pointer()
+                                            .on_click(move |_, window, cx| {
+                                                m_rec.update(cx, |this, cx| {
+                                                    this.recording_keybind_id =
+                                                        if this.recording_keybind_id == Some(cmd_id)
+                                                        {
+                                                            None
+                                                        } else {
+                                                            Some(cmd_id)
+                                                        };
+                                                    window.focus(&this.focus_handle, cx);
+                                                    cx.notify();
+                                                });
+                                            })
+                                            .child(if is_recording {
+                                                div()
+                                                    .px(px(SP_8))
+                                                    .py(px(3.0))
+                                                    .rounded(px(RADIUS_MD))
+                                                    .bg(tokens.accent)
+                                                    .text_color(tokens.on_accent)
+                                                    .text_size(px(tokens.text(TYPE_DETAIL)))
+                                                    .font_weight(WEIGHT_BOLD)
+                                                    .child(label_key)
+                                            } else {
+                                                kbd_hint(&tokens, &label_key)
+                                            }),
+                                    ),
+                            ),
+                    );
+                }
+
+                body
+            }
         };
 
         let m_tabs = modal.clone();
@@ -962,6 +1395,7 @@ impl Render for SettingsModal {
                         Tab::new().label("General"),
                         Tab::new().label("Signatures"),
                         Tab::new().label("Templates"),
+                        Tab::new().label("Keybinds"),
                     ]),
             )
             .child(action_btn(
@@ -981,8 +1415,8 @@ impl Render for SettingsModal {
             &self.focus_handle,
             DialogConfig {
                 id: "settings-modal",
-                max_w: 780.0,
-                max_h: 840.0,
+                max_w: 820.0,
+                max_h: 860.0,
                 align: DialogAlign::Center,
                 height: DialogHeight::Intrinsic,
                 body_mode: DialogBodyMode::Scroll,
@@ -994,5 +1428,12 @@ impl Render for SettingsModal {
             cx.listener(Self::on_key_down),
             cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::Close)),
         )
+        .on_action(cx.listener(|this, _: &Escape, _window, cx| {
+            if this.recording_keybind_id.take().is_some() {
+                cx.notify();
+            } else {
+                cx.emit(SettingsEvent::Close);
+            }
+        }))
     }
 }
