@@ -8,6 +8,7 @@ pub mod html_pane;
 pub mod nav_rail;
 pub mod settings_modal;
 pub mod setup_modal;
+pub mod signature_editor;
 pub mod subscriptions_view;
 pub mod thread_list;
 pub mod thread_reader;

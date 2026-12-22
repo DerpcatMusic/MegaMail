@@ -1,19 +1,22 @@
 //! Adobe Spectrum 2 atomic UI primitives built on GPUI Kit.
 
 use std::path::Path;
+use std::rc::Rc;
 
 use gpui_kit::component::avatar::Avatar;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::kbd::Kbd;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{IconName, Sizable as _, Size};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, Div, ElementId, Hsla, ImageSource, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
-    Window, div, hsla, px,
+    AnyElement, App, ClickEvent, Div, ElementId, FocusHandle, Hsla, ImageSource,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Window, div, hsla, px,
 };
 
-use crate::ui::icons::icon as render_icon;
+use crate::ui::icons::{self, icon as render_icon};
+use crate::ui::motion;
 use crate::ui::tokens::{
     ButtonTone, RADIUS_CONTAINER, RADIUS_MD, RADIUS_PILL, RADIUS_SM, S2Tokens, SP_4, SP_6, SP_8,
     SP_12, SP_16, SP_24, SurfaceLayer, TYPE_BODY_S, TYPE_DETAIL, TYPE_TITLE_M, TYPE_TITLE_S,
@@ -78,7 +81,7 @@ pub fn toolbar_bar(tokens: &S2Tokens) -> Div {
         .flex_row()
         .items_center()
         .justify_between()
-        .gap(px(tokens.gap_group()))
+        .gap(px(tokens.gap_section()))
 }
 
 /// Tightly bonded horizontal group of closely related elements (`gap_bond`).
@@ -530,6 +533,361 @@ pub fn undo_toast(
         ))
 }
 
+/// Vertical placement of an elevated dialog inside the viewport backdrop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DialogAlign {
+    Center,
+    Top,
+}
+
+/// Height sizing policy for [`dialog_shell`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DialogHeight {
+    /// Content-driven height that shrinks to fit and caps at viewport `max_h`.
+    Intrinsic,
+    /// Fills viewport-clamped `max_h` so flex writing/preview panes expand naturally.
+    Fill,
+}
+
+/// Body container policy inside [`dialog_shell`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DialogBodyMode {
+    /// Single vertical scroll container (`flex_1().min_h_0().overflow_y_scroll()`).
+    Scroll,
+    /// Non-scrolling flex column (`flex_1().min_h_0().overflow_hidden()`) for inner split panes.
+    FlexPane,
+}
+
+/// Layout configuration for [`dialog_shell`].
+#[derive(Clone, Copy, Debug)]
+pub struct DialogConfig {
+    pub id: &'static str,
+    pub max_w: f32,
+    pub max_h: f32,
+    pub align: DialogAlign,
+    pub height: DialogHeight,
+    pub body_mode: DialogBodyMode,
+    pub reduced_motion: bool,
+}
+
+/// Compute viewport-responsive `(width, max_height)` with gutters that shrink cleanly
+/// on narrow screens so dialogs never overflow small windows.
+#[inline]
+pub fn dialog_bounds_for_viewport(vw: f32, vh: f32, max_w: f32, max_h: f32) -> (f32, f32) {
+    let gutter_x = if vw < 520.0 {
+        16.0
+    } else if vw < 760.0 {
+        24.0
+    } else {
+        48.0
+    };
+    let gutter_y = if vh < 520.0 {
+        16.0
+    } else if vh < 760.0 {
+        24.0
+    } else {
+        48.0
+    };
+    let w = (vw - gutter_x).max(0.0).min(max_w);
+    let h = (vh - gutter_y).max(0.0).min(max_h);
+    (w, h)
+}
+
+/// Compute viewport-responsive `(width, max_height)` for the active window.
+#[inline]
+pub fn dialog_bounds(window: &Window, max_w: f32, max_h: f32) -> (f32, f32) {
+    let vp = window.viewport_size();
+    dialog_bounds_for_viewport(f32::from(vp.width), f32::from(vp.height), max_w, max_h)
+}
+
+/// Shared intrinsic Spectrum 2 modal shell: backdrop + animated elevated card + pinned
+/// header + scroll/flex body + optional pinned footer.
+#[allow(clippy::too_many_arguments)]
+pub fn dialog_shell(
+    tokens: &S2Tokens,
+    window: &Window,
+    focus_handle: &FocusHandle,
+    cfg: DialogConfig,
+    header: impl IntoElement,
+    body: impl IntoElement,
+    footer: Option<AnyElement>,
+    on_key_down: impl Fn(&KeyDownEvent, &mut Window, &mut App) + 'static,
+    on_backdrop_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let (dialog_w, dialog_max_h) = dialog_bounds(window, cfg.max_w, cfg.max_h);
+    let top_pad = if f32::from(window.viewport_size().height) < 560.0 {
+        SP_16
+    } else {
+        72.0
+    };
+
+    let body_wrap = match cfg.body_mode {
+        DialogBodyMode::Scroll => div()
+            .id((cfg.id, 1usize))
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .child(body),
+        DialogBodyMode::FlexPane => div()
+            .id((cfg.id, 1usize))
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(body),
+    };
+
+    let card = container_card(tokens, SurfaceLayer::Elevated)
+        .id((cfg.id, 2usize))
+        .w(px(dialog_w))
+        .max_h(px(dialog_max_h))
+        .when(cfg.height == DialogHeight::Fill, |el| {
+            el.h(px(dialog_max_h))
+        })
+        .p_0()
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .on_click(|_, _, cx| cx.stop_propagation())
+        .child(div().w_full().flex_shrink_0().child(header))
+        .child(hairline_h(tokens))
+        .child(body_wrap)
+        .when_some(footer, |el, foot| {
+            el.child(hairline_h(tokens))
+                .child(div().w_full().flex_shrink_0().child(foot))
+        });
+
+    div()
+        .id(cfg.id)
+        .absolute()
+        .inset_0()
+        .flex()
+        .justify_center()
+        .when(cfg.align == DialogAlign::Center, |el| el.items_center())
+        .when(cfg.align == DialogAlign::Top, |el| {
+            el.items_start().pt(px(top_pad))
+        })
+        .bg(tokens.active_bg)
+        .track_focus(focus_handle)
+        .on_key_down(on_key_down)
+        .on_click(on_backdrop_click)
+        .child(motion::reveal_modal(
+            card,
+            (cfg.id, 3usize),
+            cfg.reduced_motion,
+        ))
+}
+
+/// Normalized bordered input container for inline editors and modal forms.
+pub fn input_shell(tokens: &S2Tokens, child: impl IntoElement) -> Div {
+    div()
+        .flex_1()
+        .min_w(px(160.0))
+        .px(px(SP_8))
+        .py(px(2.0))
+        .rounded(px(RADIUS_MD))
+        .bg(tokens.surface(SurfaceLayer::Layer2))
+        .border_1()
+        .border_color(tokens.border)
+        .child(child)
+}
+
+/// Responsive key/description + control row used across Settings and per-account defaults.
+pub fn setting_row(
+    tokens: &S2Tokens,
+    title: &str,
+    description: &str,
+    control: impl IntoElement,
+) -> Div {
+    div()
+        .w_full()
+        .py(px(tokens.sp(SP_8)))
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(SP_12))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(180.0))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_size(px(tokens.text(TYPE_BODY_S)))
+                        .font_weight(WEIGHT_MEDIUM)
+                        .text_color(tokens.text_primary)
+                        .child(title.to_owned()),
+                )
+                .child(
+                    div()
+                        .text_size(px(tokens.text(TYPE_DETAIL)))
+                        .text_color(tokens.text_muted)
+                        .child(description.to_owned()),
+                ),
+        )
+        .child(div().flex_shrink_0().child(control))
+}
+
+/// Per-account default picker row shared by Spark Signatures and Reusable Templates tabs.
+#[allow(clippy::too_many_arguments)]
+pub fn account_default_row(
+    id: impl Into<ElementId>,
+    tokens: &S2Tokens,
+    email: &str,
+    subtitle: &str,
+    icon: Option<IconName>,
+    none_label: &str,
+    tooltip: &str,
+    assigned_id: Option<String>,
+    options: Vec<(String, String)>,
+    on_select: impl Fn(Option<String>, &mut App) + 'static,
+) -> Div {
+    let assigned_label = assigned_id
+        .as_deref()
+        .and_then(|id| {
+            options
+                .iter()
+                .find(|(opt_id, _)| opt_id == id)
+                .map(|(_, lbl)| lbl.clone())
+        })
+        .unwrap_or_else(|| none_label.to_owned());
+    let none_owned = none_label.to_owned();
+    let cb = Rc::new(on_select);
+
+    let picker = kit_btn(
+        id,
+        ButtonTone::Secondary,
+        icon,
+        Some(&assigned_label),
+        Some(tooltip),
+    )
+    .xsmall()
+    .dropdown_caret(true)
+    .dropdown_menu(move |mut menu, _window, _cx| {
+        let cb_none = cb.clone();
+        menu = menu.item(
+            PopupMenuItem::new(none_owned.clone())
+                .checked(assigned_id.is_none())
+                .on_click(move |_, _, cx| cb_none(None, cx)),
+        );
+        for (opt_id, opt_label) in &options {
+            let id_pick = opt_id.clone();
+            let cb_pick = cb.clone();
+            let is_cur = assigned_id.as_deref() == Some(opt_id.as_str());
+            menu = menu.item(
+                PopupMenuItem::new(opt_label.clone())
+                    .checked(is_cur)
+                    .on_click(move |_, _, cx| cb_pick(Some(id_pick.clone()), cx)),
+            );
+        }
+        menu
+    });
+
+    setting_row(tokens, email, subtitle, picker)
+}
+
+/// Shared card renderer for saved Signatures and Reusable Templates library entries.
+#[allow(clippy::too_many_arguments)]
+pub fn library_item_card(
+    id_prefix: &'static str,
+    idx: usize,
+    tokens: &S2Tokens,
+    accent_bar: Option<Hsla>,
+    title: &str,
+    badge: (&str, Hsla, Hsla),
+    subtitle: &str,
+    delete_tooltip: &str,
+    on_edit: impl Fn(&mut Window, &mut App) + 'static,
+    on_delete: impl Fn(&mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let (badge_label, badge_bg, badge_fg) = badge;
+    let text_col = div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .child(
+            row_bond(tokens)
+                .child(
+                    div()
+                        .text_size(px(tokens.text(TYPE_BODY_S)))
+                        .font_weight(WEIGHT_BOLD)
+                        .text_color(tokens.text_primary)
+                        .child(title.to_owned()),
+                )
+                .child(pill_tag(tokens, badge_bg, badge_fg, badge_label.to_owned())),
+        )
+        .child(
+            div()
+                .truncate()
+                .text_size(px(tokens.text(TYPE_DETAIL)))
+                .text_color(tokens.text_muted)
+                .child(subtitle.to_owned()),
+        );
+
+    let leading = if let Some(accent) = accent_bar {
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_row()
+            .items_stretch()
+            .gap(px(SP_8))
+            .child(div().w(px(3.0)).rounded(px(RADIUS_PILL)).bg(accent))
+            .child(text_col)
+    } else {
+        text_col
+    };
+
+    div()
+        .id((id_prefix, idx * 3))
+        .w_full()
+        .p(px(SP_8))
+        .rounded(px(RADIUS_MD))
+        .bg(tokens.surface(SurfaceLayer::Layer1))
+        .border_1()
+        .border_color(tokens.border)
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(SP_8))
+        .child(leading)
+        .child(
+            row_bond(tokens)
+                .child(
+                    kit_btn(
+                        (id_prefix, idx * 3 + 1),
+                        ButtonTone::Secondary,
+                        None,
+                        Some("Edit"),
+                        None,
+                    )
+                    .xsmall()
+                    .on_click(move |_, window, cx| on_edit(window, cx)),
+                )
+                .child(
+                    kit_btn(
+                        (id_prefix, idx * 3 + 2),
+                        ButtonTone::Quiet,
+                        Some(icons::trash()),
+                        None,
+                        Some(delete_tooltip),
+                    )
+                    .xsmall()
+                    .on_click(move |_, window, cx| on_delete(window, cx)),
+                ),
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -613,6 +971,55 @@ mod tests {
                     contrast_ratio(t.text_muted, t.selected_bg)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn proximity_ladder_and_derived_row_height_are_strict_and_monotonic() {
+        use crate::store::{Density, ThemePreset, UiScale};
+        for scale in UiScale::ALL {
+            let mut prev_row_h = 0.0_f32;
+            for density in Density::ALL {
+                let t =
+                    S2Tokens::for_preset(ThemeMode::Light, ThemePreset::Spectrum, density, scale);
+                assert!(
+                    t.gap_bond() < t.gap_peer()
+                        && t.gap_peer() < t.gap_group()
+                        && t.gap_group() < t.gap_section(),
+                    "proximity ladder not strictly increasing for {density:?}/{scale:?}: {} {} {} {}",
+                    t.gap_bond(),
+                    t.gap_peer(),
+                    t.gap_group(),
+                    t.gap_section(),
+                );
+                let rh = t.row_height();
+                let avatar_floor = t.avatar_row_size() + t.pad_y() * 2.0;
+                assert!(
+                    rh >= avatar_floor,
+                    "row_height {rh} < avatar_floor {avatar_floor} for {density:?}/{scale:?}"
+                );
+                assert!(
+                    rh > prev_row_h,
+                    "row_height not monotonic across density for {scale:?}: {rh} <= {prev_row_h}"
+                );
+                prev_row_h = rh;
+            }
+        }
+    }
+
+    #[test]
+    fn dialog_bounds_never_overflow_narrow_viewports() {
+        use super::dialog_bounds_for_viewport;
+        for (vw, vh) in [
+            (320.0, 480.0),
+            (420.0, 500.0),
+            (640.0, 600.0),
+            (1440.0, 900.0),
+        ] {
+            let (w, h) = dialog_bounds_for_viewport(vw, vh, 860.0, 820.0);
+            assert!(w <= vw - 16.0, "width {w} overflows viewport {vw}");
+            assert!(h <= vh - 16.0, "height {h} overflows viewport {vh}");
+            assert!(w <= 860.0 && h <= 820.0);
         }
     }
 

@@ -181,6 +181,7 @@ pub enum Density {
 }
 
 impl Density {
+    #[allow(dead_code)]
     pub const ALL: [Density; 3] = [
         Density::Compact,
         Density::Comfortable,
@@ -214,6 +215,7 @@ pub enum UiScale {
 }
 
 impl UiScale {
+    #[allow(dead_code)]
     pub const ALL: [UiScale; 3] = [UiScale::Small, UiScale::Default, UiScale::Large];
 
     #[allow(dead_code)]
@@ -283,6 +285,35 @@ pub enum SnoozePreset {
     TomorrowMorning,
     NextWeek,
     ThreeDays,
+}
+
+/// Target of a [`MailAction`]: either an explicit thread ID (never mutating
+/// the active selection or hydrating the reader) or the current selection.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ActionTarget {
+    Thread(String),
+    Selection,
+}
+
+/// Typed mailbox mutation routed through [`crate::store::MailStore::execute_action`].
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MailAction {
+    Archive,
+    Trash,
+    ToggleStar,
+    SetStar(bool),
+    ToggleRead,
+    SetRead(bool),
+    TogglePin,
+    Snooze(SnoozePreset),
+    MoveTo(String),
+    Unsubscribe,
+    MarkSpam,
+    ApproveSender,
+    BlockSender,
+    ToggleVip,
 }
 
 impl SnoozePreset {

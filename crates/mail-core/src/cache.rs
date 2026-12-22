@@ -62,6 +62,7 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS messages_by_message_id ON messages (message_id);
 CREATE INDEX IF NOT EXISTS messages_by_date ON messages (account_id, folder_path, ts, uid);
+CREATE INDEX IF NOT EXISTS messages_by_date_desc ON messages (account_id, folder_path, ts DESC, uid DESC);
 CREATE INDEX IF NOT EXISTS messages_by_sender ON messages (account_id, folder_path, lower(from_addr), uid);
 CREATE INDEX IF NOT EXISTS messages_by_subject ON messages (account_id, folder_path, lower(subject), uid);
 CREATE INDEX IF NOT EXISTS messages_by_unread ON messages (account_id, folder_path, unread, uid);
@@ -977,54 +978,48 @@ impl Cache {
         }
     }
 
-    pub fn load_messages(
+    fn message_from_row(
+        account_id: u32,
+        folder_id: u32,
+        row: &rusqlite::Row<'_>,
+    ) -> rusqlite::Result<Message> {
+        let uid: u32 = row.get(0)?;
+        let mut m = Message {
+            id: uid,
+            account_id,
+            folder_id,
+            uid,
+            from_name: row.get(1)?,
+            from_addr: row.get(2)?,
+            reply_to: row.get(14)?,
+            to: row.get(9)?,
+            cc: row.get(10)?,
+            subject: row.get(3)?,
+            preview: row.get(13)?,
+            body: String::new(),
+            date: row.get(4)?,
+            timestamp: row.get(5)?,
+            unread: row.get(6)?,
+            starred: row.get(7)?,
+            keywords: split_keywords(row.get(15)?),
+            has_attachment: row.get(8)?,
+            message_id: row.get(11)?,
+            references: row.get(12)?,
+            importance: crate::models::Importance::from_i64(row.get(16)?),
+            due: row.get(17)?,
+        };
+        // Rows written before NUL-scrubbing existed may still carry
+        // one; GTK labels abort on interior NULs.
+        m.scrub_nuls();
+        Ok(m)
+    }
+
+    fn correct_attachmentless_flags(
         &self,
         account_id: u32,
         folder_path: &str,
-        folder_id: u32,
-    ) -> Vec<Message> {
-        let run = || -> rusqlite::Result<Vec<Message>> {
-            let mut stmt = self.conn.prepare(&format!(
-                "SELECT uid, from_name, from_addr, subject, date, ts, unread, starred, has_attachment, recipients, cc, message_id, references_, preview, reply_to, {KEYWORDS_COL}, importance, due
-                 FROM messages WHERE account_id = ?1 AND folder_path = ?2 ORDER BY uid DESC",
-            ))?;
-            let rows = stmt.query_map(params![account_id, folder_path], |row| {
-                let uid: u32 = row.get(0)?;
-                let mut m = Message {
-                    id: uid,
-                    account_id,
-                    folder_id,
-                    uid,
-                    from_name: row.get(1)?,
-                    from_addr: row.get(2)?,
-                    reply_to: row.get(14)?,
-                    to: row.get(9)?,
-                    cc: row.get(10)?,
-                    subject: row.get(3)?,
-                    preview: row.get(13)?,
-                    body: String::new(),
-                    date: row.get(4)?,
-                    timestamp: row.get(5)?,
-                    unread: row.get(6)?,
-                    starred: row.get(7)?,
-                    keywords: split_keywords(row.get(15)?),
-                    has_attachment: row.get(8)?,
-                    message_id: row.get(11)?,
-                    references: row.get(12)?,
-                    importance: crate::models::Importance::from_i64(row.get(16)?),
-                    due: row.get(17)?,
-                };
-                // Rows written before NUL-scrubbing existed may still carry
-                // one; GTK labels abort on interior NULs.
-                m.scrub_nuls();
-                Ok(m)
-            })?;
-            rows.collect()
-        };
-        let mut messages = run().unwrap_or_else(|e| {
-            tracing::warn!("cache load_messages failed: {e}");
-            Vec::new()
-        });
+        messages: &mut [Message],
+    ) {
         // Correct false "has attachment" flags: a message we've already fetched
         // and found to hold no real attachments (e.g. iCloud marketing mail that
         // is multipart/mixed but only wraps inline `cid:` images) should not show
@@ -1037,6 +1032,62 @@ impl Cache {
                 }
             }
         }
+    }
+
+    pub fn load_messages(
+        &self,
+        account_id: u32,
+        folder_path: &str,
+        folder_id: u32,
+    ) -> Vec<Message> {
+        let run = || -> rusqlite::Result<Vec<Message>> {
+            let mut stmt = self.conn.prepare(&format!(
+                "SELECT uid, from_name, from_addr, subject, date, ts, unread, starred, has_attachment, recipients, cc, message_id, references_, preview, reply_to, {KEYWORDS_COL}, importance, due
+                 FROM messages WHERE account_id = ?1 AND folder_path = ?2 ORDER BY uid DESC",
+            ))?;
+            let rows = stmt.query_map(params![account_id, folder_path], |row| {
+                Self::message_from_row(account_id, folder_id, row)
+            })?;
+            rows.collect()
+        };
+        let mut messages = run().unwrap_or_else(|e| {
+            tracing::warn!("cache load_messages failed: {e}");
+            Vec::new()
+        });
+        self.correct_attachmentless_flags(account_id, folder_path, &mut messages);
+        messages
+    }
+
+    /// Load up to `limit` most recent cached message headers for a folder using
+    /// the indexed `ORDER BY ts DESC, uid DESC LIMIT ?3` path.
+    pub fn list_recent_headers(
+        &self,
+        account_id: u32,
+        folder_path: &str,
+        folder_id: u32,
+        limit: usize,
+    ) -> Vec<Message> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let run = || -> rusqlite::Result<Vec<Message>> {
+            let mut stmt = self.conn.prepare(&format!(
+                "SELECT uid, from_name, from_addr, subject, date, ts, unread, starred, has_attachment, recipients, cc, message_id, references_, preview, reply_to, {KEYWORDS_COL}, importance, due
+                 FROM messages WHERE account_id = ?1 AND folder_path = ?2
+                 ORDER BY ts DESC, uid DESC
+                 LIMIT ?3",
+            ))?;
+            let rows = stmt.query_map(params![account_id, folder_path, limit_i64], |row| {
+                Self::message_from_row(account_id, folder_id, row)
+            })?;
+            rows.collect()
+        };
+        let mut messages = run().unwrap_or_else(|e| {
+            tracing::warn!("cache list_recent_headers failed: {e}");
+            Vec::new()
+        });
+        self.correct_attachmentless_flags(account_id, folder_path, &mut messages);
         messages
     }
 
@@ -1828,6 +1879,27 @@ impl Cache {
             })
     }
 
+    fn sender_check_from_row(
+        row: &rusqlite::Row<'_>,
+        offset: usize,
+    ) -> rusqlite::Result<crate::models::SenderCheck> {
+        Ok(crate::models::SenderCheck {
+            trust: crate::models::SenderTrust::from_tag(&row.get::<_, String>(offset)?),
+            summary: row.get(offset + 1)?,
+            findings: row
+                .get::<_, String>(offset + 2)?
+                .lines()
+                .filter(|l| !l.is_empty())
+                .map(str::to_string)
+                .collect(),
+            // The stored verdict is a marker only (see the
+            // cleanup in `open`): a served verdict must be fresh.
+            pgp: None,
+            unsubscribe: serde_json::from_str(&row.get::<_, String>(offset + 4)?).ok(),
+            invite: serde_json::from_str(&row.get::<_, String>(offset + 5)?).ok(),
+        })
+    }
+
     fn sender_check_of(
         &self,
         account_id: u32,
@@ -1839,25 +1911,114 @@ impl Cache {
                 "SELECT trust, summary, findings, pgp, unsubscribe, invite FROM sender_checks \
                  WHERE account_id = ?1 AND folder_path = ?2 AND uid = ?3",
                 params![account_id, folder_path, uid],
-                |row| {
-                    Ok(crate::models::SenderCheck {
-                        trust: crate::models::SenderTrust::from_tag(&row.get::<_, String>(0)?),
-                        summary: row.get(1)?,
-                        findings: row
-                            .get::<_, String>(2)?
-                            .lines()
-                            .filter(|l| !l.is_empty())
-                            .map(str::to_string)
-                            .collect(),
-                        // The stored verdict is a marker only (see the
-                        // cleanup in `open`): a served verdict must be fresh.
-                        pgp: None,
-                        unsubscribe: serde_json::from_str(&row.get::<_, String>(4)?).ok(),
-                        invite: serde_json::from_str(&row.get::<_, String>(5)?).ok(),
-                    })
-                },
+                |row| Self::sender_check_from_row(row, 0),
             )
             .ok()
+    }
+
+    /// Batch-fetch cached sender-authentication verdicts for a set of UIDs in
+    /// one folder using chunked `IN (...)` queries (plus a batched sibling-copy
+    /// fallback for misses), eliminating per-message SQLite round-trips on startup.
+    pub fn get_sender_checks_batch(
+        &self,
+        account_id: u32,
+        folder_path: &str,
+        uids: &[u32],
+    ) -> std::collections::HashMap<u32, crate::models::SenderCheck> {
+        use rusqlite::types::Value;
+        const CHUNK_SIZE: usize = 500;
+
+        let mut out = std::collections::HashMap::new();
+        if uids.is_empty() {
+            return out;
+        }
+
+        let run_chunk = |chunk: &[u32],
+                         out: &mut std::collections::HashMap<u32, crate::models::SenderCheck>|
+         -> rusqlite::Result<()> {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let mut bindings = Vec::with_capacity(chunk.len() + 2);
+            bindings.push(Value::Integer(i64::from(account_id)));
+            bindings.push(Value::Text(folder_path.to_owned()));
+            for &uid in chunk {
+                bindings.push(Value::Integer(i64::from(uid)));
+            }
+            let sql = format!(
+                "SELECT uid, trust, summary, findings, pgp, unsubscribe, invite \
+                 FROM sender_checks \
+                 WHERE account_id = ? AND folder_path = ? AND uid IN ({placeholders})"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(bindings), |row| {
+                let uid: u32 = row.get(0)?;
+                let check = Self::sender_check_from_row(row, 1)?;
+                Ok((uid, check))
+            })?;
+            for row in rows.flatten() {
+                out.insert(row.0, row.1);
+            }
+            Ok(())
+        };
+
+        for chunk in uids.chunks(CHUNK_SIZE) {
+            if let Err(e) = run_chunk(chunk, &mut out) {
+                tracing::warn!("cache get_sender_checks_batch failed: {e}");
+            }
+        }
+
+        // Batched sibling-copy fallback for any UIDs that didn't have a verdict
+        // stored directly under `folder_path` (e.g., Gmail label copies).
+        let missing: Vec<u32> = uids
+            .iter()
+            .copied()
+            .filter(|uid| !out.contains_key(uid))
+            .collect();
+        for chunk in missing.chunks(CHUNK_SIZE) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let mut bindings = Vec::with_capacity(chunk.len() + 2);
+            bindings.push(Value::Integer(i64::from(account_id)));
+            bindings.push(Value::Text(folder_path.to_owned()));
+            for &uid in chunk {
+                bindings.push(Value::Integer(i64::from(uid)));
+            }
+            let sql = format!(
+                "SELECT orig.uid, sc.trust, sc.summary, sc.findings, sc.pgp, sc.unsubscribe, sc.invite \
+                 FROM messages orig \
+                 JOIN messages sib \
+                   ON sib.account_id = orig.account_id \
+                  AND orig.message_id != '' \
+                  AND sib.message_id = orig.message_id \
+                  AND sib.from_addr = orig.from_addr \
+                  AND sib.ts = orig.ts \
+                  AND NOT (sib.folder_path = orig.folder_path AND sib.uid = orig.uid) \
+                 JOIN sender_checks sc \
+                   ON sc.account_id = sib.account_id \
+                  AND sc.folder_path = sib.folder_path \
+                  AND sc.uid = sib.uid \
+                 WHERE orig.account_id = ? AND orig.folder_path = ? AND orig.uid IN ({placeholders})"
+            );
+            let run_sib = || -> rusqlite::Result<()> {
+                let mut stmt = self.conn.prepare(&sql)?;
+                let rows = stmt.query_map(rusqlite::params_from_iter(bindings), |row| {
+                    let uid: u32 = row.get(0)?;
+                    let check = Self::sender_check_from_row(row, 1)?;
+                    Ok((uid, check))
+                })?;
+                for row in rows.flatten() {
+                    out.entry(row.0).or_insert(row.1);
+                }
+                Ok(())
+            };
+            if let Err(e) = run_sib() {
+                tracing::warn!("cache get_sender_checks_batch sibling lookup failed: {e}");
+            }
+        }
+
+        out
     }
 
     pub fn save_sender_check(
@@ -4836,6 +4997,162 @@ mod tests {
             vec!["new-reply@x", "old-reply@x", "root@x"],
             "all three, any age"
         );
+    }
+
+    fn make_header_msg(
+        uid: u32,
+        folder_id: u32,
+        from_addr: &str,
+        subject: &str,
+        timestamp: i64,
+    ) -> Message {
+        Message {
+            id: uid,
+            account_id: 1,
+            folder_id,
+            uid,
+            from_name: from_addr.to_owned(),
+            from_addr: from_addr.to_owned(),
+            reply_to: String::new(),
+            to: "me@example.com".into(),
+            cc: String::new(),
+            subject: subject.to_owned(),
+            preview: String::new(),
+            body: String::new(),
+            date: String::new(),
+            timestamp,
+            unread: true,
+            starred: false,
+            keywords: Vec::new(),
+            has_attachment: false,
+            message_id: String::new(),
+            references: String::new(),
+            importance: crate::models::Importance::Normal,
+            due: 0,
+        }
+    }
+
+    #[test]
+    fn list_recent_headers_uses_desc_index_and_bounds_results() {
+        let c = Cache::in_memory().unwrap();
+        let mut batch = Vec::new();
+        for uid in 1..=25u32 {
+            // Two UIDs share the same timestamp every 5th message to verify uid DESC tie-breaking.
+            let ts = if uid % 5 == 0 {
+                1000 + i64::from(uid - 1) * 10
+            } else {
+                1000 + i64::from(uid) * 10
+            };
+            let mut m = make_header_msg(uid, 1, "alice@example.com", &format!("Subj {uid}"), ts);
+            m.has_attachment = uid == 24;
+            batch.push(m);
+        }
+        c.save_messages(1, "INBOX", &batch);
+        // Mark UID 24 as checked with no actual attachments so false flag is cleared.
+        c.mark_attachments_checked(1, "INBOX", 24);
+
+        let top5 = c.list_recent_headers(1, "INBOX", 1, 5);
+        assert_eq!(top5.len(), 5);
+        // UID 25 (ts=1240) and UID 24 (ts=1240): uid 25 must sort ahead of uid 24.
+        assert_eq!(
+            top5.iter().map(|m| m.uid).collect::<Vec<_>>(),
+            vec![25, 24, 23, 22, 21]
+        );
+        assert!(
+            !top5[1].has_attachment,
+            "false attachment flag should be cleared on list_recent_headers"
+        );
+        assert!(c.list_recent_headers(1, "INBOX", 1, 0).is_empty());
+
+        // Verify SQLite uses the descending date index with no temporary B-tree sort.
+        let plan: Vec<String> = c
+            .conn
+            .prepare(
+                "EXPLAIN QUERY PLAN \
+                 SELECT uid FROM messages \
+                 WHERE account_id = ?1 AND folder_path = ?2 \
+                 ORDER BY ts DESC, uid DESC LIMIT ?3",
+            )
+            .unwrap()
+            .query_map(params![1u32, "INBOX", 5i64], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let joined = plan.join(" | ");
+        assert!(
+            joined.contains("messages_by_date_desc") || joined.contains("messages_by_date"),
+            "expected indexed scan, got plan: {joined}"
+        );
+        assert!(
+            !joined.contains("USE TEMP B-TREE FOR ORDER BY"),
+            "query must not sort via temp B-tree: {joined}"
+        );
+    }
+
+    #[test]
+    fn get_sender_checks_batch_handles_chunks_and_sibling_fallback() {
+        use crate::models::{SenderCheck, SenderTrust};
+
+        let c = Cache::in_memory().unwrap();
+        // Insert 620 messages to exercise >500 chunk boundary.
+        let mut msgs = Vec::with_capacity(620);
+        for uid in 1..=620u32 {
+            let mut m =
+                make_header_msg(uid, 1, "sender@example.com", &format!("M{uid}"), i64::from(uid) * 10);
+            m.message_id = format!("m-{uid}@example.com");
+            msgs.push(m);
+        }
+        c.save_messages(1, "INBOX", &msgs);
+
+        // Store direct checks on UIDs 1, 250, 501, 620.
+        for (uid, trust) in [
+            (1u32, SenderTrust::Pass),
+            (250, SenderTrust::Suspicious),
+            (501, SenderTrust::Fail),
+            (620, SenderTrust::Pass),
+        ] {
+            c.save_sender_check(
+                1,
+                "INBOX",
+                uid,
+                &SenderCheck {
+                    trust,
+                    summary: format!("check-{uid}"),
+                    findings: vec!["spf=pass".into()],
+                    pgp: None,
+                    unsubscribe: None,
+                    invite: None,
+                },
+            );
+        }
+
+        // Store a sibling copy of UID 400 in All Mail with a sender_check only under All Mail.
+        let mut sib = make_header_msg(9001, 2, "sender@example.com", "M400", 4000);
+        sib.message_id = "m-400@example.com".into();
+        c.save_messages(1, "[Gmail]/All Mail", &[sib]);
+        c.save_sender_check(
+            1,
+            "[Gmail]/All Mail",
+            9001,
+            &SenderCheck {
+                trust: SenderTrust::Pass,
+                summary: "sibling-hit".into(),
+                findings: vec![],
+                pgp: None,
+                unsubscribe: None,
+                invite: None,
+            },
+        );
+
+        let all_uids: Vec<u32> = (1..=620).collect();
+        let batch = c.get_sender_checks_batch(1, "INBOX", &all_uids);
+        assert_eq!(batch.len(), 5);
+        assert_eq!(batch[&1].trust, SenderTrust::Pass);
+        assert_eq!(batch[&250].trust, SenderTrust::Suspicious);
+        assert_eq!(batch[&501].trust, SenderTrust::Fail);
+        assert_eq!(batch[&620].trust, SenderTrust::Pass);
+        assert_eq!(batch[&400].summary, "sibling-hit");
+        assert!(c.get_sender_checks_batch(1, "INBOX", &[]).is_empty());
     }
 }
 

@@ -134,7 +134,12 @@ pub struct S2Tokens {
 
 impl S2Tokens {
     pub fn for_mode(mode: ThemeMode) -> Self {
-        Self::for_preset(mode, ThemePreset::Spectrum, Density::Comfortable, UiScale::Default)
+        Self::for_preset(
+            mode,
+            ThemePreset::Spectrum,
+            Density::Comfortable,
+            UiScale::Default,
+        )
     }
 
     pub fn for_preset(
@@ -316,7 +321,11 @@ impl S2Tokens {
     /// Preview swatch `(surface_bg, accent)` for a theme preset card in Settings.
     pub fn preset_swatch(mode: ThemeMode, preset: ThemePreset) -> (Hsla, Hsla, Hsla) {
         let t = Self::for_preset(mode, preset, Density::Comfortable, UiScale::Default);
-        (t.surface(SurfaceLayer::Layer1), t.surface(SurfaceLayer::Layer2), t.accent)
+        (
+            t.surface(SurfaceLayer::Layer1),
+            t.surface(SurfaceLayer::Layer2),
+            t.accent,
+        )
     }
 
     #[inline]
@@ -331,32 +340,40 @@ impl S2Tokens {
 
     #[inline]
     pub fn sp(&self, base: f32) -> f32 {
-        (base * self.density.space_factor() * self.scale()).max(2.0).round()
+        (base * self.density.space_factor() * self.scale())
+            .max(2.0)
+            .round()
     }
 
-    // Prism Water relational proximity ladder (`gap_inside < padding <= gap_outside`).
-    /// Tightest bond: icon↔label, sender↔badge, checkbox↔avatar (`4px` base).
+    // 4-step semantic proximity ladder (`gap_bond < gap_peer < gap_group < gap_section`).
+    /// Tightest bond: binds sender + verification + identity, icon↔label (`4px` base).
     #[inline]
     pub fn gap_bond(&self) -> f32 {
         self.sp(4.0)
     }
 
-    /// Peer controls inside one cluster or avatar↔text column (`6px` base).
+    /// Separates peer actions inside one cluster or avatar↔text column (`6px` base).
     #[inline]
     pub fn gap_peer(&self) -> f32 {
         self.sp(6.0)
     }
 
-    /// Sibling items inside a card/panel (`10px` base).
+    /// Separates header, body, and attachments within a message or card (`10px` base).
     #[inline]
-    pub fn gap_item(&self) -> f32 {
+    pub fn gap_group(&self) -> f32 {
         self.sp(10.0)
     }
 
-    /// Distinct unrelated semantic groups (`16px` base).
+    /// Separates messages and unrelated action clusters (`16px` base).
     #[inline]
-    pub fn gap_group(&self) -> f32 {
+    pub fn gap_section(&self) -> f32 {
         self.sp(16.0)
+    }
+
+    /// Compatibility alias for [`Self::gap_group`].
+    #[inline]
+    pub fn gap_item(&self) -> f32 {
+        self.gap_group()
     }
 
     /// Normalized horizontal cell/bar padding (tighter Superhuman-grade rhythm).
@@ -381,14 +398,16 @@ impl S2Tokens {
         (base * self.scale()).round()
     }
 
+    /// Thread row height derived from 2-line typography metrics (`TITLE_S` + `BODY_S`),
+    /// floored by the leading avatar slot + vertical padding.
     #[inline]
     pub fn row_height(&self) -> f32 {
-        let base = match self.density {
-            Density::Compact => 52.0,
-            Density::Comfortable => 64.0,
-            Density::Spacious => 78.0,
-        };
-        (base * self.scale()).round()
+        let line_h = self.text(TYPE_TITLE_S) * 1.35
+            + self.text(TYPE_BODY_S) * 1.35
+            + 2.0
+            + self.pad_y() * 2.0;
+        let avatar_floor = self.avatar_row_size() + self.pad_y() * 2.0;
+        line_h.max(avatar_floor).round()
     }
 
     #[inline]
@@ -837,7 +856,11 @@ fn rgb8_to_hsl(c: [u8; 3]) -> (f32, f32, f32) {
         return (0.0, 0.0, l);
     }
     let d = max - min;
-    let s = if l > 0.5 { d / (2.0 - max - min) } else { d / (max + min) };
+    let s = if l > 0.5 {
+        d / (2.0 - max - min)
+    } else {
+        d / (max + min)
+    };
     let h = if (max - r).abs() < 1e-6 {
         ((g - b) / d + if g < b { 6.0 } else { 0.0 }) / 6.0
     } else if (max - g).abs() < 1e-6 {
@@ -853,11 +876,19 @@ fn hsl_to_rgb8(h: f32, s: f32, l: f32) -> [u8; 3] {
         let v = (l.clamp(0.0, 1.0) * 255.0).round() as u8;
         return [v, v, v];
     }
-    let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s };
+    let q = if l < 0.5 {
+        l * (1.0 + s)
+    } else {
+        l + s - l * s
+    };
     let p = 2.0 * l - q;
     let ch = |mut t: f32| {
-        if t < 0.0 { t += 1.0; }
-        if t > 1.0 { t -= 1.0; }
+        if t < 0.0 {
+            t += 1.0;
+        }
+        if t > 1.0 {
+            t -= 1.0;
+        }
         if t < 1.0 / 6.0 {
             p + (q - p) * 6.0 * t
         } else if t < 0.5 {
