@@ -9,12 +9,12 @@ use gpui_kit::{
     Render, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
 
-use crate::store::{FolderKind, MailStore};
-use crate::ui::atoms::{hairline_h, kit_btn, nav_item, pill_tag, row_bond, section_header, surface};
-use crate::ui::icons;
-use crate::ui::tokens::{
-    ButtonTone, S2Tokens, SP_6, SP_8, SurfaceLayer, TYPE_TITLE_M, WEIGHT_BOLD,
+use crate::store::{FolderKind, FolderSummary, MailStore};
+use crate::ui::atoms::{
+    hairline_h, kit_btn, nav_item, pill_tag, row_bond, section_header, surface,
 };
+use crate::ui::icons;
+use crate::ui::tokens::{ButtonTone, S2Tokens, SurfaceLayer, TYPE_TITLE_M, WEIGHT_BOLD};
 
 /// Events emitted from the navigation rail to [`WorkspaceView`].
 #[derive(Clone, Debug)]
@@ -92,7 +92,7 @@ impl Render for NavRailView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let store = self.store.read(cx);
         let prefs = store.prefs().clone();
-        let collapsed = prefs.nav_collapsed;
+        let collapsed = prefs.nav_collapsed || f32::from(window.viewport_size().width) < 860.0;
         let tokens = S2Tokens::from_prefs(window, &prefs);
         let accounts = store.accounts().to_vec();
         let active_account = store.active_account_id().map(str::to_owned);
@@ -131,23 +131,38 @@ impl Render for NavRailView {
                 .unwrap_or_else(|| "All Accounts".to_owned()),
         };
 
-        // Top header: brand mark + collapse toggle (tighter normalized padding)
+        let pad_h = if collapsed {
+            tokens.gap_bond()
+        } else {
+            tokens.pad_x()
+        };
+
+        // Top header: brand mark + collapse toggle (intrinsic narrow/collapsed safety)
         let header = div()
             .w_full()
+            .min_w_0()
             .h(px(tokens.toolbar_height()))
-            .px(px(if collapsed { SP_6 } else { tokens.pad_x() }))
+            .px(px(pad_h))
             .flex()
             .flex_row()
             .items_center()
+            .gap(px(tokens.gap_bond()))
             .when(collapsed, |el| el.justify_center())
             .when(!collapsed, |el| el.justify_between())
             .when(!collapsed, |el| {
                 el.child(
                     row_bond(&tokens)
+                        .flex_1()
                         .min_w_0()
-                        .child(icons::icon(icons::mail(), (16.0 * tokens.scale()).round(), tokens.text_primary))
+                        .overflow_hidden()
+                        .child(div().flex_shrink_0().child(icons::icon(
+                            icons::mail(),
+                            (16.0 * tokens.scale()).round(),
+                            tokens.text_primary,
+                        )))
                         .child(
                             div()
+                                .min_w_0()
                                 .truncate()
                                 .text_size(px(tokens.text(TYPE_TITLE_M)))
                                 .font_weight(WEIGHT_BOLD)
@@ -155,7 +170,12 @@ impl Render for NavRailView {
                                 .child("MegaMail"),
                         )
                         .when(is_demo, |b| {
-                            b.child(pill_tag(&tokens, tokens.gray_100, tokens.text_muted, "Demo"))
+                            b.child(pill_tag(
+                                &tokens,
+                                tokens.gray_100,
+                                tokens.text_muted,
+                                "Demo",
+                            ))
                         }),
                 )
             })
@@ -166,30 +186,33 @@ impl Render for NavRailView {
                 } else {
                     "Collapse sidebar (Ctrl+B)"
                 };
-                kit_btn(
-                    "nav-collapse-toggle",
-                    ButtonTone::Quiet,
-                    Some(if collapsed {
-                        icons::panel_left_open()
-                    } else {
-                        icons::panel_left_close()
+                div().flex_shrink_0().child(
+                    kit_btn(
+                        "nav-collapse-toggle",
+                        ButtonTone::Quiet,
+                        Some(if collapsed {
+                            icons::panel_left_open()
+                        } else {
+                            icons::panel_left_close()
+                        }),
+                        None,
+                        Some(tip),
+                    )
+                    .on_click(move |_, _, cx| {
+                        sh.update(cx, |s, cx| {
+                            s.toggle_nav_collapsed();
+                            cx.notify();
+                        });
                     }),
-                    None,
-                    Some(tip),
                 )
-                .on_click(move |_, _, cx| {
-                    sh.update(cx, |s, cx| {
-                        s.toggle_nav_collapsed();
-                        cx.notify();
-                    });
-                })
             });
 
         // Primary Compose CTA + Account Switcher grouped tightly (related action pair)
         let compose_row = div()
             .w_full()
-            .px(px(if collapsed { SP_6 } else { tokens.pad_x() }))
-            .pb(px(SP_6))
+            .min_w_0()
+            .px(px(pad_h))
+            .pb(px(tokens.gap_peer()))
             .child({
                 let r = rail.clone();
                 kit_btn(
@@ -236,72 +259,71 @@ impl Render for NavRailView {
 
             div()
                 .w_full()
-                .px(px(if collapsed { SP_6 } else { tokens.pad_x() }))
-                .pb(px(SP_6))
-                .child(
-                    trigger
-                        .dropdown_menu(move |mut menu, _window, _cx| {
-                            let sh_all = sh_menu.clone();
-                            menu = menu.item(
-                                PopupMenuItem::new("All Accounts")
-                                    .icon(icons::inbox())
-                                    .checked(active_menu.is_none())
-                                    .on_click(move |_, _, cx| {
-                                        sh_all.update(cx, |s, cx| {
-                                            s.select_account(None);
-                                            cx.notify();
-                                        });
-                                    }),
-                            );
+                .min_w_0()
+                .overflow_hidden()
+                .px(px(pad_h))
+                .pb(px(tokens.gap_peer()))
+                .child(trigger.dropdown_menu(move |mut menu, _window, _cx| {
+                    let sh_all = sh_menu.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new("All Accounts")
+                            .icon(icons::inbox())
+                            .checked(active_menu.is_none())
+                            .on_click(move |_, _, cx| {
+                                sh_all.update(cx, |s, cx| {
+                                    s.select_account(None);
+                                    cx.notify();
+                                });
+                            }),
+                    );
 
-                            for acct in &accounts_menu {
-                                let id = acct.id.clone();
-                                let selected = active_menu.as_deref() == Some(acct.id.as_str());
-                                let sh_a = sh_menu.clone();
-                                let base_label = if acct.label.is_empty()
-                                    || acct.label.eq_ignore_ascii_case(&acct.email)
-                                {
-                                    acct.email.clone()
-                                } else {
-                                    format!("{} · {}", acct.label, acct.email)
-                                };
-                                let item_label = if acct.unread > 0 {
-                                    format!("{base_label} ({})", acct.unread)
-                                } else {
-                                    base_label
-                                };
-                                menu = menu.item(
-                                    PopupMenuItem::new(item_label)
-                                        .checked(selected)
-                                        .on_click(move |_, _, cx| {
-                                            sh_a.update(cx, |s, cx| {
-                                                s.select_account(Some(id.clone()));
-                                                cx.notify();
-                                            });
-                                        }),
-                                );
-                            }
+                    for acct in &accounts_menu {
+                        let id = acct.id.clone();
+                        let selected = active_menu.as_deref() == Some(acct.id.as_str());
+                        let sh_a = sh_menu.clone();
+                        let base_label = if acct.label.is_empty()
+                            || acct.label.eq_ignore_ascii_case(&acct.email)
+                        {
+                            acct.email.clone()
+                        } else {
+                            format!("{} · {}", acct.label, acct.email)
+                        };
+                        let item_label = if acct.unread > 0 {
+                            format!("{base_label} ({})", acct.unread)
+                        } else {
+                            base_label
+                        };
+                        menu =
+                            menu.item(PopupMenuItem::new(item_label).checked(selected).on_click(
+                                move |_, _, cx| {
+                                    sh_a.update(cx, |s, cx| {
+                                        s.select_account(Some(id.clone()));
+                                        cx.notify();
+                                    });
+                                },
+                            ));
+                    }
 
-                            let r_add = rail_add.clone();
-                            menu.separator().item(
-                                PopupMenuItem::new("Add Account…")
-                                    .icon(icons::compose())
-                                    .on_click(move |_, _, cx| {
-                                        r_add.update(cx, |_, cx| cx.emit(NavEvent::OpenAddAccount));
-                                    }),
-                            )
-                        }),
-                )
+                    let r_add = rail_add.clone();
+                    menu.separator().item(
+                        PopupMenuItem::new("Add Account…")
+                            .icon(icons::compose())
+                            .on_click(move |_, _, cx| {
+                                r_add.update(cx, |_, cx| cx.emit(NavEvent::OpenAddAccount));
+                            }),
+                    )
+                }))
         };
 
         // Core folders list (scrolls independently so Manage + Settings always fit)
         let mut folder_col = div()
             .id("nav-folders-scroll")
             .w_full()
+            .min_w_0()
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .px(px(SP_8))
+            .px(px(pad_h))
             .flex()
             .flex_col()
             .gap(px(2.0));
@@ -316,12 +338,12 @@ impl Render for NavRailView {
             .partition(|(_, f)| !matches!(f.kind, FolderKind::Custom(_)));
 
         let selected_any_tool = self.subscriptions_active || self.files_active;
-        for (idx, folder) in core_folders {
+        let build_folder_item = |idx: usize, folder: &FolderSummary| {
             let kind = folder.kind.clone();
             let selected = !selected_any_tool && active_folder == kind;
             let sh_f = store_handle.clone();
             let r_f = rail.clone();
-            folder_col = folder_col.child(nav_item(
+            nav_item(
                 ("nav-folder", idx),
                 &tokens,
                 folder_icon(&kind),
@@ -340,13 +362,18 @@ impl Render for NavRailView {
                         cx.emit(NavEvent::FolderSelected);
                     });
                 },
-            ));
+            )
+        };
+
+        for (idx, folder) in core_folders {
+            folder_col = folder_col.child(build_folder_item(idx, folder));
         }
 
         if !custom_folders.is_empty() && !collapsed {
             let r_toggle = rail.clone();
             let labels_title = format!("Labels ({})", custom_folders.len());
-            folder_col = folder_col.child(div().py(px(SP_6)).child(hairline_h(&tokens)));
+            folder_col =
+                folder_col.child(div().py(px(tokens.gap_peer())).child(hairline_h(&tokens)));
             folder_col = folder_col.child(
                 kit_btn(
                     "nav-labels-toggle",
@@ -369,43 +396,26 @@ impl Render for NavRailView {
             );
             if self.labels_expanded {
                 for (idx, folder) in custom_folders {
-                    let kind = folder.kind.clone();
-                    let selected = !self.subscriptions_active && active_folder == kind;
-                    let sh_f = store_handle.clone();
-                    let r_f = rail.clone();
-                    folder_col = folder_col.child(nav_item(
-                        ("nav-folder", idx),
-                        &tokens,
-                        folder_icon(&kind),
-                        &folder.name,
-                        folder.unread,
-                        selected,
-                        collapsed,
-                        move |_, cx| {
-                            sh_f.update(cx, |s, cx| {
-                                s.select_folder(kind.clone());
-                                cx.notify();
-                            });
-                            r_f.update(cx, |this, cx| {
-                                this.subscriptions_active = false;
-                                cx.emit(NavEvent::FolderSelected);
-                            });
-                        },
-                    ));
+                    folder_col = folder_col.child(build_folder_item(idx, folder));
                 }
             }
         }
 
         // AI Agent Review Drafts section (appears automatically when `megamail mcp` stages drafts)
         if !agent_drafts.is_empty() {
-            folder_col = folder_col.child(div().py(px(SP_6)).child(hairline_h(&tokens)));
+            folder_col =
+                folder_col.child(div().py(px(tokens.gap_peer())).child(hairline_h(&tokens)));
             if !collapsed {
                 folder_col = folder_col.child(section_header(
                     &tokens,
                     &format!("Agent Drafts ({})", agent_drafts.len()),
                 ));
             }
-            for (idx, ad) in agent_drafts.iter().take(if collapsed { 1 } else { 5 }).enumerate() {
+            for (idx, ad) in agent_drafts
+                .iter()
+                .take(if collapsed { 1 } else { 5 })
+                .enumerate()
+            {
                 let draft_id = ad.id.clone();
                 let r_ad = rail.clone();
                 let label = if !ad.subject.trim().is_empty() {
@@ -441,54 +451,54 @@ impl Render for NavRailView {
         }
 
         // Tools section: Files (Attachment Gallery) + Subscriptions (Mass Unsubscriber)
-        folder_col = folder_col.child(div().py(px(SP_6)).child(hairline_h(&tokens)));
+        folder_col = folder_col.child(div().py(px(tokens.gap_peer())).child(hairline_h(&tokens)));
         if !collapsed {
             folder_col = folder_col.child(section_header(&tokens, "Manage"));
         }
-        {
-            let r_files = rail.clone();
+        let subs_label = if sub_count > 0 {
+            format!("Subscriptions ({sub_count})")
+        } else {
+            "Subscriptions".to_owned()
+        };
+        let tool_specs: [(&str, IconName, &str, &str, bool, bool); 2] = [
+            (
+                "nav-files",
+                icons::attachment(),
+                "Files",
+                "Browse attachments across all emails",
+                self.files_active,
+                true,
+            ),
+            (
+                "nav-subscriptions",
+                icons::bell(),
+                &subs_label,
+                "Manage newsletter subscriptions",
+                self.subscriptions_active,
+                false,
+            ),
+        ];
+        for (id, icon, label, tip, active, is_files) in tool_specs {
+            let r_tool = rail.clone();
             folder_col = folder_col.child(
                 kit_btn(
-                    "nav-files",
+                    id,
                     ButtonTone::Quiet,
-                    Some(icons::attachment()),
-                    if collapsed { None } else { Some("Files") },
-                    Some("Browse attachments across all emails"),
+                    Some(icon),
+                    if collapsed { None } else { Some(label) },
+                    Some(tip),
                 )
                 .w_full()
-                .selected(self.files_active)
+                .selected(active)
                 .on_click(move |_, _, cx| {
-                    r_files.update(cx, |this, cx| {
-                        this.files_active = true;
-                        this.subscriptions_active = false;
-                        cx.emit(NavEvent::OpenFiles);
-                        cx.notify();
-                    });
-                }),
-            );
-        }
-        {
-            let r_s = rail.clone();
-            let subs_label = if sub_count > 0 {
-                format!("Subscriptions ({sub_count})")
-            } else {
-                "Subscriptions".to_owned()
-            };
-            folder_col = folder_col.child(
-                kit_btn(
-                    "nav-subscriptions",
-                    ButtonTone::Quiet,
-                    Some(icons::bell()),
-                    if collapsed { None } else { Some(&subs_label) },
-                    Some("Manage newsletter subscriptions"),
-                )
-                .w_full()
-                .selected(self.subscriptions_active)
-                .on_click(move |_, _, cx| {
-                    r_s.update(cx, |this, cx| {
-                        this.subscriptions_active = true;
-                        this.files_active = false;
-                        cx.emit(NavEvent::OpenSubscriptions);
+                    r_tool.update(cx, |this, cx| {
+                        this.files_active = is_files;
+                        this.subscriptions_active = !is_files;
+                        cx.emit(if is_files {
+                            NavEvent::OpenFiles
+                        } else {
+                            NavEvent::OpenSubscriptions
+                        });
                         cx.notify();
                     });
                 }),
@@ -498,10 +508,12 @@ impl Render for NavRailView {
         // Bottom utility strip: Settings via idiomatic GPUI Kit Button with tooltip
         let footer = div()
             .w_full()
-            .p(px(SP_8))
+            .min_w_0()
+            .px(px(pad_h))
+            .py(px(tokens.gap_peer()))
             .flex()
             .flex_col()
-            .gap(px(2.0))
+            .gap(px(tokens.gap_bond()))
             .child({
                 let r_set = rail.clone();
                 kit_btn(
@@ -520,6 +532,8 @@ impl Render for NavRailView {
         surface(&tokens, SurfaceLayer::Layer1)
             .w_full()
             .h_full()
+            .min_w_0()
+            .overflow_hidden()
             .flex()
             .flex_col()
             .child(header)

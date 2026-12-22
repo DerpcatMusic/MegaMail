@@ -1,5 +1,6 @@
 //! Root retained GPUI Fast workspace orchestrating `NavRailView`, `ThreadListView`,
-//! `ThreadReaderView`, `SubscriptionsView`, overlays, keyboard shortcuts, and `UndoToast`.
+//! `ThreadReaderView`, `SubscriptionsView`, overlays, responsive pane collapse,
+//! unified `MailAction` dispatch, and `UndoToast`.
 
 use std::time::Duration;
 
@@ -7,20 +8,27 @@ use futures::{FutureExt as _, StreamExt as _};
 use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel, v_resizable};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
-    ParentElement as _, Pixels, Render, StatefulInteractiveElement as _, Styled as _, Subscription,
+    AnyElement, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
+    IntoElement, KeyDownEvent, ParentElement as _, Render, Stateful, Styled as _, Subscription,
     Task, Window, deferred, div, px,
 };
 
-use crate::store::{ComposeDraft, LayoutMode, MailStore, MessageItem, SplitKind};
-use crate::ui::atoms::{action_btn, container_card, hairline_h, kbd_hint, surface, undo_toast};
+use crate::store::{
+    ActionTarget, ComposeDraft, LayoutMode, MailAction, MailStore, MessageItem, SplitKind,
+    UserPrefs,
+};
+use crate::ui::atoms::{
+    DialogAlign, DialogBodyMode, DialogConfig, DialogHeight, dialog_shell, kbd_hint, kit_btn,
+    surface, undo_toast,
+};
 use crate::ui::icons;
 use crate::ui::motion;
 use crate::ui::tokens::{
-    ButtonTone, RADIUS_MD, S2Tokens, SP_6, SP_8, SP_12, SP_16, SurfaceLayer, TYPE_DETAIL,
-    TYPE_TITLE_M, WEIGHT_BOLD,
+    ButtonTone, RADIUS_MD, S2Tokens, SurfaceLayer, TYPE_DETAIL, TYPE_TITLE_M, WEIGHT_BOLD,
 };
-use crate::views::command_palette::{CommandPaletteView, PaletteCommand, PaletteEvent};
+use crate::views::command_palette::{
+    CommandPaletteView, PaletteCommand, PaletteEvent, STATIC_COMMANDS,
+};
 use crate::views::composer::{ComposerEvent, ComposerView};
 use crate::views::files_view::{FilesEvent, FilesView};
 use crate::views::nav_rail::{NavEvent, NavRailView};
@@ -36,6 +44,13 @@ use crate::views::{
     ToggleStar, Trash, Undo, Unsubscribe,
 };
 
+/// Viewport width below which the inline sender profile panel auto-collapses into a drawer.
+pub(crate) const SENDER_INLINE_BREAKPOINT_PX: f32 = 1080.0;
+/// Viewport width below which the navigation rail auto-collapses without mutating saved prefs.
+pub(crate) const NAV_AUTO_COLLAPSE_BREAKPOINT_PX: f32 = 860.0;
+/// Viewport width below which multi-pane layouts fall back to single-pane `LayoutMode::Full`.
+pub(crate) const FULL_LAYOUT_BREAKPOINT_PX: f32 = 680.0;
+
 enum ActiveOverlay {
     Palette(Entity<CommandPaletteView>),
     Composer(Entity<ComposerView>),
@@ -44,20 +59,54 @@ enum ActiveOverlay {
     Shortcuts,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ResponsiveLayout {
+    nav_collapsed: bool,
+    layout: LayoutMode,
+}
+
+fn compute_responsive_layout(viewport_w: f32, prefs: &UserPrefs) -> ResponsiveLayout {
+    ResponsiveLayout {
+        nav_collapsed: prefs.nav_collapsed || viewport_w < NAV_AUTO_COLLAPSE_BREAKPOINT_PX,
+        layout: if viewport_w < FULL_LAYOUT_BREAKPOINT_PX {
+            LayoutMode::Full
+        } else {
+            prefs.layout
+        },
+    }
+}
+
+fn palette_to_mail_action(cmd: &PaletteCommand) -> Option<MailAction> {
+    Some(match cmd {
+        PaletteCommand::Archive => MailAction::Archive,
+        PaletteCommand::Trash => MailAction::Trash,
+        PaletteCommand::ToggleStar => MailAction::ToggleStar,
+        PaletteCommand::TogglePin => MailAction::TogglePin,
+        PaletteCommand::ToggleVip => MailAction::ToggleVip,
+        PaletteCommand::ToggleRead => MailAction::ToggleRead,
+        PaletteCommand::Snooze(preset) => MailAction::Snooze(*preset),
+        PaletteCommand::Unsubscribe => MailAction::Unsubscribe,
+        PaletteCommand::ScreenerAllow => MailAction::ApproveSender,
+        PaletteCommand::ScreenerBlock => MailAction::BlockSender,
+        _ => return None,
+    })
+}
+
 const UNDO_TICK_INTERVAL_MS: u64 = 500;
 const NAV_RAIL_DEFAULT_PX: f32 = 200.0;
-const NAV_RAIL_MIN_PX: f32 = 170.0;
+const NAV_RAIL_MIN_PX: f32 = 160.0;
 const NAV_RAIL_MAX_PX: f32 = 320.0;
 const NAV_RAIL_COLLAPSED_PX: f32 = 56.0;
-const LIST_PANE_WIDTH_PX: f32 = 340.0;
-const LIST_PANE_MIN_WIDTH_PX: f32 = 260.0;
-const LIST_PANE_MAX_WIDTH_PX: f32 = 580.0;
-const LIST_PANE_HEIGHT_BELOW_PX: f32 = 300.0;
-const LIST_PANE_MIN_HEIGHT_BELOW_PX: f32 = 180.0;
-const LIST_PANE_MAX_HEIGHT_BELOW_PX: f32 = 560.0;
+const LIST_PANE_WIDTH_PX: f32 = 320.0;
+const LIST_PANE_MIN_WIDTH_PX: f32 = 200.0;
+const LIST_PANE_MAX_WIDTH_PX: f32 = 540.0;
+const LIST_PANE_HEIGHT_BELOW_PX: f32 = 280.0;
+const LIST_PANE_MIN_HEIGHT_BELOW_PX: f32 = 140.0;
+const LIST_PANE_MAX_HEIGHT_BELOW_PX: f32 = 540.0;
 
 pub struct WorkspaceView {
     focus_handle: FocusHandle,
+    shortcuts_focus: FocusHandle,
     store: Entity<MailStore>,
     nav_rail: Entity<NavRailView>,
     thread_list: Entity<ThreadListView>,
@@ -76,112 +125,89 @@ pub struct WorkspaceView {
 impl WorkspaceView {
     pub fn new(store: Entity<MailStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
+        let shortcuts_focus = cx.focus_handle();
         window.focus(&focus_handle, cx);
 
         let nav_rail = cx.new(|cx| NavRailView::new(store.clone(), cx));
         let thread_list = cx.new(|cx| ThreadListView::new(store.clone(), window, cx));
         let thread_reader = cx.new(|cx| ThreadReaderView::new(store.clone(), window, cx));
-        let nav_split_state = cx.new(|_| ResizableState::default());
-        let right_split_state = cx.new(|_| ResizableState::default());
-        let below_split_state = cx.new(|_| ResizableState::default());
 
-        let mut subs = Vec::new();
-
-        subs.push(cx.observe(&store, |_, _, cx| {
-            cx.notify();
-        }));
-
-        subs.push(cx.subscribe_in(
-            &nav_rail,
-            window,
-            |this, _, ev: &NavEvent, window, cx| match ev {
-                NavEvent::Compose => this.open_composer(None, false, false, window, cx),
-                NavEvent::OpenAgentDraft(id) => {
-                    let id = id.clone();
-                    let draft = this.store.update(cx, |s, _| s.open_agent_draft(&id));
-                    if let Some(draft) = draft {
-                        this.open_compose_draft(draft, window, cx);
+        let subs = vec![
+            cx.observe(&store, |_, _, cx| cx.notify()),
+            cx.subscribe_in(
+                &nav_rail,
+                window,
+                |this, _, ev: &NavEvent, window, cx| match ev {
+                    NavEvent::Compose => this.open_composer(None, false, false, window, cx),
+                    NavEvent::OpenAgentDraft(id) => {
+                        let id = id.clone();
+                        if let Some(draft) = this.store.update(cx, |s, _| s.open_agent_draft(&id)) {
+                            this.open_compose_draft(draft, window, cx);
+                        }
                     }
-                }
-                NavEvent::FolderSelected => {
-                    this.subscriptions_view = None;
-                    this.files_view = None;
-                    this.full_showing_reader = false;
-                    cx.notify();
-                }
-                NavEvent::OpenFiles => this.open_files(window, cx),
-                NavEvent::OpenSubscriptions => this.open_subscriptions(window, cx),
-                NavEvent::OpenSettings => this.open_settings(window, cx),
-                NavEvent::OpenAddAccount => this.open_setup(window, cx),
-            },
-        ));
-
-        subs.push(cx.subscribe_in(
-            &thread_list,
-            window,
-            |this, _, ev: &ThreadListEvent, window, cx| match ev {
-                ThreadListEvent::OpenThread(tid) => {
-                    let tid = tid.clone();
-                    this.store.update(cx, |s, cx| {
-                        if s.selected_thread_id() != Some(tid.as_str()) {
-                            s.select_thread(Some(tid));
+                    NavEvent::FolderSelected => {
+                        this.subscriptions_view = None;
+                        this.files_view = None;
+                        this.full_showing_reader = false;
+                        cx.notify();
+                    }
+                    NavEvent::OpenFiles => this.open_files(window, cx),
+                    NavEvent::OpenSubscriptions => this.open_subscriptions(window, cx),
+                    NavEvent::OpenSettings => this.open_settings(window, cx),
+                    NavEvent::OpenAddAccount => this.open_setup(window, cx),
+                },
+            ),
+            cx.subscribe_in(
+                &thread_list,
+                window,
+                |this, _, ev: &ThreadListEvent, window, cx| match ev {
+                    ThreadListEvent::OpenThread(tid) => {
+                        let tid = tid.clone();
+                        this.update_store(cx, |s| {
+                            if s.selected_thread_id() != Some(tid.as_str()) {
+                                s.select_thread(Some(tid));
+                            }
+                        });
+                        if this.effective_layout(window, cx).layout == LayoutMode::Full {
+                            this.full_showing_reader = true;
                             cx.notify();
                         }
-                    });
-                    if this.store.read(cx).prefs().layout == LayoutMode::Full {
-                        this.full_showing_reader = true;
+                    }
+                    ThreadListEvent::RequestSync => this.update_store(cx, MailStore::sync_now),
+                    ThreadListEvent::ReplyThread {
+                        thread_id,
+                        reply_all,
+                        forward,
+                    } => {
+                        let tid = thread_id.clone();
+                        this.update_store(cx, |s| s.select_thread(Some(tid)));
+                        let msg = this.latest_message(cx);
+                        this.open_composer(msg.as_ref(), *reply_all, *forward, window, cx);
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &thread_reader,
+                window,
+                |this, _, ev: &ReaderEvent, window, cx| match ev {
+                    ReaderEvent::BackToList => {
+                        this.full_showing_reader = false;
                         cx.notify();
                     }
-                }
-                ThreadListEvent::RequestSync => {
-                    this.store.update(cx, |s, cx| {
-                        s.sync_now();
-                        cx.notify();
-                    });
-                }
-                ThreadListEvent::ReplyThread {
-                    thread_id,
-                    reply_all,
-                    forward,
-                } => {
-                    let tid = thread_id.clone();
-                    this.store.update(cx, |s, cx| {
-                        s.select_thread(Some(tid));
-                        cx.notify();
-                    });
-                    let msg = this.latest_message(cx);
-                    this.open_composer(msg.as_ref(), *reply_all, *forward, window, cx);
-                }
-            },
-        ));
+                    ReaderEvent::Reply {
+                        message,
+                        reply_all,
+                        forward,
+                    } => {
+                        this.open_composer(message.as_ref(), *reply_all, *forward, window, cx);
+                    }
+                    ReaderEvent::Unsubscribe => this.dispatch_action(MailAction::Unsubscribe, cx),
+                },
+            ),
+        ];
 
-        subs.push(cx.subscribe_in(
-            &thread_reader,
-            window,
-            |this, _, ev: &ReaderEvent, window, cx| match ev {
-                ReaderEvent::BackToList => {
-                    this.full_showing_reader = false;
-                    cx.notify();
-                }
-                ReaderEvent::Reply {
-                    message,
-                    reply_all,
-                    forward,
-                } => {
-                    this.open_composer(message.as_ref(), *reply_all, *forward, window, cx);
-                }
-                ReaderEvent::Unsubscribe => {
-                    this.store.update(cx, |s, cx| {
-                        let _ = s.unsubscribe_selected();
-                        cx.notify();
-                    });
-                }
-            },
-        ));
-
-        // Instant event-driven wakeup loop: reacts in <1ms when IMAP IDLE pushes a new email,
-        // cache hydrator finishes a folder, or a brand logo downloads; falls back to a quiet
-        // 500ms tick only for Undo countdowns & due snooze expiry.
+        // Event-driven wakeup loop: reacts in <1ms to IMAP IDLE / cache hydrator / avatar
+        // updates, with a quiet 500ms fallback tick for Undo countdowns & due snooze expiry.
         let store_poll = store.clone();
         let mut wakeup_rx = store.update(cx, |s, _| s.take_event_wakeup());
         let poll_task = cx.spawn(async move |this, cx| {
@@ -197,7 +223,6 @@ impl WorkspaceView {
                             if item.is_none() {
                                 wakeup_rx = None;
                             } else {
-                                // Drain burst notifications queued in the same microsecond.
                                 while rx.try_recv().is_ok() {}
                             }
                         }
@@ -210,14 +235,11 @@ impl WorkspaceView {
                 }
                 let alive = this.update(cx, |_, cx| {
                     let changed = store_poll.update(cx, |s, cx| {
-                        let ev_changed = s.poll_events();
-                        let undo_changed = s.tick_undo();
-                        if ev_changed || undo_changed {
+                        let dirty = s.poll_events() | s.tick_undo();
+                        if dirty {
                             cx.notify();
-                            true
-                        } else {
-                            false
                         }
+                        dirty
                     });
                     if changed {
                         cx.notify();
@@ -231,13 +253,14 @@ impl WorkspaceView {
 
         Self {
             focus_handle,
+            shortcuts_focus,
             store,
             nav_rail,
             thread_list,
             thread_reader,
-            nav_split_state,
-            right_split_state,
-            below_split_state,
+            nav_split_state: cx.new(|_| ResizableState::default()),
+            right_split_state: cx.new(|_| ResizableState::default()),
+            below_split_state: cx.new(|_| ResizableState::default()),
             subscriptions_view: None,
             files_view: None,
             overlay: None,
@@ -247,11 +270,43 @@ impl WorkspaceView {
         }
     }
 
+    fn effective_layout(&self, window: &Window, cx: &Context<Self>) -> ResponsiveLayout {
+        compute_responsive_layout(
+            f32::from(window.viewport_size().width),
+            self.store.read(cx).prefs(),
+        )
+    }
+
+    fn update_store(&self, cx: &mut Context<Self>, f: impl FnOnce(&mut MailStore)) {
+        self.store.update(cx, |s, cx| {
+            f(s);
+            cx.notify();
+        });
+    }
+
+    fn dispatch_action(&self, action: MailAction, cx: &mut Context<Self>) {
+        self.update_store(cx, |s| {
+            s.execute_action(action, ActionTarget::Selection);
+        });
+    }
+
+    fn dispatch_if_no_overlay(&self, action: MailAction, cx: &mut Context<Self>) {
+        if self.overlay.is_none() {
+            self.dispatch_action(action, cx);
+        }
+    }
+
     fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.overlay.take().is_some() {
             window.focus(&self.focus_handle, cx);
             cx.notify();
         }
+    }
+
+    fn open_shortcuts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.overlay = Some(ActiveOverlay::Shortcuts);
+        window.focus(&self.shortcuts_focus, cx);
+        cx.notify();
     }
 
     fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -301,10 +356,7 @@ impl WorkspaceView {
             |this, _, ev: &ComposerEvent, window, cx| match ev {
                 ComposerEvent::Send(draft) => {
                     let draft = draft.clone();
-                    this.store.update(cx, |s, cx| {
-                        s.send_draft(draft);
-                        cx.notify();
-                    });
+                    this.update_store(cx, |s| s.send_draft(draft));
                     this.close_overlay(window, cx);
                 }
                 ComposerEvent::Discard => this.close_overlay(window, cx),
@@ -374,28 +426,29 @@ impl WorkspaceView {
     fn open_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.subscriptions_view = None;
         let fv = cx.new(|cx| FilesView::new(self.store.clone(), window, cx));
-        cx.subscribe_in(&fv, window, |this, _, ev: &FilesEvent, _, cx| match ev {
-            FilesEvent::Close => {
-                this.files_view = None;
-                this.nav_rail
-                    .update(cx, |rail, cx| rail.set_files_active(false, cx));
-                cx.notify();
-            }
-            FilesEvent::OpenThread(tid) => {
-                let tid = tid.clone();
-                this.files_view = None;
-                this.nav_rail
-                    .update(cx, |rail, cx| rail.set_files_active(false, cx));
-                this.store.update(cx, |s, cx| {
-                    s.open_thread_from_gallery(&tid);
+        cx.subscribe_in(
+            &fv,
+            window,
+            |this, _, ev: &FilesEvent, window, cx| match ev {
+                FilesEvent::Close => {
+                    this.files_view = None;
+                    this.nav_rail
+                        .update(cx, |rail, cx| rail.set_files_active(false, cx));
                     cx.notify();
-                });
-                if this.store.read(cx).prefs().layout == LayoutMode::Full {
-                    this.full_showing_reader = true;
                 }
-                cx.notify();
-            }
-        })
+                FilesEvent::OpenThread(tid) => {
+                    let tid = tid.clone();
+                    this.files_view = None;
+                    this.nav_rail
+                        .update(cx, |rail, cx| rail.set_files_active(false, cx));
+                    this.update_store(cx, |s| s.open_thread_from_gallery(&tid));
+                    if this.effective_layout(window, cx).layout == LayoutMode::Full {
+                        this.full_showing_reader = true;
+                    }
+                    cx.notify();
+                }
+            },
+        )
         .detach();
         self.files_view = Some(fv);
         self.nav_rail
@@ -416,10 +469,16 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(action) = palette_to_mail_action(&cmd) {
+            self.dispatch_action(action, cx);
+            return;
+        }
         match cmd {
             PaletteCommand::Compose => self.open_composer(None, false, false, window, cx),
             PaletteCommand::ComposeMass => {
-                let mut draft = self.store.update(cx, |s, _| s.start_compose(None, false, false));
+                let mut draft = self
+                    .store
+                    .update(cx, |s, _| s.start_compose(None, false, false));
                 draft.mass_recipients = vec![crate::store::MassRecipient {
                     email: "recipient@example.com".into(),
                     name: "First Name".into(),
@@ -433,10 +492,10 @@ impl WorkspaceView {
                     .agent_drafts()
                     .first()
                     .map(|d| d.id.clone());
-                if let Some(id) = first_id {
-                    if let Some(draft) = self.store.update(cx, |s, _| s.open_agent_draft(&id)) {
-                        self.open_compose_draft(draft, window, cx);
-                    }
+                if let Some(id) = first_id
+                    && let Some(draft) = self.store.update(cx, |s, _| s.open_agent_draft(&id))
+                {
+                    self.open_compose_draft(draft, window, cx);
                 }
             }
             PaletteCommand::Reply => {
@@ -451,173 +510,65 @@ impl WorkspaceView {
                 let m = self.latest_message(cx);
                 self.open_composer(m.as_ref(), false, true, window, cx);
             }
-            PaletteCommand::Archive => self.store.update(cx, |s, cx| {
-                s.archive_selected();
-                cx.notify();
+            PaletteCommand::SnoozeNatural(expr) => self.update_store(cx, |s| {
+                let _ = s.snooze_selected_natural(&expr);
             }),
-            PaletteCommand::Trash => self.store.update(cx, |s, cx| {
-                s.trash_selected();
-                cx.notify();
+            PaletteCommand::RemindNatural(expr) => self.update_store(cx, |s| {
+                let _ = s.remind_selected_natural(&expr);
             }),
-            PaletteCommand::ToggleStar => self.store.update(cx, |s, cx| {
-                s.toggle_star_selected();
-                cx.notify();
-            }),
-            PaletteCommand::TogglePin => self.store.update(cx, |s, cx| {
-                s.toggle_pin_selected();
-                cx.notify();
-            }),
-            PaletteCommand::ToggleVip => {
-                let sender = self
-                    .store
-                    .read(cx)
-                    .selected_thread_id()
-                    .and_then(|id| {
-                        self.store
-                            .read(cx)
-                            .visible_threads()
+            PaletteCommand::SortBy(mode) => self.update_store(cx, |s| s.set_sort_mode(mode)),
+            PaletteCommand::SweepSender { keep_latest, trash } => {
+                let sender = {
+                    let s = self.store.read(cx);
+                    s.selected_thread_id().and_then(|id| {
+                        s.visible_threads()
                             .iter()
                             .find(|t| t.id == id)
                             .map(|t| t.sender_email.clone())
-                    });
+                    })
+                };
                 if let Some(email) = sender {
-                    self.store.update(cx, |s, cx| {
-                        s.toggle_vip_sender(&email);
-                        cx.notify();
-                    });
-                }
-            }
-            PaletteCommand::ToggleRead => self.store.update(cx, |s, cx| {
-                s.toggle_read_selected();
-                cx.notify();
-            }),
-            PaletteCommand::Snooze(preset) => self.store.update(cx, |s, cx| {
-                s.snooze_selected(preset);
-                cx.notify();
-            }),
-            PaletteCommand::SnoozeNatural(expr) => self.store.update(cx, |s, cx| {
-                let _ = s.snooze_selected_natural(&expr);
-                cx.notify();
-            }),
-            PaletteCommand::RemindNatural(expr) => self.store.update(cx, |s, cx| {
-                let _ = s.remind_selected_natural(&expr);
-                cx.notify();
-            }),
-            PaletteCommand::SortBy(mode) => self.store.update(cx, |s, cx| {
-                s.set_sort_mode(mode);
-                cx.notify();
-            }),
-            PaletteCommand::SweepSender { keep_latest, trash } => {
-                let sender = self.store.read(cx).selected_thread_id().and_then(|id| {
-                    self.store
-                        .read(cx)
-                        .visible_threads()
-                        .iter()
-                        .find(|t| t.id == id)
-                        .map(|t| t.sender_email.clone())
-                });
-                if let Some(email) = sender {
-                    self.store.update(cx, |s, cx| {
+                    self.update_store(cx, |s| {
                         s.sweep_sender(&email, keep_latest, trash);
-                        cx.notify();
                     });
                 }
             }
             PaletteCommand::OpenFiles => self.open_files(window, cx),
-            PaletteCommand::Unsubscribe => self.store.update(cx, |s, cx| {
-                let _ = s.unsubscribe_selected();
-                cx.notify();
-            }),
-            PaletteCommand::ScreenerAllow => self.store.update(cx, |s, cx| {
-                s.screener_decision(true);
-                cx.notify();
-            }),
-            PaletteCommand::ScreenerBlock => self.store.update(cx, |s, cx| {
-                s.screener_decision(false);
-                cx.notify();
-            }),
             PaletteCommand::OpenFolder(kind) => {
                 self.subscriptions_view = None;
-                self.nav_rail
-                    .update(cx, |rail, cx| rail.set_subscriptions_active(false, cx));
-                self.store.update(cx, |s, cx| {
-                    s.select_folder(kind);
-                    cx.notify();
+                self.files_view = None;
+                self.full_showing_reader = false;
+                self.nav_rail.update(cx, |rail, cx| {
+                    rail.set_subscriptions_active(false, cx);
+                    rail.set_files_active(false, cx);
                 });
+                self.update_store(cx, |s| s.select_folder(kind));
             }
             PaletteCommand::OpenSubscriptions => self.open_subscriptions(window, cx),
-            PaletteCommand::CycleLayout => {
-                self.store.update(cx, |s, cx| {
-                    s.cycle_layout();
-                    cx.notify();
-                });
+            PaletteCommand::CycleLayout => self.update_store(cx, MailStore::cycle_layout),
+            PaletteCommand::CycleReaderMode => self.update_store(cx, MailStore::cycle_reader_mode),
+            PaletteCommand::ToggleNav => self.update_store(cx, MailStore::toggle_nav_collapsed),
+            PaletteCommand::ToggleDarkMode => self.update_store(cx, MailStore::toggle_theme),
+            PaletteCommand::SetThemePreset(p) => self.update_store(cx, |s| s.set_theme_preset(p)),
+            PaletteCommand::SetDensity(d) => self.update_store(cx, |s| s.set_density(d)),
+            PaletteCommand::SetUiScale(sc) => self.update_store(cx, |s| s.set_ui_scale(sc)),
+            PaletteCommand::SelectAllVisible => {
+                self.update_store(cx, MailStore::select_all_visible)
             }
-            PaletteCommand::CycleReaderMode => self.store.update(cx, |s, cx| {
-                s.cycle_reader_mode();
-                cx.notify();
-            }),
-            PaletteCommand::ToggleNav => self.store.update(cx, |s, cx| {
-                s.toggle_nav_collapsed();
-                cx.notify();
-            }),
-            PaletteCommand::ToggleDarkMode => self.store.update(cx, |s, cx| {
-                s.toggle_theme();
-                cx.notify();
-            }),
-            PaletteCommand::SetThemePreset(preset) => self.store.update(cx, |s, cx| {
-                s.set_theme_preset(preset);
-                cx.notify();
-            }),
-            PaletteCommand::SetDensity(density) => self.store.update(cx, |s, cx| {
-                s.set_density(density);
-                cx.notify();
-            }),
-            PaletteCommand::SetUiScale(scale) => self.store.update(cx, |s, cx| {
-                s.set_ui_scale(scale);
-                cx.notify();
-            }),
-            PaletteCommand::SelectAllVisible => self.store.update(cx, |s, cx| {
-                s.select_all_visible();
-                cx.notify();
-            }),
             PaletteCommand::OpenSettings => self.open_settings(window, cx),
             PaletteCommand::OpenAddAccount => self.open_setup(window, cx),
-            PaletteCommand::SyncNow => self.store.update(cx, |s, cx| {
-                s.sync_now();
-                cx.notify();
-            }),
-            PaletteCommand::Undo => self.store.update(cx, |s, cx| {
-                s.undo_last();
-                cx.notify();
-            }),
-            PaletteCommand::ToggleShortcuts => {
-                self.overlay = Some(ActiveOverlay::Shortcuts);
-                cx.notify();
-            }
+            PaletteCommand::SyncNow => self.update_store(cx, MailStore::sync_now),
+            PaletteCommand::Undo => self.update_store(cx, MailStore::undo_last),
+            PaletteCommand::ToggleShortcuts => self.open_shortcuts(window, cx),
+            _ => {}
         }
     }
 
-    // Action handlers
-    fn on_next_thread(&mut self, _: &NextThread, _: &mut Window, cx: &mut Context<Self>) {
+    fn move_thread_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
         if self.overlay.is_some() {
             return;
         }
-        self.store.update(cx, |s, cx| {
-            s.move_selection(1);
-            cx.notify();
-        });
-        self.thread_list
-            .update(cx, |list, cx| list.scroll_selected_into_view(cx));
-    }
-
-    fn on_prev_thread(&mut self, _: &PrevThread, _: &mut Window, cx: &mut Context<Self>) {
-        if self.overlay.is_some() {
-            return;
-        }
-        self.store.update(cx, |s, cx| {
-            s.move_selection(-1);
-            cx.notify();
-        });
+        self.update_store(cx, |s| s.move_selection(delta));
         self.thread_list
             .update(cx, |list, cx| list.scroll_selected_into_view(cx));
     }
@@ -627,43 +578,34 @@ impl WorkspaceView {
         let Some(selected_id) = store.selected_thread_id() else {
             return false;
         };
-        if store.active_split() == SplitKind::Screener {
-            return true;
-        }
-        store
-            .visible_threads()
-            .iter()
-            .find(|t| t.id == selected_id)
-            .is_some_and(|t| t.split == SplitKind::Screener)
+        store.active_split() == SplitKind::Screener
+            || store
+                .visible_threads()
+                .iter()
+                .find(|t| t.id == selected_id)
+                .is_some_and(|t| t.split == SplitKind::Screener)
     }
 
     fn run_screener_decision(&mut self, allow: bool, cx: &mut Context<Self>) {
-        if self.overlay.is_some() || self.subscriptions_view.is_some() {
-            return;
-        }
-        if self.can_screen_selected(cx) {
-            self.store.update(cx, |s, cx| {
-                s.screener_decision(allow);
-                cx.notify();
-            });
+        if self.overlay.is_none()
+            && self.subscriptions_view.is_none()
+            && self.can_screen_selected(cx)
+        {
+            let action = if allow {
+                MailAction::ApproveSender
+            } else {
+                MailAction::BlockSender
+            };
+            self.dispatch_action(action, cx);
         }
     }
 
-    fn on_open_thread(&mut self, _: &OpenThread, _: &mut Window, cx: &mut Context<Self>) {
-        if self.overlay.is_some() {
-            return;
-        }
-        if self.store.read(cx).prefs().layout == LayoutMode::Full
+    fn on_open_thread(&mut self, _: &OpenThread, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay.is_none()
+            && self.effective_layout(window, cx).layout == LayoutMode::Full
             && self.store.read(cx).selected_thread_id().is_some()
         {
             self.full_showing_reader = true;
-            cx.notify();
-        }
-    }
-
-    fn on_back_to_list(&mut self, _: &BackToList, _: &mut Window, cx: &mut Context<Self>) {
-        if self.full_showing_reader {
-            self.full_showing_reader = false;
             cx.notify();
         }
     }
@@ -672,10 +614,7 @@ impl WorkspaceView {
         if self.overlay.is_some() {
             self.close_overlay(window, cx);
         } else if self.store.read(cx).checked_count() > 0 {
-            self.store.update(cx, |s, cx| {
-                s.clear_checked();
-                cx.notify();
-            });
+            self.update_store(cx, MailStore::clear_checked);
         } else if self.subscriptions_view.is_some() || self.files_view.is_some() {
             self.subscriptions_view = None;
             self.files_view = None;
@@ -694,44 +633,72 @@ impl WorkspaceView {
         &self,
         tokens: &S2Tokens,
         reduced: bool,
+        window: &Window,
         cx: &mut Context<Self>,
-    ) -> gpui_kit::Stateful<gpui_kit::Div> {
+    ) -> Stateful<gpui_kit::Div> {
         let ws = cx.entity();
-        let pairs: [(&str, &str); 16] = [
+        let mut entries: Vec<(&'static str, &'static str)> = vec![
             ("Next / Previous thread", "J / K"),
-            ("Open / Back to list", "Enter / Esc"),
-            ("Archive (auto-advance)", "E"),
-            ("Move to Trash", "#"),
-            ("Pin / Set aside to top", "P"),
-            ("Star / Unstar", "S"),
-            ("Mark Read / Unread", "U"),
-            ("Screener: Allow / Block sender", "Y / N"),
-            ("Compose", "C"),
-            ("Reply / Reply All / Forward", "R / A / F"),
+            ("Open / Clear selection / Back", "Enter / Esc"),
             ("Search mail", "/"),
-            ("Cycle layout", "F8"),
-            ("Cycle reader mode", "V"),
-            ("Toggle left rail", "Ctrl+B"),
             ("Command palette", "Ctrl+K"),
-            ("Undo last action", "Z"),
         ];
+        entries.extend(
+            STATIC_COMMANDS
+                .iter()
+                .filter_map(|s| s.shortcut.map(|k| (s.label, k))),
+        );
 
-        let mut rows = div().w_full().flex().flex_col().gap(px(SP_6));
-        for (desc, keys) in pairs {
+        let header = div()
+            .w_full()
+            .h(px(tokens.toolbar_height()))
+            .px(px(tokens.gap_section()))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_size(px(tokens.text(TYPE_TITLE_M)))
+                    .font_weight(WEIGHT_BOLD)
+                    .text_color(tokens.text_primary)
+                    .child("Keyboard Shortcuts"),
+            )
+            .child(
+                kit_btn(
+                    "shortcuts-close",
+                    ButtonTone::Quiet,
+                    Some(icons::close()),
+                    None,
+                    Some("Close (Esc)"),
+                )
+                .on_click(move |_, window, cx| {
+                    ws.update(cx, |this, cx| this.close_overlay(window, cx))
+                }),
+            );
+
+        let mut rows = div()
+            .w_full()
+            .p(px(tokens.gap_group()))
+            .flex()
+            .flex_col()
+            .gap(px(tokens.gap_peer()));
+        for (desc, keys) in entries {
             rows = rows.child(
                 div()
                     .w_full()
-                    .px(px(SP_8))
-                    .py(px(4.0))
+                    .px(px(tokens.gap_group()))
+                    .py(px(tokens.gap_bond()))
                     .rounded(px(RADIUS_MD))
                     .bg(tokens.surface(SurfaceLayer::Layer1))
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
+                    .gap(px(tokens.gap_group()))
                     .child(
                         div()
-                            .text_size(px(TYPE_DETAIL))
+                            .text_size(px(tokens.text(TYPE_DETAIL)))
                             .text_color(tokens.text_secondary)
                             .child(desc),
                     )
@@ -739,56 +706,29 @@ impl WorkspaceView {
             );
         }
 
-        let card = container_card(tokens, SurfaceLayer::Elevated)
-            .id("shortcuts-dialog")
-            .w(px(440.0))
-            .p_0()
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            .on_click(|_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .w_full()
-                    .h(px(46.0))
-                    .px(px(SP_16))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(px(TYPE_TITLE_M))
-                            .font_weight(WEIGHT_BOLD)
-                            .text_color(tokens.text_primary)
-                            .child("Keyboard Shortcuts"),
-                    )
-                    .child(action_btn(
-                        "shortcuts-close",
-                        tokens,
-                        ButtonTone::Quiet,
-                        Some(icons::close()),
-                        None,
-                        Some("Esc"),
-                        false,
-                        move |window, cx| {
-                            ws.update(cx, |this, cx| this.close_overlay(window, cx));
-                        },
-                    )),
-            )
-            .child(hairline_h(tokens))
-            .child(div().p(px(SP_12)).child(rows));
-
-        div()
-            .id("shortcuts-backdrop")
-            .absolute()
-            .inset_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(tokens.active_bg)
-            .on_click(cx.listener(|this, _, window, cx| this.close_overlay(window, cx)))
-            .child(motion::reveal_modal(card, "shortcuts-modal-reveal", reduced))
+        dialog_shell(
+            tokens,
+            window,
+            &self.shortcuts_focus,
+            DialogConfig {
+                id: "shortcuts-modal",
+                max_w: 480.0,
+                max_h: 560.0,
+                align: DialogAlign::Center,
+                height: DialogHeight::Intrinsic,
+                body_mode: DialogBodyMode::Scroll,
+                reduced_motion: reduced,
+            },
+            header,
+            rows,
+            None,
+            cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.key == "escape" || ev.keystroke.key == "?" {
+                    this.close_overlay(window, cx);
+                }
+            }),
+            cx.listener(|this, _, window, cx| this.close_overlay(window, cx)),
+        )
     }
 }
 
@@ -800,34 +740,32 @@ impl Focusable for WorkspaceView {
 
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let store = self.store.read(cx);
-        let prefs = store.prefs().clone();
-        let undo_banner = store.undo_banner().cloned();
-        let tokens = S2Tokens::from_prefs(window, &prefs);
-        let reduced = motion::prefers_reduced(prefs.reduced_motion, cx);
+        let viewport_w = f32::from(window.viewport_size().width);
+        let (tokens, reduced, responsive, undo_banner) = {
+            let store = self.store.read(cx);
+            let prefs = store.prefs();
+            (
+                S2Tokens::from_prefs(window, prefs),
+                motion::prefers_reduced(prefs.reduced_motion, cx),
+                compute_responsive_layout(viewport_w, prefs),
+                store.undo_banner().cloned(),
+            )
+        };
         tokens.sync_gpui_theme(window, cx);
 
-        let content_pane: gpui_kit::AnyElement = if let Some(subs) = &self.subscriptions_view {
-            div()
-                .size_full()
-                .child(subs.clone())
-                .into_any_element()
+        let content_pane: AnyElement = if let Some(subs) = &self.subscriptions_view {
+            div().size_full().child(subs.clone()).into_any_element()
         } else if let Some(fv) = &self.files_view {
             div().size_full().child(fv.clone()).into_any_element()
         } else {
-            match prefs.layout {
+            match responsive.layout {
                 LayoutMode::Full => {
-                    if self.full_showing_reader {
-                        div()
-                            .size_full()
-                            .child(self.thread_reader.clone())
-                            .into_any_element()
+                    let active: AnyElement = if self.full_showing_reader {
+                        self.thread_reader.clone().into_any_element()
                     } else {
-                        div()
-                            .size_full()
-                            .child(self.thread_list.clone())
-                            .into_any_element()
-                    }
+                        self.thread_list.clone().into_any_element()
+                    };
+                    div().size_full().child(active).into_any_element()
                 }
                 LayoutMode::Right => h_resizable("workspace-right-split")
                     .with_state(&self.right_split_state)
@@ -839,11 +777,7 @@ impl Render for WorkspaceView {
                             .flex_none()
                             .child(self.thread_list.clone()),
                     )
-                    .child(
-                        resizable_panel()
-                            .size_range(px(360.0)..Pixels::MAX)
-                            .child(self.thread_reader.clone()),
-                    )
+                    .child(resizable_panel().child(self.thread_reader.clone()))
                     .into_any_element(),
                 LayoutMode::Below => v_resizable("workspace-below-split")
                     .with_state(&self.below_split_state)
@@ -858,26 +792,35 @@ impl Render for WorkspaceView {
                             .flex_none()
                             .child(self.thread_list.clone()),
                     )
-                    .child(
-                        resizable_panel()
-                            .size_range(px(220.0)..Pixels::MAX)
-                            .child(self.thread_reader.clone()),
-                    )
+                    .child(resizable_panel().child(self.thread_reader.clone()))
                     .into_any_element(),
             }
         };
 
-        let main_shell: gpui_kit::AnyElement = if prefs.nav_collapsed {
-            h_resizable("workspace-nav-collapsed")
+        // Responsive nav rail collapse (`< 860px` or user preference) without mutating
+        // saved `prefs.nav_collapsed` or `nav_split_state`.
+        let main_shell: AnyElement = if responsive.nav_collapsed {
+            div()
+                .size_full()
+                .flex()
+                .flex_row()
                 .child(
-                    resizable_panel()
-                        .size(px(NAV_RAIL_COLLAPSED_PX))
-                        .size_range(px(NAV_RAIL_COLLAPSED_PX)..px(NAV_RAIL_COLLAPSED_PX))
-                        .fixed()
-                        .flex_none()
+                    div()
+                        .w(px(NAV_RAIL_COLLAPSED_PX))
+                        .h_full()
+                        .flex_shrink_0()
+                        .overflow_hidden()
                         .child(self.nav_rail.clone()),
                 )
-                .child(resizable_panel().child(content_pane))
+                .child(div().w(px(1.0)).h_full().flex_shrink_0().bg(tokens.border))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .overflow_hidden()
+                        .child(content_pane),
+                )
                 .into_any_element()
         } else {
             h_resizable("workspace-nav-split")
@@ -894,13 +837,13 @@ impl Render for WorkspaceView {
                 .into_any_element()
         };
 
-        let overlay_el: Option<gpui_kit::AnyElement> = match &self.overlay {
+        let overlay_el: Option<AnyElement> = match &self.overlay {
             Some(ActiveOverlay::Palette(p)) => Some(p.clone().into_any_element()),
             Some(ActiveOverlay::Composer(c)) => Some(c.clone().into_any_element()),
             Some(ActiveOverlay::Settings(s)) => Some(s.clone().into_any_element()),
             Some(ActiveOverlay::Setup(s)) => Some(s.clone().into_any_element()),
             Some(ActiveOverlay::Shortcuts) => Some(
-                self.render_shortcuts_overlay(&tokens, reduced, cx)
+                self.render_shortcuts_overlay(&tokens, reduced, window, cx)
                     .into_any_element(),
             ),
             None => None,
@@ -917,65 +860,39 @@ impl Render for WorkspaceView {
             .flex()
             .flex_row()
             .track_focus(&self.focus_handle)
-            .on_action(cx.listener(Self::on_next_thread))
-            .on_action(cx.listener(Self::on_prev_thread))
+            .on_action(cx.listener(|this, _: &NextThread, _, cx| this.move_thread_selection(1, cx)))
+            .on_action(
+                cx.listener(|this, _: &PrevThread, _, cx| this.move_thread_selection(-1, cx)),
+            )
             .on_action(cx.listener(Self::on_open_thread))
-            .on_action(cx.listener(Self::on_back_to_list))
-            .on_action(cx.listener(Self::on_escape))
-            .on_action(cx.listener(|this, _: &Archive, _, cx| {
-                if this.overlay.is_none() {
-                    this.store.update(cx, |s, cx| {
-                        if s.checked_count() > 0 {
-                            s.bulk_archive_checked();
-                        } else {
-                            s.archive_selected();
-                        }
-                        cx.notify();
-                    });
+            .on_action(cx.listener(|this, _: &BackToList, _, cx| {
+                if this.full_showing_reader {
+                    this.full_showing_reader = false;
+                    cx.notify();
                 }
             }))
+            .on_action(cx.listener(Self::on_escape))
+            .on_action(cx.listener(|this, _: &Archive, _, cx| {
+                this.dispatch_if_no_overlay(MailAction::Archive, cx)
+            }))
             .on_action(cx.listener(|this, _: &Trash, _, cx| {
-                if this.overlay.is_none() {
-                    this.store.update(cx, |s, cx| {
-                        if s.checked_count() > 0 {
-                            s.bulk_trash_checked();
-                        } else {
-                            s.trash_selected();
-                        }
-                        cx.notify();
-                    });
-                }
+                this.dispatch_if_no_overlay(MailAction::Trash, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ToggleStar, _, cx| {
+                this.dispatch_if_no_overlay(MailAction::ToggleStar, cx)
+            }))
+            .on_action(cx.listener(|this, _: &TogglePin, _, cx| {
+                this.dispatch_if_no_overlay(MailAction::TogglePin, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ToggleRead, _, cx| {
+                this.dispatch_if_no_overlay(MailAction::ToggleRead, cx)
+            }))
+            .on_action(cx.listener(|this, _: &Unsubscribe, _, cx| {
+                this.dispatch_if_no_overlay(MailAction::Unsubscribe, cx)
             }))
             .on_action(cx.listener(|this, _: &SelectAll, _, cx| {
                 if this.overlay.is_none() {
-                    this.store.update(cx, |s, cx| {
-                        s.select_all_visible();
-                        cx.notify();
-                    });
-                }
-            }))
-            .on_action(cx.listener(|this, _: &ToggleStar, _, cx| {
-                if this.overlay.is_none() {
-                    this.store.update(cx, |s, cx| {
-                        s.toggle_star_selected();
-                        cx.notify();
-                    });
-                }
-            }))
-            .on_action(cx.listener(|this, _: &TogglePin, _, cx| {
-                if this.overlay.is_none() {
-                    this.store.update(cx, |s, cx| {
-                        s.toggle_pin_selected();
-                        cx.notify();
-                    });
-                }
-            }))
-            .on_action(cx.listener(|this, _: &ToggleRead, _, cx| {
-                if this.overlay.is_none() {
-                    this.store.update(cx, |s, cx| {
-                        s.toggle_read_selected();
-                        cx.notify();
-                    });
+                    this.update_store(cx, MailStore::select_all_visible);
                 }
             }))
             .on_action(cx.listener(|this, _: &Compose, window, cx| {
@@ -1001,31 +918,22 @@ impl Render for WorkspaceView {
                     this.open_composer(m.as_ref(), false, true, window, cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &ScreenerAllow, _, cx| {
-                this.run_screener_decision(true, cx);
-            }))
-            .on_action(cx.listener(|this, _: &ScreenerBlock, _, cx| {
-                this.run_screener_decision(false, cx);
-            }))
+            .on_action(
+                cx.listener(|this, _: &ScreenerAllow, _, cx| this.run_screener_decision(true, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &ScreenerBlock, _, cx| this.run_screener_decision(false, cx)),
+            )
             .on_action(cx.listener(|this, _: &CycleLayout, _, cx| {
-                this.store.update(cx, |s, cx| {
-                    s.cycle_layout();
-                    cx.notify();
-                });
+                this.update_store(cx, MailStore::cycle_layout)
             }))
             .on_action(cx.listener(|this, _: &CycleReaderMode, _, cx| {
                 if this.overlay.is_none() {
-                    this.store.update(cx, |s, cx| {
-                        s.cycle_reader_mode();
-                        cx.notify();
-                    });
+                    this.update_store(cx, MailStore::cycle_reader_mode);
                 }
             }))
             .on_action(cx.listener(|this, _: &ToggleNav, _, cx| {
-                this.store.update(cx, |s, cx| {
-                    s.toggle_nav_collapsed();
-                    cx.notify();
-                });
+                this.update_store(cx, MailStore::toggle_nav_collapsed)
             }))
             .on_action(cx.listener(|this, _: &OpenPalette, window, cx| {
                 if matches!(this.overlay, Some(ActiveOverlay::Palette(_))) {
@@ -1034,48 +942,31 @@ impl Render for WorkspaceView {
                     this.open_palette(window, cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
-                this.open_settings(window, cx);
-            }))
+            .on_action(
+                cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)),
+            )
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
                 if this.overlay.is_none() {
                     this.thread_list
                         .update(cx, |list, cx| list.focus_search(window, cx));
                 }
             }))
-            .on_action(cx.listener(|this, _: &Unsubscribe, _, cx| {
-                if this.overlay.is_none() {
-                    this.store.update(cx, |s, cx| {
-                        let _ = s.unsubscribe_selected();
-                        cx.notify();
-                    });
-                }
-            }))
             .on_action(cx.listener(|this, _: &Undo, _, cx| {
                 if this.overlay.is_none() {
-                    this.store.update(cx, |s, cx| {
-                        s.undo_last();
-                        cx.notify();
-                    });
+                    this.update_store(cx, MailStore::undo_last);
                 }
             }))
             .on_action(cx.listener(|this, _: &ToggleShortcuts, window, cx| {
                 if matches!(this.overlay, Some(ActiveOverlay::Shortcuts)) {
                     this.close_overlay(window, cx);
                 } else {
-                    this.overlay = Some(ActiveOverlay::Shortcuts);
-                    cx.notify();
+                    this.open_shortcuts(window, cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &SyncNow, _, cx| {
-                this.store.update(cx, |s, cx| {
-                    s.sync_now();
-                    cx.notify();
-                });
-            }))
-            // Resizable shell: Left navigation rail (`Layer1`) + Main workspace (`Layer2`)
+            .on_action(
+                cx.listener(|this, _: &SyncNow, _, cx| this.update_store(cx, MailStore::sync_now)),
+            )
             .child(main_shell)
-            // Bottom-left deferred Undo Toast (`Elevated`) with GPU toast slide-in
             .when_some(undo_banner, |el, banner| {
                 let label = format!("{} ({}s)", banner.label, banner.seconds_left);
                 let toast_id = ("undo-toast", banner.id);
@@ -1083,8 +974,8 @@ impl Render for WorkspaceView {
                     deferred(
                         div()
                             .absolute()
-                            .left(px(SP_16))
-                            .bottom(px(SP_16))
+                            .left(px(tokens.gap_section()))
+                            .bottom(px(tokens.gap_section()))
                             .child(motion::reveal_toast(
                                 undo_toast(
                                     &tokens,
@@ -1109,7 +1000,50 @@ impl Render for WorkspaceView {
                     .with_priority(1),
                 )
             })
-            // Active Elevated modal / palette overlay
             .when_some(overlay_el, |el, ov| el.child(ov))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        FULL_LAYOUT_BREAKPOINT_PX, NAV_AUTO_COLLAPSE_BREAKPOINT_PX, ResponsiveLayout,
+        compute_responsive_layout,
+    };
+    use crate::store::{LayoutMode, UserPrefs};
+
+    #[test]
+    fn responsive_layout_collapses_cleanly_without_mutating_prefs() {
+        let mut prefs = UserPrefs::default();
+        prefs.layout = LayoutMode::Right;
+        prefs.nav_collapsed = false;
+
+        assert_eq!(
+            compute_responsive_layout(1280.0, &prefs),
+            ResponsiveLayout {
+                nav_collapsed: false,
+                layout: LayoutMode::Right,
+            }
+        );
+
+        assert_eq!(
+            compute_responsive_layout(NAV_AUTO_COLLAPSE_BREAKPOINT_PX - 1.0, &prefs),
+            ResponsiveLayout {
+                nav_collapsed: true,
+                layout: LayoutMode::Right,
+            }
+        );
+
+        assert_eq!(
+            compute_responsive_layout(FULL_LAYOUT_BREAKPOINT_PX - 1.0, &prefs),
+            ResponsiveLayout {
+                nav_collapsed: true,
+                layout: LayoutMode::Full,
+            }
+        );
+
+        // User's saved prefs remain completely untouched.
+        assert_eq!(prefs.layout, LayoutMode::Right);
+        assert!(!prefs.nav_collapsed);
     }
 }

@@ -34,14 +34,16 @@ use peniko::Fill;
 use smallvec::SmallVec;
 
 use crate::ui::tokens::{
-    BlitzThemeColors, adapt_accent_ink_for_dark, adapt_light_surface_to_dark, blend_rgb8,
-    rgb8_contrast, rgb8_luminance, rgb8_to_hex,
+    BlitzThemeColors, adapt_accent_ink_for_dark, blend_rgb8, rgb8_contrast, rgb8_luminance,
+    rgb8_to_hex,
 };
 
 /// CSS pixels per vertical GPU tile strip (keeps every GPU texture well under 8192px even at 2x HiDPI).
 const TILE_HEIGHT_CSS: f32 = 1024.0;
 /// Cap rendered document height to protect RAM on pathological emails.
 const MAX_DOC_HEIGHT_CSS: f32 = 16_384.0;
+/// Cap rendered document width (including wide overflowing tables) to bound tile memory.
+const MAX_DOC_WIDTH_CSS: f32 = 2400.0;
 /// Maximum remote image bytes accepted per URL.
 const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 /// Default email UA stylesheet ensuring responsive images/tables and readable typography.
@@ -112,9 +114,7 @@ fn light_canvas_stylesheet() -> UserAgentStylesheet {
     static SHEET: OnceLock<UserAgentStylesheet> = OnceLock::new();
     SHEET
         .get_or_init(|| {
-            UserAgentStylesheet::parse(
-                "html, body { background-color: #ffffff; color: #1b1d22; }",
-            )
+            UserAgentStylesheet::parse("html, body { background-color: #ffffff; color: #1b1d22; }")
         })
         .clone()
 }
@@ -125,6 +125,18 @@ pub struct RenderedTile {
     pub image: Arc<RenderImage>,
     pub css_w: f32,
     pub css_h: f32,
+    pub phys_w: u32,
+    pub phys_h: u32,
+}
+
+impl RenderedTile {
+    /// Exact BGRA8 pixel buffer footprint of this tile in bytes (`phys_w * phys_h * 4`).
+    #[must_use]
+    pub fn estimated_bytes(&self) -> usize {
+        (self.phys_w as usize)
+            .saturating_mul(self.phys_h as usize)
+            .saturating_mul(4)
+    }
 }
 
 /// Pixel-accurate `<a href>` bounding rectangle extracted during off-thread Blitz layout
@@ -142,35 +154,70 @@ pub struct LinkHitBox {
 /// and instant LRU cache hits (`< 0.05ms` on email revisit, `0ms` UI thread stall on miss).
 #[derive(Clone)]
 pub struct BlitzSnapshot {
+    pub key: u64,
     pub tiles: Vec<RenderedTile>,
     #[allow(dead_code)]
     pub css_height: f32,
+    pub content_overflows_x: bool,
     pub links: Vec<LinkHitBox>,
 }
 
 impl BlitzSnapshot {
+    /// Exact BGRA8 pixel footprint across all tiles plus link hitbox metadata overhead.
+    #[must_use]
+    pub fn estimated_bytes(&self) -> usize {
+        let tile_bytes: usize = self.tiles.iter().map(RenderedTile::estimated_bytes).sum();
+        let link_bytes: usize = self
+            .links
+            .iter()
+            .map(|l| std::mem::size_of::<LinkHitBox>().saturating_add(l.href.len()))
+            .sum();
+        tile_bytes.saturating_add(link_bytes)
+    }
+
     pub fn link_at(&self, local_x: f32, local_y: f32) -> Option<String> {
         // Iterate in reverse paint order so inner/topmost links win.
         self.links.iter().rev().find_map(|b| {
-            (local_x >= b.x
-                && local_x <= b.x + b.w
-                && local_y >= b.y
-                && local_y <= b.y + b.h)
+            (local_x >= b.x && local_x <= b.x + b.w && local_y >= b.y && local_y <= b.y + b.h)
                 .then(|| b.href.clone())
         })
     }
 }
 
+struct SnapshotEntry {
+    snapshot: BlitzSnapshot,
+    bytes: usize,
+}
+
 struct SnapshotLru {
-    map: HashMap<u64, BlitzSnapshot>,
+    map: HashMap<u64, SnapshotEntry>,
     order: VecDeque<u64>,
+    total_bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
 }
 
 impl SnapshotLru {
-    const CAP: usize = 64;
+    const MAX_ENTRIES: usize = 64;
+    const MAX_CACHE_BYTES: usize = 96 * 1024 * 1024;
+
+    fn new() -> Self {
+        Self::with_limits(Self::MAX_ENTRIES, Self::MAX_CACHE_BYTES)
+    }
+
+    fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
+        let cap = max_entries.max(1);
+        Self {
+            map: HashMap::with_capacity(cap.min(Self::MAX_ENTRIES)),
+            order: VecDeque::with_capacity(cap.min(Self::MAX_ENTRIES)),
+            total_bytes: 0,
+            max_entries: cap,
+            max_bytes,
+        }
+    }
 
     fn get(&mut self, key: u64) -> Option<BlitzSnapshot> {
-        let hit = self.map.get(&key)?.clone();
+        let hit = self.map.get(&key)?.snapshot.clone();
         if let Some(pos) = self.order.iter().position(|k| *k == key) {
             self.order.remove(pos);
         }
@@ -179,21 +226,42 @@ impl SnapshotLru {
     }
 
     fn put(&mut self, key: u64, val: BlitzSnapshot) {
-        if self.map.contains_key(&key) {
+        let incoming_bytes = val.estimated_bytes();
+        if let Some(prev) = self.map.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.bytes);
             if let Some(pos) = self.order.iter().position(|k| *k == key) {
                 self.order.remove(pos);
             }
-        } else if self.map.len() >= Self::CAP
-            && let Some(oldest) = self.order.pop_front()
-        {
-            self.map.remove(&oldest);
         }
-        self.map.insert(key, val);
+
+        // Evict oldest entries until both entry count and byte budget are respected.
+        // Always retains at least the incoming active snapshot even if it exceeds `max_bytes`.
+        while !self.order.is_empty()
+            && (self.map.len() >= self.max_entries
+                || self.total_bytes.saturating_add(incoming_bytes) > self.max_bytes)
+        {
+            if let Some(oldest) = self.order.pop_front()
+                && let Some(evicted) = self.map.remove(&oldest)
+            {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes);
+            }
+        }
+
+        self.total_bytes = self.total_bytes.saturating_add(incoming_bytes);
+        self.map.insert(
+            key,
+            SnapshotEntry {
+                snapshot: val,
+                bytes: incoming_bytes,
+            },
+        );
         self.order.push_back(key);
     }
 
     fn invalidate(&mut self, key: u64) {
-        self.map.remove(&key);
+        if let Some(removed) = self.map.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+        }
         if let Some(pos) = self.order.iter().position(|k| *k == key) {
             self.order.remove(pos);
         }
@@ -202,12 +270,14 @@ impl SnapshotLru {
 
 fn snapshot_lru() -> &'static Mutex<SnapshotLru> {
     static LRU: OnceLock<Mutex<SnapshotLru>> = OnceLock::new();
-    LRU.get_or_init(|| {
-        Mutex::new(SnapshotLru {
-            map: HashMap::with_capacity(SnapshotLru::CAP),
-            order: VecDeque::with_capacity(SnapshotLru::CAP),
-        })
-    })
+    LRU.get_or_init(|| Mutex::new(SnapshotLru::new()))
+}
+
+/// Quantize a CSS width into 16px buckets so tiny resize jitter reuses cached rasters.
+#[must_use]
+pub fn quantize_blitz_width(css_width: f32) -> f32 {
+    ((css_width.clamp(280.0, MAX_DOC_WIDTH_CSS) / 16.0).round() * 16.0)
+        .clamp(280.0, MAX_DOC_WIDTH_CSS)
 }
 
 /// Stable cache key for a Blitz render configuration (quantizes width to 16px buckets
@@ -223,7 +293,7 @@ pub fn blitz_cache_key(
 ) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     raw_html.hash(&mut h);
-    let width_bucket = ((css_width.clamp(280.0, 2400.0) / 16.0).round() as u32) * 16;
+    let width_bucket = quantize_blitz_width(css_width) as u32;
     width_bucket.hash(&mut h);
     ((scale * 100.0).round() as u32).hash(&mut h);
     ((zoom * 100.0).round() as u32).hash(&mut h);
@@ -271,7 +341,7 @@ pub fn render_blitz_snapshot(
     if let Some(hit) = lookup_cached_snapshot(key) {
         return hit;
     }
-    let width_bucket = ((css_width.clamp(280.0, 2400.0) / 16.0).round() * 16.0).clamp(280.0, 2400.0);
+    let width_bucket = quantize_blitz_width(css_width);
     let rendered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let surface = BlitzEmailSurface::load(
             raw_html,
@@ -284,8 +354,10 @@ pub fn render_blitz_snapshot(
             wakeup_tx,
         );
         BlitzSnapshot {
+            key,
             links: surface.extract_link_hitboxes(),
             css_height: surface.css_height,
+            content_overflows_x: surface.content_overflows_x,
             tiles: surface.tiles,
         }
     }));
@@ -297,10 +369,14 @@ pub fn render_blitz_snapshot(
             snapshot
         }
         Err(_) => {
-            tracing::warn!("Blitz snapshot render panicked on HTML document; returning empty fallback");
+            tracing::warn!(
+                "Blitz snapshot render panicked on HTML document; returning empty fallback"
+            );
             BlitzSnapshot {
+                key,
                 tiles: Vec::new(),
                 css_height: 48.0,
+                content_overflows_x: false,
                 links: Vec::new(),
             }
         }
@@ -347,36 +423,34 @@ impl NetProvider for EmailNetProvider {
         }
 
         let wakeup_tx = self.wakeup_tx.clone();
-        std::thread::spawn(move || {
-            match shared_http_agent().get(&url_str).call() {
-                Ok(resp) => {
-                    let mut buf = Vec::new();
-                    if resp
-                        .into_reader()
-                        .take(MAX_IMAGE_BYTES as u64 + 1)
-                        .read_to_end(&mut buf)
-                        .is_ok()
-                        && !buf.is_empty()
-                        && buf.len() <= MAX_IMAGE_BYTES
-                    {
-                        let bytes = Bytes::from(buf);
-                        if let Ok(mut cache) = remote_image_cache().lock() {
-                            if cache.len() > 512 {
-                                cache.clear();
-                            }
-                            cache.insert(url_str.clone(), bytes.clone());
+        std::thread::spawn(move || match shared_http_agent().get(&url_str).call() {
+            Ok(resp) => {
+                let mut buf = Vec::new();
+                if resp
+                    .into_reader()
+                    .take(MAX_IMAGE_BYTES as u64 + 1)
+                    .read_to_end(&mut buf)
+                    .is_ok()
+                    && !buf.is_empty()
+                    && buf.len() <= MAX_IMAGE_BYTES
+                {
+                    let bytes = Bytes::from(buf);
+                    if let Ok(mut cache) = remote_image_cache().lock() {
+                        if cache.len() > 512 {
+                            cache.clear();
                         }
-                        handler.bytes(url_str, bytes);
-                        if let Some(tx) = wakeup_tx {
-                            let _ = tx.unbounded_send(());
-                        }
-                        return;
+                        cache.insert(url_str.clone(), bytes.clone());
                     }
-                    handler.error(url_str, "empty or oversized image".into());
+                    handler.bytes(url_str, bytes);
+                    if let Some(tx) = wakeup_tx {
+                        let _ = tx.unbounded_send(());
+                    }
+                    return;
                 }
-                Err(err) => {
-                    handler.error(url_str, err.to_string());
-                }
+                handler.error(url_str, "empty or oversized image".into());
+            }
+            Err(err) => {
+                handler.error(url_str, err.to_string());
             }
         });
     }
@@ -390,13 +464,16 @@ pub struct BlitzEmailSurface {
     indexed_for_dark: bool,
     pub tiles: Vec<RenderedTile>,
     pub css_width: f32,
+    pub render_css_w: f32,
     pub css_height: f32,
+    pub content_overflows_x: bool,
     pub scale: f32,
     pub zoom: f32,
     pub dark_adapt: bool,
     pub theme: BlitzThemeColors,
     pub hovered_link: Option<String>,
     pub selection_anchor: Option<(NodeId, usize)>,
+    selection_focus: Option<(NodeId, usize)>,
     pub is_dragging: bool,
 }
 
@@ -413,8 +490,36 @@ impl BlitzEmailSurface {
         theme: BlitzThemeColors,
         wakeup_tx: Option<UnboundedSender<()>>,
     ) -> Self {
+        let mut surface = Self::load_unpainted(
+            raw_html,
+            css_width,
+            scale,
+            zoom,
+            images_allowed,
+            dark_adapt,
+            theme,
+            wakeup_tx,
+        );
+        surface.repaint_tiles();
+        surface
+    }
+
+    /// Parse, sanitize, resolve, and adapt appearance WITHOUT rasterizing tiles yet.
+    /// Used when lazily hydrating an interactive surface on drag start so selection can be
+    /// applied before the single tile paint (eliminating 2-3 back-to-back Vello CPU paints).
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_unpainted(
+        raw_html: &str,
+        css_width: f32,
+        scale: f32,
+        zoom: f32,
+        images_allowed: bool,
+        dark_adapt: bool,
+        theme: BlitzThemeColors,
+        wakeup_tx: Option<UnboundedSender<()>>,
+    ) -> Self {
         let clean = sanitize_email_html_for_blitz(raw_html);
-        let width_clamped = css_width.clamp(280.0, 2400.0);
+        let width_clamped = css_width.clamp(280.0, MAX_DOC_WIDTH_CSS);
         let eff_scale = (scale * zoom).clamp(0.5, 4.0);
         let color_scheme = if dark_adapt {
             ColorScheme::Dark
@@ -456,16 +561,19 @@ impl BlitzEmailSurface {
             indexed_for_dark: false,
             tiles: Vec::new(),
             css_width: width_clamped,
+            render_css_w: width_clamped,
             css_height: 0.0,
+            content_overflows_x: false,
             scale,
             zoom,
             dark_adapt,
             theme,
             hovered_link: None,
             selection_anchor: None,
+            selection_focus: None,
             is_dragging: false,
         };
-        surface.resolve_and_paint();
+        surface.resolve_layout();
         surface
     }
 
@@ -478,7 +586,7 @@ impl BlitzEmailSurface {
         dark_adapt: bool,
         theme: BlitzThemeColors,
     ) {
-        let width_clamped = css_width.clamp(280.0, 2400.0);
+        let width_clamped = css_width.clamp(280.0, MAX_DOC_WIDTH_CSS);
         let changed = (self.css_width - width_clamped).abs() > 2.0
             || (self.scale - scale).abs() > 0.01
             || (self.zoom - zoom).abs() > 0.01
@@ -501,6 +609,11 @@ impl BlitzEmailSurface {
     }
 
     fn resolve_and_paint(&mut self) {
+        self.resolve_layout();
+        self.repaint_tiles();
+    }
+
+    fn resolve_layout(&mut self) {
         let eff_scale = (self.scale * self.zoom).clamp(0.5, 4.0);
         let color_scheme = if self.dark_adapt {
             ColorScheme::Dark
@@ -556,16 +669,22 @@ impl BlitzEmailSurface {
             }
         }
 
-        let content_h = self
-            .doc
-            .root_element()
+        let root = self.doc.root_element();
+        let (content_w, content_h) = root
             .try_layout_data()
-            .map(|d| d.final_layout.size.height)
-            .unwrap_or(48.0)
-            .clamp(48.0, MAX_DOC_HEIGHT_CSS);
-        self.css_height = content_h;
-
-        self.repaint_tiles();
+            .map(|d| {
+                let w = d.final_layout.size.width.max(root.scroll_width());
+                let h = d.final_layout.size.height;
+                (w, h)
+            })
+            .unwrap_or((self.css_width, 48.0));
+        self.css_height = content_h.clamp(48.0, MAX_DOC_HEIGHT_CSS);
+        self.content_overflows_x = content_w > self.css_width + 2.0;
+        self.render_css_w = if self.content_overflows_x {
+            content_w.clamp(self.css_width, MAX_DOC_WIDTH_CSS)
+        } else {
+            self.css_width
+        };
     }
 
     /// Tag each element once with a unique `data-mm-d-{id}` attribute so Stylo's
@@ -605,7 +724,8 @@ impl BlitzEmailSurface {
     /// Rasterize the resolved Blitz document into vertical BGRA `RenderImage` tiles.
     pub fn repaint_tiles(&mut self) {
         let eff_scale = (self.scale * self.zoom).clamp(0.5, 4.0);
-        let phys_w = (self.css_width * eff_scale).round().max(1.0) as u32;
+        let tile_css_w = self.render_css_w.max(self.css_width);
+        let phys_w = (tile_css_w * eff_scale).round().max(1.0) as u32;
         let bg_color = if self.dark_adapt {
             let [r, g, b] = self.theme.canvas;
             Color::from_rgb8(r, g, b)
@@ -632,15 +752,7 @@ impl BlitzEmailSurface {
                         &Rect::new(0.0, 0.0, phys_w as f64, phys_h as f64),
                         AntiAliasing::Enabled,
                     );
-                    paint_scene(
-                        scene,
-                        &mut self.doc,
-                        1.0,
-                        phys_w,
-                        phys_h,
-                        0,
-                        phys_y,
-                    );
+                    paint_scene(scene, &mut self.doc, 1.0, phys_w, phys_h, 0, phys_y);
                 },
                 &mut rgba_buf,
             );
@@ -653,8 +765,10 @@ impl BlitzEmailSurface {
                 let render_img = RenderImage::new(SmallVec::from_elem(Frame::new(img), 1));
                 tiles.push(RenderedTile {
                     image: Arc::new(render_img),
-                    css_w: self.css_width,
+                    css_w: tile_css_w,
                     css_h: tile_css_h,
+                    phys_w,
+                    phys_h,
                 });
             }
 
@@ -727,25 +841,55 @@ impl BlitzEmailSurface {
         None
     }
 
-    /// Begin native text selection at a point on the rendered email surface.
-    pub fn begin_selection(&mut self, local_x: f32, local_y: f32) {
+    /// Anchor native text selection at a CSS point without repainting tiles.
+    /// Returns `true` if a previously visible selection highlight was cleared.
+    pub fn begin_selection_unpainted(&mut self, local_x: f32, local_y: f32) -> bool {
+        let had_selection = self.doc.has_text_selection();
         self.doc.clear_text_selection();
         self.is_dragging = true;
         if let Some((node_id, offset)) = self.doc.find_text_position(local_x, local_y) {
             self.selection_anchor = Some((node_id, offset));
-            self.doc.set_text_selection(node_id, offset, node_id, offset);
+            self.selection_focus = Some((node_id, offset));
+            self.doc
+                .set_text_selection(node_id, offset, node_id, offset);
         } else {
             self.selection_anchor = None;
+            self.selection_focus = None;
         }
-        self.repaint_tiles();
+        had_selection
     }
 
-    /// Extend active text selection while dragging the mouse.
-    pub fn extend_selection(&mut self, local_x: f32, local_y: f32) -> bool {
+    /// Begin native text selection at a point on the rendered email surface.
+    /// Only repaints tiles when an existing visible selection was cleared.
+    pub fn begin_selection(&mut self, local_x: f32, local_y: f32) -> bool {
+        let changed = self.begin_selection_unpainted(local_x, local_y);
+        if changed {
+            self.repaint_tiles();
+        }
+        changed
+    }
+
+    /// Extend active text selection to a CSS point without repainting tiles yet.
+    /// Returns `true` only when the resolved selection focus actually changed.
+    pub fn extend_selection_unpainted(&mut self, local_x: f32, local_y: f32) -> bool {
         if !self.is_dragging || self.selection_anchor.is_none() {
             return false;
         }
-        if self.doc.extend_text_selection_to_point(local_x, local_y) {
+        let Some((node_id, offset)) = self.doc.find_text_position(local_x, local_y) else {
+            return false;
+        };
+        if self.selection_focus == Some((node_id, offset)) {
+            return false;
+        }
+        self.selection_focus = Some((node_id, offset));
+        self.doc.update_selection_focus(node_id, offset);
+        true
+    }
+
+    /// Extend active text selection while dragging the mouse.
+    /// Only repaints tiles when the text focus position actually changed.
+    pub fn extend_selection(&mut self, local_x: f32, local_y: f32) -> bool {
+        if self.extend_selection_unpainted(local_x, local_y) {
             self.repaint_tiles();
             return true;
         }
@@ -762,6 +906,7 @@ impl BlitzEmailSurface {
         if self.doc.has_text_selection() {
             self.doc.clear_text_selection();
             self.selection_anchor = None;
+            self.selection_focus = None;
             self.repaint_tiles();
         }
     }
@@ -789,7 +934,9 @@ pub fn render_static_preview_tiles(
 /// Strip common email link tracking query parameters (`utm_*`, `fbclid`, `gclid`, `mc_*`, etc.)
 /// while preserving functional query parameters and fragments.
 pub fn strip_tracking_params(url: &str) -> String {
-    let Some((before_frag, frag)) = url.split_once('#').map_or((url, None), |(a, b)| (a, Some(b)))
+    let Some((before_frag, frag)) = url
+        .split_once('#')
+        .map_or((url, None), |(a, b)| (a, Some(b)))
         .into()
     else {
         return url.to_owned();
@@ -832,38 +979,160 @@ pub fn strip_tracking_params(url: &str) -> String {
     out
 }
 
-/// Sanitize untrusted email HTML before handing it to Blitz:
-/// strips `<script>`, `<iframe>`, `<object>`, `<embed>`, `<applet>`, `<base>`,
-/// `<meta http-equiv="refresh">`, and inline `on*=` attributes.
-pub fn sanitize_email_html_for_blitz(raw: &str) -> String {
-    let mut s = raw.to_owned();
-    for tag in ["script", "iframe", "object", "embed", "applet", "noscript"] {
-        s = strip_tag_pair(&s, tag);
-    }
-    // Strip <base ...> and <meta http-equiv="refresh" ...>
-    s = strip_void_tag(&s, "base");
-    // Strip inline JS event handlers (onmouseover=..., onclick=...)
-    let mut cleaned = String::with_capacity(s.len());
-    let mut rest = s.as_str();
-    while let Some(lt) = rest.find('<') {
-        cleaned.push_str(&rest[..lt]);
-        let after = &rest[lt..];
-        let Some(gt) = find_tag_end(after) else {
-            cleaned.push_str(after);
-            rest = "";
+/// Sanitization policy controlling how untrusted email HTML is cleaned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SanitizePolicy {
+    /// In-process Blitz renderer (strips active/script elements, redirects, event handlers,
+    /// and dangerous URLs; network access is controlled by `EmailNetProvider`).
+    Blitz,
+    /// Standalone external browser export (adds CSP-meta protection and strips remote
+    /// image/stylesheet/media loads when `images_allowed` is `false`).
+    ExternalBrowser { images_allowed: bool },
+}
+
+/// Unified single-pass policy-driven HTML sanitizer for untrusted email HTML.
+///
+/// Strips dangerous elements (`<script>`, `<iframe>`, `<object>`, `<embed>`, `<applet>`,
+/// `<noscript>`, `<base>`), `<meta http-equiv="refresh">`, inline `on*` event attributes,
+/// and `javascript:` / `vbscript:` / `data:text/html` URLs. Under
+/// [`SanitizePolicy::ExternalBrowser`] with `images_allowed: false`, also strips remote
+/// stylesheets (`<link>`) and remote image/media URLs while preserving `data:`/`cid:` assets
+/// and `<a href>` navigation links.
+#[must_use]
+pub fn sanitize_email_html(raw: &str, policy: SanitizePolicy) -> String {
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+
+    while i < len {
+        let Some(rel_lt) = raw[i..].find('<') else {
+            out.push_str(&raw[i..]);
             break;
         };
-        let tag_slice = &after[..=gt];
-        let lower = tag_slice.to_ascii_lowercase();
-        if lower.starts_with("<meta") && lower.contains("refresh") {
-            // Drop meta refresh redirects.
-        } else {
-            cleaned.push_str(&strip_event_attrs(tag_slice));
+        let lt = i + rel_lt;
+        out.push_str(&raw[i..lt]);
+        i = lt;
+
+        if raw[i..].starts_with("<!--") {
+            if let Some(end_rel) = raw[i + 4..].find("-->") {
+                let end = i + 4 + end_rel + 3;
+                out.push_str(&raw[i..end]);
+                i = end;
+            } else {
+                out.push_str(&raw[i..]);
+                break;
+            }
+            continue;
         }
-        rest = &after[gt + 1..];
+
+        if i + 1 >= len {
+            out.push('<');
+            break;
+        }
+
+        // Handle closing tags, doctypes, and processing instructions.
+        if matches!(bytes[i + 1], b'/' | b'!' | b'?') {
+            if let Some(gt_rel) = raw[i..].find('>') {
+                let end = i + gt_rel + 1;
+                let drop_stray_close = bytes[i + 1] == b'/' && {
+                    let close_name = extract_tag_name_lower(&raw[i + 2..end - 1]);
+                    is_blocked_paired_tag(&close_name)
+                };
+                if !drop_stray_close {
+                    out.push_str(&raw[i..end]);
+                }
+                i = end;
+            } else {
+                out.push_str(&raw[i..]);
+                break;
+            }
+            continue;
+        }
+
+        if !bytes[i + 1].is_ascii_alphabetic() {
+            out.push('<');
+            i += 1;
+            continue;
+        }
+
+        let Some(gt_rel) = find_tag_end(&raw[i..]) else {
+            out.push_str(&raw[i..]);
+            break;
+        };
+        let tag_end = i + gt_rel;
+        let inner = &raw[i + 1..tag_end];
+        let tag_lower = extract_tag_name_lower(inner);
+
+        if is_blocked_paired_tag(&tag_lower) {
+            let self_closing = inner.trim_end().ends_with('/');
+            if self_closing {
+                i = tag_end + 1;
+            } else if let Some(close_end) = find_closing_tag_end(raw, tag_end + 1, &tag_lower) {
+                i = close_end;
+            } else {
+                i = tag_end + 1;
+            }
+            continue;
+        }
+
+        if tag_lower == "base" {
+            i = tag_end + 1;
+            continue;
+        }
+
+        if tag_lower == "meta" {
+            let inner_lower = inner.to_ascii_lowercase();
+            let drop_meta = inner_lower.contains("refresh")
+                || (matches!(policy, SanitizePolicy::ExternalBrowser { .. })
+                    && inner_lower.contains("content-security-policy"));
+            if drop_meta {
+                i = tag_end + 1;
+                continue;
+            }
+        }
+
+        if tag_lower == "link"
+            && matches!(
+                policy,
+                SanitizePolicy::ExternalBrowser {
+                    images_allowed: false
+                }
+            )
+        {
+            i = tag_end + 1;
+            continue;
+        }
+
+        out.push('<');
+        out.push_str(&clean_opening_tag_inner(inner, &tag_lower, policy));
+        out.push('>');
+        i = tag_end + 1;
     }
-    cleaned.push_str(rest);
-    cleaned
+
+    out
+}
+
+/// Sanitize untrusted email HTML before handing it to Blitz.
+#[must_use]
+pub fn sanitize_email_html_for_blitz(raw: &str) -> String {
+    sanitize_email_html(raw, SanitizePolicy::Blitz)
+}
+
+fn is_blocked_paired_tag(tag_lower: &str) -> bool {
+    matches!(
+        tag_lower,
+        "script" | "iframe" | "object" | "embed" | "applet" | "noscript"
+    )
+}
+
+fn extract_tag_name_lower(inner: &str) -> String {
+    let trimmed = inner.trim_start();
+    let end = trimmed
+        .bytes()
+        .position(|b| b.is_ascii_whitespace() || b == b'/')
+        .unwrap_or(trimmed.len());
+    trimmed[..end].to_ascii_lowercase()
 }
 
 fn find_tag_end(s: &str) -> Option<usize> {
@@ -881,121 +1150,214 @@ fn find_tag_end(s: &str) -> Option<usize> {
     None
 }
 
-fn strip_tag_pair(input: &str, tag: &str) -> String {
-    let open = format!("<{tag}");
-    let close = format!("</{tag}>");
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    loop {
-        let lower = rest.to_ascii_lowercase();
-        let Some(start) = lower.find(&open) else {
-            out.push_str(rest);
-            break;
-        };
-        // Ensure word boundary after `<tag`
-        let next_ch = lower.as_bytes().get(start + open.len()).copied();
-        if !matches!(next_ch, None | Some(b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/')) {
-            out.push_str(&rest[..start + open.len()]);
-            rest = &rest[start + open.len()..];
-            continue;
-        }
-        out.push_str(&rest[..start]);
-        let after_open = &lower[start..];
-        if let Some(end_rel) = after_open.find(&close) {
-            rest = &rest[start + end_rel + close.len()..];
-        } else if let Some(gt) = find_tag_end(&rest[start..]) {
-            rest = &rest[start + gt + 1..];
-        } else {
-            break;
-        }
-    }
-    out
-}
-
-fn strip_void_tag(input: &str, tag: &str) -> String {
-    let open = format!("<{tag}");
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    loop {
-        let lower = rest.to_ascii_lowercase();
-        let Some(start) = lower.find(&open) else {
-            out.push_str(rest);
-            break;
-        };
-        let next_ch = lower.as_bytes().get(start + open.len()).copied();
-        if !matches!(next_ch, None | Some(b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/')) {
-            out.push_str(&rest[..start + open.len()]);
-            rest = &rest[start + open.len()..];
-            continue;
-        }
-        out.push_str(&rest[..start]);
-        if let Some(gt) = find_tag_end(&rest[start..]) {
-            rest = &rest[start + gt + 1..];
-        } else {
-            break;
-        }
-    }
-    out
-}
-
-fn strip_event_attrs(tag: &str) -> String {
-    if !tag.to_ascii_lowercase().contains(" on") {
-        return tag.to_owned();
-    }
-    let bytes = tag.as_bytes();
-    let mut out = String::with_capacity(tag.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if (bytes[i] == b' ' || bytes[i] == b'\t' || bytes[i] == b'\n')
-            && i + 3 < bytes.len()
-            && bytes[i + 1].eq_ignore_ascii_case(&b'o')
-            && bytes[i + 2].eq_ignore_ascii_case(&b'n')
-            && bytes[i + 3].is_ascii_alphabetic()
+fn find_closing_tag_end(input: &str, from: usize, tag_lower: &str) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let tag_bytes = tag_lower.as_bytes();
+    let mut pos = from;
+    while let Some(rel) = input[pos..].find("</") {
+        let open = pos + rel;
+        let name_start = open + 2;
+        let name_end = name_start + tag_bytes.len();
+        if name_end <= bytes.len()
+            && bytes[name_start..name_end].eq_ignore_ascii_case(tag_bytes)
+            && (name_end == bytes.len()
+                || bytes[name_end] == b'>'
+                || bytes[name_end].is_ascii_whitespace())
         {
-            let mut j = i + 3;
-            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'-') {
-                j += 1;
+            if let Some(gt_rel) = input[name_end..].find('>') {
+                return Some(name_end + gt_rel + 1);
             }
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == b'=' {
-                j += 1;
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
-                    let q = bytes[j];
-                    j += 1;
-                    while j < bytes.len() && bytes[j] != q {
-                        j += 1;
-                    }
-                    if j < bytes.len() {
-                        j += 1;
-                    }
-                } else {
-                    while j < bytes.len() && !bytes[j].is_ascii_whitespace() && bytes[j] != b'>' {
-                        j += 1;
-                    }
-                }
-                i = j;
-                continue;
-            }
+            return Some(bytes.len());
         }
-        if let Some(ch) = tag[i..].chars().next() {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
+        pos = name_start;
+    }
+    None
+}
+
+fn is_event_handler_attr(name_lower: &str) -> bool {
+    let bytes = name_lower.as_bytes();
+    bytes.len() > 2
+        && bytes[0] == b'o'
+        && bytes[1] == b'n'
+        && bytes[2].is_ascii_alphabetic()
+        && bytes[2..]
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn is_url_attr(name_lower: &str) -> bool {
+    matches!(
+        name_lower,
+        "href" | "src" | "action" | "formaction" | "xlink:href" | "poster"
+    )
+}
+
+fn is_dangerous_url(value: &str) -> bool {
+    let normalized: String = value
+        .chars()
+        .filter(|&c| !(c.is_ascii() && (c as u32) <= 0x20))
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    normalized.starts_with("javascript:")
+        || normalized.starts_with("vbscript:")
+        || normalized.starts_with("data:text/html")
+}
+
+fn is_remote_url(value: &str) -> bool {
+    let trimmed = value.trim_start_matches(|c: char| c.is_ascii() && (c as u32) <= 0x20);
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("//")
+}
+
+fn should_strip_remote_media_attr(tag_lower: &str, attr_lower: &str, raw_val: &str) -> bool {
+    if attr_lower == "background" {
+        return is_remote_url(raw_val);
+    }
+    let is_media_tag = matches!(
+        tag_lower,
+        "img" | "source" | "video" | "audio" | "track" | "input"
+    );
+    if !is_media_tag {
+        return false;
+    }
+    match attr_lower {
+        "src" | "poster" => is_remote_url(raw_val),
+        "srcset" => raw_val
+            .split(',')
+            .any(|candidate| is_remote_url(candidate.split_whitespace().next().unwrap_or(""))),
+        _ => false,
+    }
+}
+
+fn clean_opening_tag_inner(inner: &str, tag_lower: &str, policy: SanitizePolicy) -> String {
+    let bytes = inner.as_bytes();
+    let len = bytes.len();
+    let mut pos = 0;
+
+    while pos < len && !bytes[pos].is_ascii_whitespace() && bytes[pos] != b'/' {
+        pos += 1;
+    }
+    let mut out = String::with_capacity(inner.len());
+    out.push_str(&inner[..pos]);
+    let block_remote_media = matches!(
+        policy,
+        SanitizePolicy::ExternalBrowser {
+            images_allowed: false
+        }
+    );
+
+    while pos < len {
+        let ws_start = pos;
+        while pos < len && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= len {
             break;
         }
+        if bytes[pos] == b'/' {
+            out.push_str(&inner[ws_start..]);
+            break;
+        }
+
+        let name_start = pos;
+        while pos < len
+            && !bytes[pos].is_ascii_whitespace()
+            && bytes[pos] != b'='
+            && bytes[pos] != b'/'
+        {
+            pos += 1;
+        }
+        let attr_name = &inner[name_start..pos];
+        let attr_lower = attr_name.to_ascii_lowercase();
+
+        let after_name = pos;
+        while pos < len && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+
+        let (has_val, raw_val, quote_char) = if pos < len && bytes[pos] == b'=' {
+            pos += 1;
+            while pos < len && bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if pos < len && (bytes[pos] == b'"' || bytes[pos] == b'\'') {
+                let q = bytes[pos];
+                pos += 1;
+                let v_start = pos;
+                while pos < len && bytes[pos] != q {
+                    pos += 1;
+                }
+                let val = &inner[v_start..pos];
+                if pos < len {
+                    pos += 1;
+                }
+                (true, val, Some(q as char))
+            } else {
+                let v_start = pos;
+                while pos < len && !bytes[pos].is_ascii_whitespace() {
+                    pos += 1;
+                }
+                (true, &inner[v_start..pos], None)
+            }
+        } else {
+            pos = after_name;
+            (false, "", None)
+        };
+
+        if is_event_handler_attr(&attr_lower) {
+            continue;
+        }
+        if block_remote_media
+            && has_val
+            && should_strip_remote_media_attr(tag_lower, &attr_lower, raw_val)
+        {
+            continue;
+        }
+
+        out.push(' ');
+        out.push_str(attr_name);
+        if has_val {
+            out.push('=');
+            if is_url_attr(&attr_lower) && is_dangerous_url(raw_val) {
+                out.push_str("\"#\"");
+            } else if let Some(q) = quote_char {
+                out.push(q);
+                out.push_str(raw_val);
+                out.push(q);
+            } else {
+                out.push_str(raw_val);
+            }
+        }
     }
+
     out
 }
 
 // ── Reversible Auto-Dark-Mode CSS Generator ─────────────────────────────────
 
+/// RGB channel spread (`max - min`, 0..=255) measuring color saturation/chroma.
+#[inline]
+fn rgb8_chroma(c: [u8; 3]) -> u8 {
+    c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2])
+}
+
+/// Map a near-neutral light surface (`lum > 0.72`, `chroma < 32`) onto the theme's dark
+/// surface ramp: pure white maps cleanly to `theme.canvas`, while subtle light-gray cards
+/// and headers step toward `theme.surface_elevated` to preserve visual hierarchy.
+fn remap_neutral_light_surface(lum: f32, theme: BlitzThemeColors) -> [u8; 3] {
+    let t = ((0.98 - lum) / 0.26).clamp(0.0, 1.0);
+    let a = theme.canvas;
+    let b = theme.surface_elevated;
+    [
+        (a[0] as f32 + (b[0] as f32 - a[0] as f32) * t).round() as u8,
+        (a[1] as f32 + (b[1] as f32 - a[1] as f32) * t).round() as u8,
+        (a[2] as f32 + (b[2] as f32 - a[2] as f32) * t).round() as u8,
+    ]
+}
+
 /// Walk the resolved DOM tree, track each element's actual ancestral backdrop, and emit
-/// per-element `!important` dark-mode overrides while preserving images & dark CTA buttons.
+/// per-element `!important` dark-mode overrides while preserving images, brand banners,
+/// and CTA button colors/text.
 fn build_auto_dark_css(doc: &HtmlDocument, theme: BlitzThemeColors) -> String {
     let mut css = String::new();
     let canvas = theme.canvas;
@@ -1010,7 +1372,7 @@ fn build_auto_dark_css(doc: &HtmlDocument, theme: BlitzThemeColors) -> String {
 
         if let Some(el) = node.element_data() {
             let tag = el.name.local.as_ref();
-            // Never alter raster images, SVGs, or embedded media.
+            // Never alter raster images, SVGs, or embedded media (keeps dark-ink logos crisp).
             if matches!(tag, "img" | "svg" | "picture" | "video" | "canvas") {
                 continue;
             }
@@ -1019,7 +1381,9 @@ fn build_auto_dark_css(doc: &HtmlDocument, theme: BlitzThemeColors) -> String {
                 let mut decls = String::new();
                 let current_color = style.get_inherited_text().color;
 
-                // 1. Background adaptation: adapt light opaque/semi-opaque surfaces, keep dark/brand CTAs!
+                // 1. Background adaptation: ONLY remap near-neutral light surfaces
+                //    (high luminance > 0.72 AND low chroma < 32) to dark canvas/elevated.
+                //    Preserve all colored/brand banners, CTA buttons, and tinted callouts.
                 let resolved_bg = style
                     .get_background_color()
                     .resolve_to_absolute(&current_color)
@@ -1027,52 +1391,67 @@ fn build_auto_dark_css(doc: &HtmlDocument, theme: BlitzThemeColors) -> String {
                 let bg_rgba = resolved_bg.to_rgba8();
                 let bg_alpha = bg_rgba.a as f32 / 255.0;
                 if bg_alpha > 0.15 {
-                    let composite_rgb = blend_rgb8(
-                        [bg_rgba.r, bg_rgba.g, bg_rgba.b],
-                        bg_alpha,
-                        inherited_bg,
-                    );
+                    let composite_rgb =
+                        blend_rgb8([bg_rgba.r, bg_rgba.g, bg_rgba.b], bg_alpha, inherited_bg);
                     let lum = rgb8_luminance(composite_rgb);
-                    if lum > 0.42 {
-                        let adapted = adapt_light_surface_to_dark(composite_rgb, theme);
+                    let chroma = rgb8_chroma(composite_rgb);
+                    if lum > 0.72 && chroma < 32 {
+                        let adapted = remap_neutral_light_surface(lum, theme);
                         effective_bg = adapted;
                         decls.push_str(&format!(
                             "background-color: {} !important;",
                             rgb8_to_hex(adapted)
                         ));
                     } else {
-                        // Already a dark or rich saturated button/banner: keep exact color!
+                        // Dark surface, saturated brand banner, or CTA button: keep exact color.
                         effective_bg = composite_rgb;
                     }
                 }
 
-                // 2. Text color adaptation: guarantee >= 4.5:1 WCAG AA contrast against effective_bg.
+                // 2. Text contrast adaptation against the element's actual final background.
+                //    - On dark surfaces (`eff_bg_lum < 0.35`): brighten dark text (`fg_lum < 0.45`)
+                //      that lacks contrast; NEVER touch already-light text.
+                //    - On colored CTA buttons (e.g. `#ffffff` on Cloudflare orange `#f48120`):
+                //      NEVER darken light text or overwrite it with link blue.
+                //    - Only darken inherited light text on very bright preserved boxes
+                //      (`eff_bg_lum > 0.65`) where contrast would otherwise be unreadable.
                 let fg_rgba = current_color.as_color_color().to_rgba8();
                 let fg_rgb = [fg_rgba.r, fg_rgba.g, fg_rgba.b];
+                let eff_bg_lum = rgb8_luminance(effective_bg);
+                let fg_lum = rgb8_luminance(fg_rgb);
                 let cr = rgb8_contrast(fg_rgb, effective_bg);
-                if cr < 4.5 {
-                    let is_link = tag == "a";
-                    let bg_is_dark = rgb8_luminance(effective_bg) < 0.35;
-                    let target = if is_link && bg_is_dark {
-                        theme.link
-                    } else if bg_is_dark {
-                        adapt_accent_ink_for_dark(fg_rgb, theme)
-                    } else {
-                        [24, 26, 31]
-                    };
-                    decls.push_str(&format!("color: {} !important;", rgb8_to_hex(target)));
+
+                if eff_bg_lum < 0.35 {
+                    if fg_lum < 0.45 && cr < 4.5 {
+                        let is_plain_link = tag == "a" && rgb8_chroma(effective_bg) < 32;
+                        let target = if is_plain_link {
+                            theme.link
+                        } else {
+                            let adapted = adapt_accent_ink_for_dark(fg_rgb, theme);
+                            if rgb8_contrast(adapted, effective_bg) >= 4.5 {
+                                adapted
+                            } else {
+                                theme.fg
+                            }
+                        };
+                        decls.push_str(&format!("color: {} !important;", rgb8_to_hex(target)));
+                    }
+                } else if eff_bg_lum > 0.65 && fg_lum > 0.65 && cr < 2.5 {
+                    decls.push_str(&format!("color: {} !important;", rgb8_to_hex([24, 26, 31])));
                 }
 
-                // 3. Soften harsh light borders on dark surfaces.
-                if rgb8_luminance(effective_bg) < 0.35 {
+                // 3. Soften harsh near-neutral light borders on dark surfaces.
+                if eff_bg_lum < 0.35 {
                     let border_col = style
                         .get_border()
                         .border_top_color
                         .resolve_to_absolute(&current_color)
                         .as_color_color()
                         .to_rgba8();
+                    let border_rgb = [border_col.r, border_col.g, border_col.b];
                     if border_col.a > 30
-                        && rgb8_luminance([border_col.r, border_col.g, border_col.b]) > 0.55
+                        && rgb8_luminance(border_rgb) > 0.55
+                        && rgb8_chroma(border_rgb) < 32
                     {
                         decls.push_str(&format!(
                             "border-color: {} !important;",
@@ -1144,7 +1523,10 @@ mod tests {
         };
 
         let mut surface = BlitzEmailSurface::load(html, 680.0, 1.0, 1.0, false, true, theme, None);
-        assert!(!surface.tiles.is_empty(), "Blitz must emit at least one rendered tile");
+        assert!(
+            !surface.tiles.is_empty(),
+            "Blitz must emit at least one rendered tile"
+        );
         assert!(surface.css_height >= 48.0);
 
         // Toggle back to Original Light cleanly (lossless reversible presentation layer)
@@ -1175,11 +1557,263 @@ mod tests {
         };
 
         let snap = render_blitz_snapshot(html, 680.0, 1.0, 1.0, false, true, theme, None);
-        assert!(!snap.tiles.is_empty(), "snapshot should render tiles without panicking on text/comment nodes");
         assert!(
-            snap.links.iter().any(|l| l.href.starts_with("https://example.com/pay")),
+            !snap.tiles.is_empty(),
+            "snapshot should render tiles without panicking on text/comment nodes"
+        );
+        assert!(
+            snap.links
+                .iter()
+                .any(|l| l.href.starts_with("https://example.com/pay")),
             "expected extracted link hitbox, got {:?}",
             snap.links
+        );
+    }
+
+    fn make_synthetic_snapshot(
+        key: u64,
+        phys_w: u32,
+        phys_h: u32,
+        link_count: usize,
+    ) -> BlitzSnapshot {
+        let img = RgbaImage::new(1, 1);
+        let render_img = Arc::new(RenderImage::new(SmallVec::from_elem(Frame::new(img), 1)));
+        let tiles = vec![RenderedTile {
+            image: render_img,
+            css_w: phys_w as f32,
+            css_h: phys_h as f32,
+            phys_w,
+            phys_h,
+        }];
+        let links = (0..link_count)
+            .map(|i| LinkHitBox {
+                x: 0.0,
+                y: i as f32 * 10.0,
+                w: 80.0,
+                h: 12.0,
+                href: format!("https://example.com/{i}"),
+            })
+            .collect();
+        BlitzSnapshot {
+            key,
+            tiles,
+            css_height: phys_h as f32,
+            content_overflows_x: false,
+            links,
+        }
+    }
+
+    #[test]
+    fn snapshot_estimated_bytes_and_lru_byte_budget_eviction() {
+        // 1024 * 1024 * 4 = 4 MiB exact BGRA pixel footprint
+        let s1 = make_synthetic_snapshot(1, 1024, 1024, 0);
+        assert_eq!(s1.estimated_bytes(), 4 * 1024 * 1024);
+
+        let s_with_link = make_synthetic_snapshot(9, 100, 50, 1);
+        assert!(s_with_link.estimated_bytes() > 100 * 50 * 4);
+
+        // Enforce 10 MiB cap with 64 entry cap -> holds at most two 4 MiB snapshots (8 MiB <= 10 MiB).
+        let mut lru = SnapshotLru::with_limits(64, 10 * 1024 * 1024);
+        let s2 = make_synthetic_snapshot(2, 1024, 1024, 0);
+        let s3 = make_synthetic_snapshot(3, 1024, 1024, 0);
+
+        lru.put(1, s1);
+        lru.put(2, s2);
+        assert_eq!(lru.map.len(), 2);
+        assert_eq!(lru.total_bytes, 8 * 1024 * 1024);
+
+        // Touch key 1 so key 2 becomes LRU.
+        assert!(lru.get(1).is_some());
+
+        // Inserting s3 (4 MiB) would reach 12 MiB > 10 MiB, so LRU key 2 must be evicted.
+        lru.put(3, s3);
+        assert!(lru.map.contains_key(&1), "MRU key 1 should stay cached");
+        assert!(
+            !lru.map.contains_key(&2),
+            "LRU key 2 must be evicted by byte budget"
+        );
+        assert!(lru.map.contains_key(&3), "incoming key 3 should be cached");
+        assert_eq!(lru.total_bytes, 8 * 1024 * 1024);
+
+        // Inserting a single oversized 16 MiB snapshot must evict all older entries
+        // yet retain that 1 active snapshot.
+        let huge = make_synthetic_snapshot(4, 2048, 2048, 0);
+        assert_eq!(huge.estimated_bytes(), 16 * 1024 * 1024);
+        lru.put(4, huge);
+        assert_eq!(lru.map.len(), 1);
+        assert!(lru.map.contains_key(&4));
+        assert_eq!(lru.total_bytes, 16 * 1024 * 1024);
+
+        // Invalidating key 4 returns total_bytes cleanly to 0.
+        lru.invalidate(4);
+        assert!(lru.map.is_empty());
+        assert_eq!(lru.total_bytes, 0);
+
+        // Default production budget matches 64 entries / 96 MiB.
+        let default_lru = SnapshotLru::new();
+        assert_eq!(default_lru.max_entries, 64);
+        assert_eq!(default_lru.max_bytes, 96 * 1024 * 1024);
+    }
+
+    #[test]
+    fn sanitize_external_browser_blocks_remote_media_and_stylesheets_when_images_disallowed() {
+        let raw = concat!(
+            "<meta http-equiv=\"refresh\" content=\"0;url=https://evil.example\">",
+            "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src *\">",
+            "<link rel=\"stylesheet\" href=\"https://cdn.example/track.css\">",
+            "<img src=\"https://tracker.example/pixel.gif\" srcset=\"https://tracker.example/2x.gif 2x\" alt=\"px\">",
+            "<img src=\"data:image/png;base64,AAAA\" alt=\"inline\">",
+            "<img src=\"cid:logo@example\" alt=\"cid\">",
+            "<table background=\"https://tracker.example/bg.png\"><tr><td>Hi</td></tr></table>",
+            "<a href=\"https://example.com/ok\">Link</a>",
+        );
+
+        let blocked = sanitize_email_html(
+            raw,
+            SanitizePolicy::ExternalBrowser {
+                images_allowed: false,
+            },
+        );
+        assert!(
+            !blocked.contains("refresh"),
+            "meta refresh leaked: {blocked}"
+        );
+        assert!(
+            !blocked.contains("Content-Security-Policy"),
+            "author CSP meta leaked: {blocked}"
+        );
+        assert!(
+            !blocked.contains("track.css"),
+            "remote stylesheet leaked: {blocked}"
+        );
+        assert!(
+            !blocked.contains("tracker.example"),
+            "remote media leaked: {blocked}"
+        );
+        assert!(
+            blocked.contains("data:image/png;base64,AAAA"),
+            "inline data img dropped: {blocked}"
+        );
+        assert!(
+            blocked.contains("cid:logo@example"),
+            "cid img dropped: {blocked}"
+        );
+        assert!(
+            blocked.contains("href=\"https://example.com/ok\""),
+            "navigation link dropped: {blocked}"
+        );
+
+        let allowed = sanitize_email_html(
+            raw,
+            SanitizePolicy::ExternalBrowser {
+                images_allowed: true,
+            },
+        );
+        assert!(
+            allowed.contains("https://tracker.example/pixel.gif"),
+            "allowed remote img dropped"
+        );
+        assert!(
+            !allowed.contains("refresh"),
+            "meta refresh leaked when images allowed"
+        );
+    }
+
+    #[test]
+    fn selection_coalescing_avoids_redundant_repaints() {
+        let html = "<html><body><p>Hello Blitz selection world</p></body></html>";
+        let theme = BlitzThemeColors {
+            dark_ui: false,
+            canvas: [255, 255, 255],
+            surface_elevated: [245, 245, 245],
+            fg: [20, 20, 20],
+            fg_muted: [100, 100, 100],
+            link: [20, 115, 230],
+            border: [220, 220, 220],
+        };
+        let mut surface = BlitzEmailSurface::load(html, 640.0, 1.0, 1.0, false, false, theme, None);
+        // No prior selection -> begin_selection must not trigger a redundant repaint.
+        assert!(!surface.begin_selection(24.0, 24.0));
+        // Repeating extend at the exact same point -> focus unchanged, no repaint.
+        assert!(!surface.extend_selection(24.0, 24.0));
+    }
+
+    #[test]
+    fn auto_dark_remaps_white_page_and_preserves_orange_cta_button() {
+        let html = r#"
+        <html><body style="background:#ffffff;color:#111111;">
+          <p id="body-text">Welcome to Cloudflare</p>
+          <a id="cta-btn" href="https://dash.cloudflare.com"
+             style="display:inline-block;background:#f48120;color:#ffffff;padding:10px 18px;">
+             Verify Email
+          </a>
+        </body></html>"#;
+
+        let theme = BlitzThemeColors {
+            dark_ui: true,
+            canvas: [22, 24, 30],
+            surface_elevated: [34, 37, 46],
+            fg: [232, 235, 242],
+            fg_muted: [160, 166, 180],
+            link: [96, 165, 250],
+            border: [58, 62, 74],
+        };
+
+        let surface = BlitzEmailSurface::load(html, 680.0, 1.0, 1.0, false, true, theme, None);
+
+        // Locate <body>, <p>, and <a> CTA button in the resolved DOM.
+        let mut body_bg = None;
+        let mut body_fg = None;
+        let mut cta_bg = None;
+        let mut cta_fg = None;
+        let mut stack = vec![surface.doc.root_node().id];
+        while let Some(id) = stack.pop() {
+            let Some(node) = surface.doc.get_node(id) else {
+                continue;
+            };
+            stack.extend(node.children.iter().copied());
+            let Some(el) = node.element_data() else {
+                continue;
+            };
+            let Some(style) = node.primary_styles() else {
+                continue;
+            };
+            let color = style.get_inherited_text().color;
+            let fg = color.as_color_color().to_rgba8();
+            let bg = style
+                .get_background_color()
+                .resolve_to_absolute(&color)
+                .as_color_color()
+                .to_rgba8();
+            if el.name.local == local_name!("body") {
+                body_bg = Some([bg.r, bg.g, bg.b]);
+            } else if el.name.local == local_name!("p") {
+                body_fg = Some([fg.r, fg.g, fg.b]);
+            } else if el.name.local == local_name!("a") {
+                cta_bg = Some([bg.r, bg.g, bg.b]);
+                cta_fg = Some([fg.r, fg.g, fg.b]);
+            }
+        }
+
+        assert_eq!(
+            body_bg,
+            Some(theme.canvas),
+            "white page must remap to dark canvas"
+        );
+        assert_eq!(
+            body_fg,
+            Some(theme.fg),
+            "black body text must remap to light fg"
+        );
+        assert_eq!(
+            cta_bg,
+            Some([0xf4, 0x81, 0x20]),
+            "Cloudflare orange CTA button background must stay untouched"
+        );
+        assert_eq!(
+            cta_fg,
+            Some([0xff, 0xff, 0xff]),
+            "white CTA button text must stay untouched"
         );
     }
 }
