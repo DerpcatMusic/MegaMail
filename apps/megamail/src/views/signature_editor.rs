@@ -4,6 +4,8 @@
 
 use std::rc::Rc;
 
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::clipboard::Clipboard;
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -340,14 +342,8 @@ impl SignatureForm {
                     )),
             );
 
-        let preview_card = render_live_signature_surface(
-            &live_sig,
-            tokens,
-            preview_width,
-            scale,
-            dark,
-            240.0,
-        );
+        let preview_card =
+            render_live_signature_surface(&live_sig, tokens, preview_width, scale, dark, 240.0);
 
         let mut col = div()
             .w_full()
@@ -380,9 +376,25 @@ impl SignatureForm {
                     .gap(px(SP_4))
                     .child(
                         div()
-                            .text_size(px(tokens.text(TYPE_DETAIL)))
-                            .text_color(tokens.text_muted)
-                            .child("Generated HTML/CSS (switch style to Custom HTML to hand-edit):"),
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(tokens.text(TYPE_DETAIL)))
+                                    .text_color(tokens.text_muted)
+                                    .child(
+                                        "Generated HTML/CSS (switch style to Custom HTML to hand-edit):",
+                                    ),
+                            )
+                            .child(
+                                Clipboard::new("sig-copy-generated-html")
+                                    .xsmall()
+                                    .value(generated.clone())
+                                    .tooltip("Copy generated HTML"),
+                            ),
                     )
                     .child(
                         div()

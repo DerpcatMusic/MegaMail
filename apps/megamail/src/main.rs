@@ -194,24 +194,24 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .with_http_client(Arc::new(UreqHttpClient::new()))
         .run(move |cx| {
-        gpui_kit::init(cx);
-        let initial_prefs = crate::store::preferences::load();
-        crate::views::bind_shortcuts(cx, &initial_prefs);
+            gpui_kit::init(cx);
+            let initial_prefs = crate::store::preferences::load();
+            crate::views::bind_shortcuts(cx, &initial_prefs);
 
-        let window_options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(
-                None,
-                size(px(1280.0), px(820.0)),
-                cx,
-            )),
-            ..Default::default()
-        };
+            let window_options = WindowOptions {
+                window_bounds: Some(WindowBounds::centered(
+                    None,
+                    size(px(1280.0), px(820.0)),
+                    cx,
+                )),
+                ..Default::default()
+            };
 
-        // `gpui_kit::open_window` wraps the returned view inside `gpui_kit::component::Root`.
-        gpui_kit::open_window(window_options, cx, move |window, cx| {
-            let store = cx.new(|_| MailStore::new(demo));
-            cx.new(|cx| WorkspaceView::new(store, window, cx))
-        })
-        .detach_and_log_err(cx);
-    });
+            // `gpui_kit::open_window` wraps the returned view inside `gpui_kit::component::Root`.
+            gpui_kit::open_window(window_options, cx, move |window, cx| {
+                let store = cx.new(|_| MailStore::new(demo));
+                cx.new(|cx| WorkspaceView::new(store, window, cx))
+            })
+            .detach_and_log_err(cx);
+        });
 }

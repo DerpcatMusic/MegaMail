@@ -5,8 +5,12 @@ use std::rc::Rc;
 
 use gpui_kit::component::avatar::Avatar;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::empty::{
+    Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle,
+};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{IconName, Sizable as _, Size};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -102,18 +106,16 @@ pub fn row_peer(tokens: &S2Tokens) -> Div {
         .gap(px(tokens.gap_peer()))
 }
 
-/// Compact normalized semantic pill badge (`Follow up`, `Unverified`, counts, etc.).
+/// Compact normalized semantic pill badge backed by GPUI Kit [`Tag`].
 pub fn pill_tag(tokens: &S2Tokens, bg: Hsla, fg: Hsla, label: impl Into<SharedString>) -> Div {
-    div()
-        .flex_shrink_0()
-        .px(px(5.0))
-        .py(px(1.0))
-        .rounded(px(RADIUS_PILL))
-        .bg(bg)
-        .text_size(px(tokens.text(TYPE_DETAIL)))
-        .font_weight(WEIGHT_MEDIUM)
-        .text_color(fg)
-        .child(label.into())
+    div().flex_shrink_0().child(
+        Tag::custom(bg, fg, bg)
+            .xsmall()
+            .rounded(px(RADIUS_PILL))
+            .text_size(px(tokens.text(TYPE_DETAIL)))
+            .font_weight(WEIGHT_MEDIUM)
+            .child(label.into()),
+    )
 }
 
 /// Spectrum 2 action button enforcing neutral-by-default attention hierarchy.
@@ -366,7 +368,7 @@ pub fn date_group_header(tokens: &S2Tokens, label: &str, count: usize) -> Div {
         })
 }
 
-/// Semantic sender-trust pill badge using Spectrum 2 status tokens.
+/// Semantic sender-trust pill badge backed by GPUI Kit [`Tag`].
 pub fn trust_badge(tokens: &S2Tokens, trust: TrustLevel) -> Div {
     let (bg, fg, text, ic) = match trust {
         TrustLevel::Verified => (
@@ -395,21 +397,16 @@ pub fn trust_badge(tokens: &S2Tokens, trust: TrustLevel) -> Div {
         ),
     };
 
-    div()
-        .h(px(20.0))
-        .px(px(SP_6))
-        .rounded(px(RADIUS_PILL))
-        .bg(bg)
-        .text_color(fg)
-        .text_size(px(TYPE_DETAIL))
-        .font_weight(WEIGHT_MEDIUM)
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(SP_4))
-        .flex_shrink_0()
-        .child(render_icon(ic, 12.0, fg))
-        .child(text)
+    div().flex_shrink_0().child(
+        Tag::custom(bg, fg, bg)
+            .xsmall()
+            .rounded(px(RADIUS_PILL))
+            .gap(px(SP_4))
+            .text_size(px(tokens.text(TYPE_DETAIL)))
+            .font_weight(WEIGHT_MEDIUM)
+            .child(render_icon(ic, 12.0, fg))
+            .child(text),
+    )
 }
 
 /// Unread signal dot: rendered ONLY when unread (caller conditionally mounts it so read
@@ -451,41 +448,39 @@ pub fn section_header(tokens: &S2Tokens, title: &str) -> Div {
         .child(title.to_uppercase())
 }
 
-/// Centered empty-state placeholder for empty mailboxes or search results.
+/// Centered empty-state placeholder backed by GPUI Kit [`Empty`].
 pub fn empty_state(tokens: &S2Tokens, icon: IconName, title: &str, subtitle: &str) -> Div {
     div()
         .w_full()
         .h_full()
-        .p(px(SP_24))
         .flex()
-        .flex_col()
         .items_center()
         .justify_center()
-        .gap(px(SP_8))
         .child(
-            div()
-                .w(px(40.0))
-                .h(px(40.0))
-                .rounded(px(RADIUS_CONTAINER))
-                .bg(tokens.gray_100)
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(render_icon(icon, 20.0, tokens.text_muted)),
-        )
-        .child(
-            div()
-                .text_size(px(TYPE_TITLE_M))
-                .font_weight(WEIGHT_BOLD)
-                .text_color(tokens.text_primary)
-                .child(title.to_owned()),
-        )
-        .child(
-            div()
-                .text_size(px(TYPE_BODY_S))
-                .font_weight(WEIGHT_REGULAR)
-                .text_color(tokens.text_muted)
-                .child(subtitle.to_owned()),
+            Empty::new().p(px(SP_24)).header(
+                EmptyHeader::new()
+                    .media(
+                        EmptyMedia::new()
+                            .with_variant(EmptyMediaVariant::Icon)
+                            .bg(tokens.gray_100)
+                            .rounded(px(RADIUS_CONTAINER))
+                            .child(render_icon(icon, 20.0, tokens.text_muted)),
+                    )
+                    .title(
+                        EmptyTitle::new()
+                            .text_size(px(TYPE_TITLE_M))
+                            .font_weight(WEIGHT_BOLD)
+                            .text_color(tokens.text_primary)
+                            .child(title.to_owned()),
+                    )
+                    .description(
+                        EmptyDescription::new()
+                            .text_size(px(TYPE_BODY_S))
+                            .font_weight(WEIGHT_REGULAR)
+                            .text_color(tokens.text_muted)
+                            .child(subtitle.to_owned()),
+                    ),
+            ),
         )
 }
 
@@ -652,8 +647,12 @@ pub fn dialog_shell(
         .flex()
         .flex_col()
         .occlude()
-        .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_mouse_down(gpui_kit::MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation()
+        })
+        .on_mouse_down(gpui_kit::MouseButton::Right, |_, _, cx| {
+            cx.stop_propagation()
+        })
         .on_mouse_move(|_, _, cx| cx.stop_propagation())
         .on_click(|_, _, cx| cx.stop_propagation())
         .child(div().w_full().flex_shrink_0().child(header))
@@ -677,7 +676,9 @@ pub fn dialog_shell(
         .bg(tokens.active_bg)
         .occlude()
         .track_focus(focus_handle)
-        .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation()
+        })
         .on_mouse_move(|_, _, cx| cx.stop_propagation())
         .on_key_down(on_key_down)
         .on_click(on_backdrop_click)

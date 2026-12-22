@@ -312,11 +312,7 @@ impl S2Tokens {
 
     /// Build a custom Spectrum 2 token palette from user-chosen hex colors with automatic
     /// luminance-derived surface ladder, accessible accent text, and subtle hover/active overlays.
-    pub fn from_custom(
-        custom: &CustomThemeColors,
-        density: Density,
-        ui_scale: UiScale,
-    ) -> Self {
+    pub fn from_custom(custom: &CustomThemeColors, density: Density, ui_scale: UiScale) -> Self {
         let canvas = parse_css_color(&custom.bg_canvas).unwrap_or_else(|| hex(0x14161F));
         let surface = parse_css_color(&custom.bg_surface).unwrap_or_else(|| hex(0x1C1F2B));
         let accent = parse_css_color(&custom.accent).unwrap_or_else(|| hex(0x7C6FFF));

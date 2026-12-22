@@ -323,12 +323,10 @@ mod mailto_tests {
             "שלום"
         );
         assert_eq!(parse_mailto("mailto:").unwrap(), MailtoIntent::default());
-        assert!(
-            parse_mailto("mailto:?bcc=hidden@example.test")
-                .unwrap()
-                .to
-                .is_empty()
-        );
+        assert!(parse_mailto("mailto:?bcc=hidden@example.test")
+            .unwrap()
+            .to
+            .is_empty());
     }
 
     #[test]
@@ -478,13 +476,11 @@ mod mailto_tests {
             parse_mailto(&format!("mailto:{}", "a".repeat(MAILTO_URI_LIMIT))),
             Err(MailtoError::TooLarge)
         );
-        assert!(
-            parse_mailto(&format!(
-                "mailto:?subject={}",
-                "a".repeat(MAILTO_SUBJECT_LIMIT)
-            ))
-            .is_ok()
-        );
+        assert!(parse_mailto(&format!(
+            "mailto:?subject={}",
+            "a".repeat(MAILTO_SUBJECT_LIMIT)
+        ))
+        .is_ok());
         assert_eq!(
             parse_mailto(&format!(
                 "mailto:?subject={}",

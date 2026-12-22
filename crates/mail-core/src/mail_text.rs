@@ -77,7 +77,9 @@ pub fn reader_html(html: &str) -> String {
 
 /// Renders a sanitized fragment without its final blockquote, if one is present.
 pub fn reader_html_without_quote(safe_html: &str) -> Option<String> {
-    render_reader_html(safe_html, Hide::TrailingBlockquotes).ok().flatten()
+    render_reader_html(safe_html, Hide::TrailingBlockquotes)
+        .ok()
+        .flatten()
 }
 
 /// Sanitized fragment without the quoted reply history, detected on the
@@ -426,7 +428,8 @@ fn bounded_text(node: &Handle, limit: usize) -> Option<String> {
             NodeData::Element { name, .. }
                 if matches!(name.local.as_ref(), "style" | "script" | "head" | "title") => {}
             _ => {
-                if matches!(&next.data, NodeData::Element { name, .. } if matches!(name.local.as_ref(), "br" | "p" | "div")) {
+                if matches!(&next.data, NodeData::Element { name, .. } if matches!(name.local.as_ref(), "br" | "p" | "div"))
+                {
                     out.push('\n');
                 }
                 for child in next.children.borrow().iter().rev() {
@@ -462,7 +465,10 @@ fn leading_text(node: &Handle, limit: usize) -> String {
 
 /// A localized reply attribution ("On … wrote:") or separator line.
 pub fn is_attribution_line(line: &str) -> bool {
-    let line = line.trim().trim_matches(['\u{200e}', '\u{200f}', '\u{a0}']).trim();
+    let line = line
+        .trim()
+        .trim_matches(['\u{200e}', '\u{200f}', '\u{a0}'])
+        .trim();
     if line.is_empty() || line.len() > 400 {
         return false;
     }
@@ -494,13 +500,18 @@ pub fn is_attribution_line(line: &str) -> bool {
 fn has_class(attrs: &[html5ever::Attribute], wanted: &[&str]) -> bool {
     attrs.iter().any(|a| {
         a.name.local.as_ref() == "class"
-            && a.value.split_whitespace().any(|c| wanted.iter().any(|w| c.eq_ignore_ascii_case(w)))
+            && a.value
+                .split_whitespace()
+                .any(|c| wanted.iter().any(|w| c.eq_ignore_ascii_case(w)))
     })
 }
 
 fn attr_is(attrs: &[html5ever::Attribute], name: &str, wanted: &[&str]) -> bool {
     attrs.iter().any(|a| {
-        a.name.local.as_ref() == name && wanted.iter().any(|w| a.value.trim().eq_ignore_ascii_case(w))
+        a.name.local.as_ref() == name
+            && wanted
+                .iter()
+                .any(|w| a.value.trim().eq_ignore_ascii_case(w))
     })
 }
 
@@ -555,8 +566,11 @@ fn history_nodes(root: &Handle) -> HashSet<usize> {
                 ) || (tag == "blockquote" && attr_is(&attrs, "type", &["cite"]))
                     || (matches!(tag, "div" | "p" | "span" | "font" | "td")
                         && bounded_text(&node, 400).is_some_and(|text| {
-                            let lines: Vec<&str> =
-                                text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+                            let lines: Vec<&str> = text
+                                .lines()
+                                .map(str::trim)
+                                .filter(|l| !l.is_empty())
+                                .collect();
                             match lines.as_slice() {
                                 [only] => is_attribution_line(only),
                                 [first, rest @ ..] => {
@@ -566,13 +580,29 @@ fn history_nodes(root: &Handle) -> HashSet<usize> {
                                         .iter()
                                         .any(|p| low(first).starts_with(p));
                                     from && rest.iter().any(|l| {
-                                        ["sent:", "date:", "gesendet:", "envoyé:", "enviado:", "נשלח:", "datum:"]
-                                            .iter()
-                                            .any(|p| low(l).starts_with(p))
+                                        [
+                                            "sent:",
+                                            "date:",
+                                            "gesendet:",
+                                            "envoyé:",
+                                            "enviado:",
+                                            "נשלח:",
+                                            "datum:",
+                                        ]
+                                        .iter()
+                                        .any(|p| low(l).starts_with(p))
                                     }) && rest.iter().any(|l| {
-                                        ["subject:", "betreff:", "objet:", "asunto:", "נושא:", "oggetto:", "onderwerp:"]
-                                            .iter()
-                                            .any(|p| low(l).starts_with(p))
+                                        [
+                                            "subject:",
+                                            "betreff:",
+                                            "objet:",
+                                            "asunto:",
+                                            "נושא:",
+                                            "oggetto:",
+                                            "onderwerp:",
+                                        ]
+                                        .iter()
+                                        .any(|p| low(l).starts_with(p))
                                     })
                                 }
                                 _ => false,
@@ -610,7 +640,10 @@ fn history_nodes(root: &Handle) -> HashSet<usize> {
             break;
         };
         let children = parent.children.borrow();
-        if let Some(index) = children.iter().position(|child| Rc::ptr_eq(child, &current)) {
+        if let Some(index) = children
+            .iter()
+            .position(|child| Rc::ptr_eq(child, &current))
+        {
             for sibling in &children[index + 1..] {
                 hidden.insert(Rc::as_ptr(sibling) as usize);
             }
@@ -914,24 +947,40 @@ mod tests {
     fn history_markers_from_major_clients_fold_from_marker_to_end() {
         let gmail = r#"<div dir="ltr">Sounds good, ship it.</div><br><div class="gmail_quote"><div dir="ltr" class="gmail_attr">On Mon, Nov 16, 2026 at 9:00 AM Ada &lt;ada@x.test&gt; wrote:<br></div><blockquote class="gmail_quote">Can we ship?</blockquote></div>"#;
         let out = reader_html_without_history(gmail).unwrap();
-        assert!(out.contains("Sounds good") && !out.contains("wrote:") && !out.contains("Can we ship"), "{out}");
+        assert!(
+            out.contains("Sounds good") && !out.contains("wrote:") && !out.contains("Can we ship"),
+            "{out}"
+        );
 
         let outlook = r#"<div>Thanks!</div><hr><div id="divRplyFwdMsg"><b>From:</b> Bob<br><b>Sent:</b> Monday<br><b>Subject:</b> Hi</div><div>Old body</div>"#;
         let out = reader_html_without_history(outlook).unwrap();
-        assert!(out.contains("Thanks") && !out.contains("Old body") && !out.contains("Sent:"), "{out}");
+        assert!(
+            out.contains("Thanks") && !out.contains("Old body") && !out.contains("Sent:"),
+            "{out}"
+        );
 
         let apple = r#"<div>Yes.</div><div><br><blockquote type="cite"><div>On 16 Nov 2026, at 09:00, Ada wrote:</div><div>Question?</div></blockquote></div>"#;
-        assert!(!reader_html_without_history(apple).unwrap().contains("Question"));
+        assert!(!reader_html_without_history(apple)
+            .unwrap()
+            .contains("Question"));
 
         let french = r#"<p>D'accord.</p><p>Le lun. 16 nov. 2026 à 09:00, Ada a écrit :</p><blockquote>Question ?</blockquote>"#;
         let out = reader_html_without_history(french).unwrap();
-        assert!(out.contains("accord") && !out.contains("a écrit") && !out.contains("Question"), "{out}");
+        assert!(
+            out.contains("accord") && !out.contains("a écrit") && !out.contains("Question"),
+            "{out}"
+        );
 
         let raw = raw_html_without_history(gmail).unwrap();
-        assert!(raw.contains("Sounds good") && !raw.contains("Can we ship"), "{raw}");
+        assert!(
+            raw.contains("Sounds good") && !raw.contains("Can we ship"),
+            "{raw}"
+        );
 
         let desktop = r#"<p>See below.</p><div style="border-top:solid #E1E1E1 1pt"><p><b>From:</b> Bob<br><b>Sent:</b> Mon<br><b>To:</b> Me<br><b>Subject:</b> Plan</p></div><p>Old plan</p>"#;
-        assert!(!reader_html_without_history(desktop).unwrap().contains("Old plan"));
+        assert!(!reader_html_without_history(desktop)
+            .unwrap()
+            .contains("Old plan"));
     }
 
     #[test]
@@ -942,7 +991,10 @@ mod tests {
         let noted_forward = r#"<p>FYI</p><div class="gmail_quote"><div class="gmail_attr">---------- Forwarded message ---------<br>From: Ada</div><p>Body</p></div>"#;
         assert!(reader_html_without_history(noted_forward).is_none());
         // Prose that merely mentions "wrote:" mid-paragraph is not a marker.
-        assert!(reader_html_without_history("<p>Hi</p><p>She wrote: the plan is fine, and more text follows here.</p>").is_none());
+        assert!(reader_html_without_history(
+            "<p>Hi</p><p>She wrote: the plan is fine, and more text follows here.</p>"
+        )
+        .is_none());
 
         let html = reader_html(
             "<p>Reply</p><blockquote>First quote</blockquote><blockquote>Older quote</blockquote>",

@@ -10,8 +10,8 @@ use std::fs::File;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
@@ -1944,22 +1944,52 @@ pub fn save_filters_checked(expected: &[FilterRule], rules: &[FilterRule]) -> Re
     replace_filters_checked(&path, expected, rules)
 }
 
-fn replace_filters_checked(path: &Path, expected: &[FilterRule], rules: &[FilterRule]) -> Result<(), String> {
-    if rules.len() > 256 || rules.iter().any(|r| r.name.len() > 256 || r.account_email.len() > 320
-        || r.value.len() > 8192 || r.dest_path.len() > 1024 || r.tag.len() > 1024 || r.more.len() > 32) {
+fn replace_filters_checked(
+    path: &Path,
+    expected: &[FilterRule],
+    rules: &[FilterRule],
+) -> Result<(), String> {
+    if rules.len() > 256
+        || rules.iter().any(|r| {
+            r.name.len() > 256
+                || r.account_email.len() > 320
+                || r.value.len() > 8192
+                || r.dest_path.len() > 1024
+                || r.tag.len() > 1024
+                || r.more.len() > 32
+        })
+    {
         return Err("Rules exceed the supported size limits.".into());
     }
-    let text = toml::to_string_pretty(&FiltersFile { rules: rules.to_vec() })
-        .map_err(|_| "The rules could not be encoded.")?;
-    if text.len() > 2 * 1024 * 1024 { return Err("The rules exceed 2 MiB.".into()); }
+    let text = toml::to_string_pretty(&FiltersFile {
+        rules: rules.to_vec(),
+    })
+    .map_err(|_| "The rules could not be encoded.")?;
+    if text.len() > 2 * 1024 * 1024 {
+        return Err("The rules exceed 2 MiB.".into());
+    }
     #[cfg(unix)]
     let _lock = {
-        use std::os::unix::{fs::{OpenOptionsExt, MetadataExt, PermissionsExt}, io::AsRawFd};
-        let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600)
+        use std::os::unix::{
+            fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+            io::AsRawFd,
+        };
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open(path.with_extension("lock")).map_err(|_| "The rule writer lock could not be opened.")?;
-        let meta = file.metadata().map_err(|_| "The rule writer lock could not be inspected.")?;
-        if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.permissions().mode() & 0o077 != 0 {
+            .open(path.with_extension("lock"))
+            .map_err(|_| "The rule writer lock could not be opened.")?;
+        let meta = file
+            .metadata()
+            .map_err(|_| "The rule writer lock could not be inspected.")?;
+        if !meta.is_file()
+            || meta.uid() != unsafe { libc::geteuid() }
+            || meta.permissions().mode() & 0o077 != 0
+        {
             return Err("The rule writer lock is unsafe.".into());
         }
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
@@ -1977,7 +2007,9 @@ fn replace_filters_checked(path: &Path, expected: &[FilterRule], rules: &[Filter
 
 pub fn save_filters(rules: &[FilterRule]) {
     let result = load_filters_checked().and_then(|expected| save_filters_checked(&expected, rules));
-    if let Err(err) = result { tracing::warn!("could not save mail filters: {err}"); }
+    if let Err(err) = result {
+        tracing::warn!("could not save mail filters: {err}");
+    }
 }
 
 /// Body search terms needed by this account's rules, freshly read and
@@ -2050,11 +2082,25 @@ mod tests {
 
     #[test]
     fn checked_rule_save_rejects_conflicting_and_corrupt_snapshots() {
-        let root = std::env::temp_dir().join(format!("megamail-rule-save-{}-{}", std::process::id(), TEMP_FILE_ID.fetch_add(1, Ordering::Relaxed)));
+        let root = std::env::temp_dir().join(format!(
+            "megamail-rule-save-{}-{}",
+            std::process::id(),
+            TEMP_FILE_ID.fetch_add(1, Ordering::Relaxed)
+        ));
         fs::create_dir(&root).unwrap();
         let path = root.join("filters.toml");
-        let rule = FilterRule { name: "Fixture".into(), account_email: "owner@example.test".into(), field: FilterField::Subject,
-            matcher: FilterMatch::Contains, value: "needle".into(), more: vec![], any: false, dest_path: "Archive".into(), tag: String::new(), count_unread: true };
+        let rule = FilterRule {
+            name: "Fixture".into(),
+            account_email: "owner@example.test".into(),
+            field: FilterField::Subject,
+            matcher: FilterMatch::Contains,
+            value: "needle".into(),
+            more: vec![],
+            any: false,
+            dest_path: "Archive".into(),
+            tag: String::new(),
+            count_unread: true,
+        };
         replace_filters_checked(&path, &[], &[rule.clone()]).unwrap();
         assert_eq!(read_filters_checked(&path).unwrap(), vec![rule.clone()]);
         let bytes = fs::read(&path).unwrap();
@@ -2159,14 +2205,12 @@ mod tests {
         assert!(loaded.password.is_empty());
         assert!(loaded.smtp_password.is_empty());
         assert!(loaded.oauth_refresh.is_empty());
-        assert!(
-            loaded
-                .oauth_settings
-                .as_ref()
-                .unwrap()
-                .client_secret
-                .is_empty()
-        );
+        assert!(loaded
+            .oauth_settings
+            .as_ref()
+            .unwrap()
+            .client_secret
+            .is_empty());
         assert!(loaded.aliases[0].smtp_password.is_empty());
     }
 
@@ -2307,28 +2351,24 @@ mod tests {
     fn native_allocator_rejects_conflict_without_silent_renumbering() {
         let mut ids = std::collections::BTreeMap::from([("existing".into(), 7)]);
         let before = ids.clone();
-        assert!(
-            assign_profile_ids_reserved(
-                vec![AccountConfig::new("one@example.test")],
-                &mut ids,
-                &std::collections::HashSet::from([7])
-            )
-            .is_err()
-        );
+        assert!(assign_profile_ids_reserved(
+            vec![AccountConfig::new("one@example.test")],
+            &mut ids,
+            &std::collections::HashSet::from([7])
+        )
+        .is_err());
         assert_eq!(ids, before);
     }
 
     #[test]
     fn native_allocator_rejects_exhausted_space() {
         let mut ids = std::collections::BTreeMap::new();
-        assert!(
-            assign_profile_ids_reserved(
-                vec![AccountConfig::new("one@example.test")],
-                &mut ids,
-                &std::collections::HashSet::from([u32::MAX])
-            )
-            .is_err()
-        );
+        assert!(assign_profile_ids_reserved(
+            vec![AccountConfig::new("one@example.test")],
+            &mut ids,
+            &std::collections::HashSet::from([u32::MAX])
+        )
+        .is_err());
         assert!(ids.is_empty());
     }
 

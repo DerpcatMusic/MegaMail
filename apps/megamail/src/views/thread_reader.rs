@@ -7,6 +7,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash as _, Hasher as _};
 use std::sync::Arc;
 
+use gpui_kit::component::clipboard::Clipboard;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel};
 use gpui_kit::component::tab::{Tab, TabBar};
@@ -1183,6 +1184,12 @@ fn render_expanded_message(
                                                 .text_size(px(tokens.text(TYPE_DETAIL)))
                                                 .text_color(tokens.text_muted)
                                                 .child(format!("<{}>", msg.sender_email)),
+                                        )
+                                        .child(
+                                            Clipboard::new(("copy-msg-sender", msg.uid))
+                                                .xsmall()
+                                                .value(msg.sender_email.clone())
+                                                .tooltip("Copy sender email"),
                                         ),
                                 )
                                 .child(
@@ -1530,12 +1537,22 @@ fn render_sender_context_pane(
                         .child(sender_label),
                 )
                 .child(
-                    div()
+                    row_bond(tokens)
                         .max_w_full()
-                        .truncate()
-                        .text_size(px(tokens.text(TYPE_DETAIL)))
-                        .text_color(tokens.text_muted)
-                        .child(detail.sender_email.clone()),
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(tokens.text(TYPE_DETAIL)))
+                                .text_color(tokens.text_muted)
+                                .child(detail.sender_email.clone()),
+                        )
+                        .child(
+                            Clipboard::new("copy-sender-panel-email")
+                                .xsmall()
+                                .value(detail.sender_email.clone())
+                                .tooltip("Copy email address"),
+                        ),
                 )
                 .child(
                     div()

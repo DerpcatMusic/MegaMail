@@ -137,7 +137,11 @@ pub(super) fn graph_delete_req(token: &str, url: &str) -> Result<(), String> {
 }
 
 /// Follow `@odata.nextLink` pagination, collecting `value` arrays up to `cap`.
-pub(super) fn graph_paged(token: &str, first_url: &str, cap: usize) -> Result<Vec<serde_json::Value>, String> {
+pub(super) fn graph_paged(
+    token: &str,
+    first_url: &str,
+    cap: usize,
+) -> Result<Vec<serde_json::Value>, String> {
     let mut out = Vec::new();
     let mut url = first_url.to_string();
     loop {
@@ -174,16 +178,17 @@ fn graph_list_folders(
         ("junkemail", FolderKind::Junk),
         ("archive", FolderKind::Archive),
     ] {
-        if let Ok(v) = graph_get_json(token, &format!("{GRAPH_BASE}/me/mailFolders/{wk}?$select=id"))
-        {
+        if let Ok(v) = graph_get_json(
+            token,
+            &format!("{GRAPH_BASE}/me/mailFolders/{wk}?$select=id"),
+        ) {
             if let Some(id) = v["id"].as_str() {
                 roles.insert(id.to_string(), kind);
             }
         }
     }
 
-    const SELECT: &str =
-        "$select=id,displayName,childFolderCount,unreadItemCount,totalItemCount";
+    const SELECT: &str = "$select=id,displayName,childFolderCount,unreadItemCount,totalItemCount";
     let roots = graph_paged(
         token,
         &format!("{GRAPH_BASE}/me/mailFolders?$top=100&{SELECT}"),
@@ -199,14 +204,22 @@ fn graph_list_folders(
     let mut queue: Vec<(serde_json::Value, String, u8)> =
         roots.into_iter().map(|v| (v, String::new(), 0u8)).collect();
     while let Some((v, prefix, depth)) = queue.pop() {
-        let Some(gid) = v["id"].as_str() else { continue };
+        let Some(gid) = v["id"].as_str() else {
+            continue;
+        };
         let name = v["displayName"].as_str().unwrap_or("?").to_string();
-        let path = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
+        let path = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}/{name}")
+        };
         let kind = match roles.get(gid) {
             Some(kind) => *kind,
             // No well-known folder is for templates (#360): a top-level
             // one goes by name.
-            None if prefix.is_empty() && crate::models::is_templates_name(&name) => FolderKind::Templates,
+            None if prefix.is_empty() && crate::models::is_templates_name(&name) => {
+                FolderKind::Templates
+            }
             None => FolderKind::Custom,
         };
         if v["childFolderCount"].as_i64().unwrap_or(0) > 0 && depth < 4 && out.len() < 400 {
@@ -219,7 +232,10 @@ fn graph_list_folders(
             }
         }
         let count = |field: &str| v[field].as_i64().unwrap_or(0).max(0) as u32;
-        counts.insert(gid.to_string(), (count("totalItemCount"), count("unreadItemCount")));
+        counts.insert(
+            gid.to_string(),
+            (count("totalItemCount"), count("unreadItemCount")),
+        );
         out.push(GraphFolder {
             graph_id: gid.to_string(),
             folder: Folder {
@@ -236,7 +252,12 @@ fn graph_list_folders(
     out.sort_by(|a, b| {
         folder_order(a.folder.kind)
             .cmp(&folder_order(b.folder.kind))
-            .then_with(|| a.folder.path.to_lowercase().cmp(&b.folder.path.to_lowercase()))
+            .then_with(|| {
+                a.folder
+                    .path
+                    .to_lowercase()
+                    .cmp(&b.folder.path.to_lowercase())
+            })
     });
     for (i, f) in out.iter_mut().enumerate() {
         f.folder.id = i as u32 + 1;
@@ -248,7 +269,11 @@ fn graph_list_folders(
     for (gf, f) in out.iter_mut().zip(folders) {
         gf.folder.kind = f.kind;
         let (total, unseen) = counts.get(&gf.graph_id).copied().unwrap_or_default();
-        gf.folder.unread = if chip_counts_all(f.kind) { total } else { unseen };
+        gf.folder.unread = if chip_counts_all(f.kind) {
+            total
+        } else {
+            unseen
+        };
     }
     Ok(out)
 }
@@ -267,7 +292,11 @@ fn graph_addrs(v: &serde_json::Value) -> String {
 
 /// Map one Graph message summary to a [`Message`]. Returns the Graph id too so
 /// the caller can index it.
-fn graph_message(v: &serde_json::Value, account_id: u32, folder_id: u32) -> Option<(Message, String)> {
+fn graph_message(
+    v: &serde_json::Value,
+    account_id: u32,
+    folder_id: u32,
+) -> Option<(Message, String)> {
     let gid = v["id"].as_str()?.to_string();
     let uid = hash_uid(&gid);
     let ts = v["receivedDateTime"]
@@ -285,16 +314,25 @@ fn graph_message(v: &serde_json::Value, account_id: u32, folder_id: u32) -> Opti
         .take(200)
         .collect();
     let preview = pgp_preview(&preview).unwrap_or(preview);
-    let from_addr = v["from"]["emailAddress"]["address"].as_str().unwrap_or("").to_string();
+    let from_addr = v["from"]["emailAddress"]["address"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
     let reply_to = graph_addrs(&v["replyTo"]);
-    let reply_to =
-        if reply_to.eq_ignore_ascii_case(&from_addr) { String::new() } else { reply_to };
+    let reply_to = if reply_to.eq_ignore_ascii_case(&from_addr) {
+        String::new()
+    } else {
+        reply_to
+    };
     let msg = Message {
         id: uid,
         account_id,
         folder_id,
         uid,
-        from_name: v["from"]["emailAddress"]["name"].as_str().unwrap_or("").to_string(),
+        from_name: v["from"]["emailAddress"]["name"]
+            .as_str()
+            .unwrap_or("")
+            .to_string(),
         from_addr,
         reply_to,
         to: graph_addrs(&v["toRecipients"]),
@@ -302,13 +340,21 @@ fn graph_message(v: &serde_json::Value, account_id: u32, folder_id: u32) -> Opti
         subject: v["subject"].as_str().unwrap_or("").to_string(),
         preview,
         body: String::new(),
-        date: if ts > 0 { label_from_timestamp(ts) } else { String::new() },
+        date: if ts > 0 {
+            label_from_timestamp(ts)
+        } else {
+            String::new()
+        },
         timestamp: ts,
         unread: !v["isRead"].as_bool().unwrap_or(true),
         starred: v["flag"]["flagStatus"].as_str() == Some("flagged"),
         keywords: v["categories"]
             .as_array()
-            .map(|cs| cs.iter().filter_map(|c| c.as_str().map(str::to_string)).collect())
+            .map(|cs| {
+                cs.iter()
+                    .filter_map(|c| c.as_str().map(str::to_string))
+                    .collect()
+            })
             .unwrap_or_default(),
         has_attachment: v["hasAttachments"].as_bool().unwrap_or(false),
         message_id: normalize_msgid(v["internetMessageId"].as_str().unwrap_or("").as_bytes()),
@@ -337,7 +383,9 @@ fn graph_due(flag: &serde_json::Value) -> i64 {
     if flag["flagStatus"].as_str() != Some("flagged") {
         return 0;
     }
-    let Some(at) = flag["dueDateTime"]["dateTime"].as_str() else { return 0 };
+    let Some(at) = flag["dueDateTime"]["dateTime"].as_str() else {
+        return 0;
+    };
     // Seven decimal places of seconds, which chrono will not take whole.
     let at = at.split('.').next().unwrap_or(at);
     chrono::NaiveDateTime::parse_from_str(at, "%Y-%m-%dT%H:%M:%S")
@@ -357,7 +405,10 @@ fn graph_list_messages(
          ?$top=100&$orderby=receivedDateTime%20desc&{GRAPH_MSG_SELECT}"
     );
     let items = graph_paged(token, &url, GRAPH_INDEX_CAP)?;
-    Ok(items.iter().filter_map(|v| graph_message(v, account_id, folder_id)).collect())
+    Ok(items
+        .iter()
+        .filter_map(|v| graph_message(v, account_id, folder_id))
+        .collect())
 }
 
 /// Per-account state the Graph loop threads through its handlers.
@@ -410,7 +461,9 @@ pub(super) async fn run_graph(
     mut rx: mpsc::UnboundedReceiver<MailRequest>,
     emit: impl Fn(WorkerEvent),
 ) {
-    let cache = Cache::open().map_err(|e| tracing::warn!("cache unavailable: {e}")).ok();
+    let cache = Cache::open()
+        .map_err(|e| tracing::warn!("cache unavailable: {e}"))
+        .ok();
 
     emit(WorkerEvent::Account(Account {
         id: account_id,
@@ -421,7 +474,10 @@ pub(super) async fn run_graph(
     }));
 
     // Cached folders immediately, then the live list.
-    let cached_folders = cache.as_ref().map(|c| c.load_folders(account_id)).unwrap_or_default();
+    let cached_folders = cache
+        .as_ref()
+        .map(|c| c.load_folders(account_id))
+        .unwrap_or_default();
     if !cached_folders.is_empty() {
         emit(WorkerEvent::Folders(cached_folders));
     }
@@ -466,15 +522,25 @@ pub(super) async fn run_graph(
             }
         };
         match req {
-            MailRequest::CancelQueued(request) => emit(WorkerEvent::QueuedCancelFinished { request, canceled: false }),
-            MailRequest::NativeMutation(request) => native_mutation::reject(request, &emit, "This backend does not support qualified native mutations."),
+            MailRequest::CancelQueued(request) => emit(WorkerEvent::QueuedCancelFinished {
+                request,
+                canceled: false,
+            }),
+            MailRequest::NativeMutation(request) => native_mutation::reject(
+                request,
+                &emit,
+                "This backend does not support qualified native mutations.",
+            ),
             request @ MailRequest::LoadBodyAtEpoch { .. } => {
                 reject_unsupported_epoch_body(&request, &emit);
             }
             MailRequest::Locate { message_id } => {
                 // No folders to search here beyond what the cache already
                 // held: answer "not found" so the app can report the miss.
-                emit(WorkerEvent::Located { message_id: message_id.clone(), hit: None });
+                emit(WorkerEvent::Located {
+                    message_id: message_id.clone(),
+                    hit: None,
+                });
             }
             // Graph reports no mailbox size or limit to the user it signs in.
             MailRequest::Quota => emit(WorkerEvent::Quota(None)),
@@ -487,11 +553,14 @@ pub(super) async fn run_graph(
                     let t = token.clone();
                     let cats = blocking(move || {
                         graph_get_json(&t, &format!("{GRAPH_BASE}/me/outlook/masterCategories"))
-                    }).await;
+                    })
+                    .await;
                     match cats {
                         Ok(v) => {
                             for c in v["value"].as_array().into_iter().flatten() {
-                                let Some(name) = c["displayName"].as_str() else { continue };
+                                let Some(name) = c["displayName"].as_str() else {
+                                    continue;
+                                };
                                 let count = cache
                                     .as_ref()
                                     .map(|c| c.count_with_keyword(account_id, name))
@@ -505,7 +574,9 @@ pub(super) async fn run_graph(
                                 });
                             }
                         }
-                        Err(e) => tracing::warn!("[account {account_id}] find tags: categories failed: {e}"),
+                        Err(e) => tracing::warn!(
+                            "[account {account_id}] find tags: categories failed: {e}"
+                        ),
                     }
                 }
                 emit(WorkerEvent::KeywordsFound(found));
@@ -516,12 +587,22 @@ pub(super) async fn run_graph(
                 // rewrites its cached keywords (#166).
                 let mut paths = Vec::new();
                 if let Some(token) = graph_token(&account, &emit).await {
-                    let folders: Vec<(String, u32)> =
-                        state.folders.iter().map(|(p, (id, _))| (p.clone(), *id)).collect();
+                    let folders: Vec<(String, u32)> = state
+                        .folders
+                        .iter()
+                        .map(|(p, (id, _))| (p.clone(), *id))
+                        .collect();
                     for (path, folder_id) in folders {
-                        if graph_load_folder(&token, account_id, folder_id, &path, cache.as_ref(), &mut state)
-                            .await
-                            .is_ok()
+                        if graph_load_folder(
+                            &token,
+                            account_id,
+                            folder_id,
+                            &path,
+                            cache.as_ref(),
+                            &mut state,
+                        )
+                        .await
+                        .is_ok()
                         {
                             paths.push(path);
                         }
@@ -540,14 +621,21 @@ pub(super) async fn run_graph(
             // against — so a Microsoft account's gallery still shows what has
             // been downloaded rather than reaching back through the archive.
             MailRequest::ScanAttachments { folder_path } => {
-                emit(WorkerEvent::AttachmentsScanned { folder_path, added: 0, remaining: 0 });
+                emit(WorkerEvent::AttachmentsScanned {
+                    folder_path,
+                    added: 0,
+                    remaining: 0,
+                });
             }
             MailRequest::LoadRelated { message_id, ids } => {
                 let messages = cache
                     .as_ref()
                     .map(|c| related_from_cache(c, account_id, &ids))
                     .unwrap_or_default();
-                emit(WorkerEvent::Related { message_id, messages });
+                emit(WorkerEvent::Related {
+                    message_id,
+                    messages,
+                });
             }
             MailRequest::LoadThreadSummaries { groups } => {
                 let summaries = cache
@@ -562,7 +650,10 @@ pub(super) async fn run_graph(
                 if let Some(c) = cache.as_ref() {
                     let cached = c.load_messages(account_id, &path, folder_id);
                     if !cached.is_empty() {
-                        emit(WorkerEvent::Messages { folder_id, messages: cached });
+                        emit(WorkerEvent::Messages {
+                            folder_id,
+                            messages: cached,
+                        });
                     }
                 }
                 emit(WorkerEvent::Status(i18n("Syncing…")));
@@ -574,15 +665,25 @@ pub(super) async fn run_graph(
                     continue;
                 };
                 match graph_load_folder(
-                    &token, account_id, folder_id, &path, cache.as_ref(), &mut state,
+                    &token,
+                    account_id,
+                    folder_id,
+                    &path,
+                    cache.as_ref(),
+                    &mut state,
                 )
                 .await
                 {
                     Ok(messages) => {
                         let unread = state.chip_count(folder_id, &messages);
-                        emit_graph_body_hits(&token, &account, folder_id, &path, &messages, &state, &emit)
-                            .await;
-                        emit(WorkerEvent::Messages { folder_id, messages });
+                        emit_graph_body_hits(
+                            &token, &account, folder_id, &path, &messages, &state, &emit,
+                        )
+                        .await;
+                        emit(WorkerEvent::Messages {
+                            folder_id,
+                            messages,
+                        });
                         emit(WorkerEvent::FolderUnread { folder_id, unread });
                         // Graph loads the whole folder in one pass — there is no
                         // background backfill, so the index is complete now.
@@ -592,20 +693,39 @@ pub(super) async fn run_graph(
                         emit(WorkerEvent::BackfillDone { folder_id });
                     }
                     Err(e) => {
-                        emit(WorkerEvent::net_error(i18n_f("Could not fetch mail: {e}", &[("e", &(e).to_string())])));
+                        emit(WorkerEvent::net_error(i18n_f(
+                            "Could not fetch mail: {e}",
+                            &[("e", &(e).to_string())],
+                        )));
                         emit(WorkerEvent::BackfillDone { folder_id });
                     }
                 }
                 emit(WorkerEvent::Status(String::new()));
             }
 
-            MailRequest::LoadBody { message_id, path, uid } => {
-                if let Some(body) = cache.as_ref().and_then(|c| c.load_body(account_id, &path, uid))
+            MailRequest::LoadBody {
+                message_id,
+                path,
+                uid,
+            } => {
+                if let Some(body) = cache
+                    .as_ref()
+                    .and_then(|c| c.load_body(account_id, &path, uid))
                 {
-                    let check = cache.as_ref().and_then(|c| c.load_sender_check(account_id, &path, uid));
-                    emit(WorkerEvent::Body { message_id, path: path.clone(), body });
+                    let check = cache
+                        .as_ref()
+                        .and_then(|c| c.load_sender_check(account_id, &path, uid));
+                    emit(WorkerEvent::Body {
+                        message_id,
+                        path: path.clone(),
+                        body,
+                    });
                     if let Some(check) = check {
-                        emit(WorkerEvent::SenderChecked { path: path.to_string(), message_id, check });
+                        emit(WorkerEvent::SenderChecked {
+                            path: path.to_string(),
+                            message_id,
+                            check,
+                        });
                     }
                     continue;
                 }
@@ -618,21 +738,44 @@ pub(super) async fn run_graph(
                             }
                             c.save_sender_check(account_id, &path, uid, &check);
                         }
-                        emit(WorkerEvent::Body { message_id, path: path.clone(), body });
-                        emit(WorkerEvent::SenderChecked { path: path.to_string(), message_id, check });
+                        emit(WorkerEvent::Body {
+                            message_id,
+                            path: path.clone(),
+                            body,
+                        });
+                        emit(WorkerEvent::SenderChecked {
+                            path: path.to_string(),
+                            message_id,
+                            check,
+                        });
                     }
-                    Err(e) => emit(WorkerEvent::net_error(i18n_f("Could not load message: {e}", &[("e", &(e).to_string())]))),
+                    Err(e) => emit(WorkerEvent::net_error(i18n_f(
+                        "Could not load message: {e}",
+                        &[("e", &(e).to_string())],
+                    ))),
                 }
             }
 
             MailRequest::LoadBodies { items, path } => {
                 for (message_id, uid) in items {
-                    if let Some(body) =
-                        cache.as_ref().and_then(|c| c.load_body(account_id, &path, uid))
+                    if let Some(body) = cache
+                        .as_ref()
+                        .and_then(|c| c.load_body(account_id, &path, uid))
                     {
-                        emit(WorkerEvent::Body { message_id, path: path.clone(), body });
-                        if let Some(check) = cache.as_ref().and_then(|c| c.load_sender_check(account_id, &path, uid)) {
-                            emit(WorkerEvent::SenderChecked { path: path.to_string(), message_id, check });
+                        emit(WorkerEvent::Body {
+                            message_id,
+                            path: path.clone(),
+                            body,
+                        });
+                        if let Some(check) = cache
+                            .as_ref()
+                            .and_then(|c| c.load_sender_check(account_id, &path, uid))
+                        {
+                            emit(WorkerEvent::SenderChecked {
+                                path: path.to_string(),
+                                message_id,
+                                check,
+                            });
                         }
                         continue;
                     }
@@ -645,33 +788,61 @@ pub(super) async fn run_graph(
                                 }
                                 c.save_sender_check(account_id, &path, uid, &check);
                             }
-                            emit(WorkerEvent::Body { message_id, path: path.clone(), body });
-                            emit(WorkerEvent::SenderChecked { path: path.to_string(), message_id, check });
+                            emit(WorkerEvent::Body {
+                                message_id,
+                                path: path.clone(),
+                                body,
+                            });
+                            emit(WorkerEvent::SenderChecked {
+                                path: path.to_string(),
+                                message_id,
+                                check,
+                            });
                         }
-                        Err(e) => emit(WorkerEvent::net_error(i18n_f("Could not load message: {e}", &[("e", &(e).to_string())]))),
+                        Err(e) => emit(WorkerEvent::net_error(i18n_f(
+                            "Could not load message: {e}",
+                            &[("e", &(e).to_string())],
+                        ))),
                     }
                 }
             }
 
-            MailRequest::LoadSource { message_id: _, path, uid } => {
-                match graph_fetch_raw(&account, &mut state, &path, uid, &emit).await {
-                    Ok(raw) => emit(WorkerEvent::Source {
-                        text: String::from_utf8_lossy(&raw).into_owned(),
-                    }),
-                    Err(e) => emit(WorkerEvent::net_error(i18n_f("Could not load source: {e}", &[("e", &(e).to_string())]))),
-                }
-            }
+            MailRequest::LoadSource {
+                message_id: _,
+                path,
+                uid,
+            } => match graph_fetch_raw(&account, &mut state, &path, uid, &emit).await {
+                Ok(raw) => emit(WorkerEvent::Source {
+                    text: String::from_utf8_lossy(&raw).into_owned(),
+                }),
+                Err(e) => emit(WorkerEvent::net_error(i18n_f(
+                    "Could not load source: {e}",
+                    &[("e", &(e).to_string())],
+                ))),
+            },
 
-            MailRequest::LoadAttachments { message_id, path, uid, download } => {
+            MailRequest::LoadAttachments {
+                message_id,
+                path,
+                uid,
+                download,
+            } => {
                 if let Some(c) = cache.as_ref() {
                     let items = c.load_attachments(account_id, &path, uid);
                     if !items.is_empty() {
-                        emit(WorkerEvent::Attachments { path: path.to_string(), message_id, items });
+                        emit(WorkerEvent::Attachments {
+                            path: path.to_string(),
+                            message_id,
+                            items,
+                        });
                         continue;
                     }
                 }
                 if !download {
-                    emit(WorkerEvent::AttachmentsPending { path: path.to_string(), message_id });
+                    emit(WorkerEvent::AttachmentsPending {
+                        path: path.to_string(),
+                        message_id,
+                    });
                     continue;
                 }
                 match graph_fetch_raw(&account, &mut state, &path, uid, &emit).await {
@@ -680,9 +851,16 @@ pub(super) async fn run_graph(
                         if let Some(c) = cache.as_ref() {
                             c.save_attachments(account_id, &path, uid, &items);
                         }
-                        emit(WorkerEvent::Attachments { path: path.to_string(), message_id, items });
+                        emit(WorkerEvent::Attachments {
+                            path: path.to_string(),
+                            message_id,
+                            items,
+                        });
                     }
-                    Err(e) => emit(WorkerEvent::net_error(i18n_f("Could not load attachments: {e}", &[("e", &(e).to_string())]))),
+                    Err(e) => emit(WorkerEvent::net_error(i18n_f(
+                        "Could not load attachments: {e}",
+                        &[("e", &(e).to_string())],
+                    ))),
                 }
             }
 
@@ -718,7 +896,13 @@ pub(super) async fn run_graph(
                 .await;
             }
 
-            MailRequest::SetKeyword { path, uid, keyword, add, .. } => {
+            MailRequest::SetKeyword {
+                path,
+                uid,
+                keyword,
+                add,
+                ..
+            } => {
                 // Categories travel as the whole list, so the cached row is
                 // the base: patched first, then sent as it now stands.
                 let categories = match cache.as_ref() {
@@ -767,58 +951,120 @@ pub(super) async fn run_graph(
                 if let Some(c) = cache.as_ref() {
                     c.mark_folder_read(account_id, &path);
                 }
-                emit(WorkerEvent::FolderUnread { folder_id, unread: 0 });
+                emit(WorkerEvent::FolderUnread {
+                    folder_id,
+                    unread: 0,
+                });
             }
 
             MailRequest::MoveMessage { path, uid, dest } => {
-                if let Err(e) =
-                    graph_move_uids(&account, account_id, &mut state, &path, &[uid], &dest, cache.as_ref())
-                        .await
+                if let Err(e) = graph_move_uids(
+                    &account,
+                    account_id,
+                    &mut state,
+                    &path,
+                    &[uid],
+                    &dest,
+                    cache.as_ref(),
+                )
+                .await
                 {
-                    emit(WorkerEvent::error(i18n_f("Could not move message: {e}", &[("e", &(e).to_string())])));
+                    emit(WorkerEvent::error(i18n_f(
+                        "Could not move message: {e}",
+                        &[("e", &(e).to_string())],
+                    )));
                 }
             }
 
             MailRequest::MarkSpam { path, uid, dest } => {
-                if let Err(e) =
-                    graph_move_uids(&account, account_id, &mut state, &path, &[uid], &dest, cache.as_ref())
-                        .await
+                if let Err(e) = graph_move_uids(
+                    &account,
+                    account_id,
+                    &mut state,
+                    &path,
+                    &[uid],
+                    &dest,
+                    cache.as_ref(),
+                )
+                .await
                 {
-                    emit(WorkerEvent::error(i18n_f("Could not mark as spam: {e}", &[("e", &(e).to_string())])));
+                    emit(WorkerEvent::error(i18n_f(
+                        "Could not mark as spam: {e}",
+                        &[("e", &(e).to_string())],
+                    )));
                 }
             }
 
             // Microsoft 365 learns from the move itself: back to the Inbox.
             MailRequest::MarkHam { path, uid, dest } => {
-                if let Err(e) =
-                    graph_move_uids(&account, account_id, &mut state, &path, &[uid], &dest, cache.as_ref())
-                        .await
+                if let Err(e) = graph_move_uids(
+                    &account,
+                    account_id,
+                    &mut state,
+                    &path,
+                    &[uid],
+                    &dest,
+                    cache.as_ref(),
+                )
+                .await
                 {
-                    emit(WorkerEvent::error(i18n_f("Could not mark as not spam: {e}", &[("e", &(e).to_string())])));
+                    emit(WorkerEvent::error(i18n_f(
+                        "Could not mark as not spam: {e}",
+                        &[("e", &(e).to_string())],
+                    )));
                 }
             }
             MailRequest::MarkHamMany { path, uids, dest } => {
-                if let Err(e) =
-                    graph_move_uids(&account, account_id, &mut state, &path, &uids, &dest, cache.as_ref())
-                        .await
+                if let Err(e) = graph_move_uids(
+                    &account,
+                    account_id,
+                    &mut state,
+                    &path,
+                    &uids,
+                    &dest,
+                    cache.as_ref(),
+                )
+                .await
                 {
-                    emit(WorkerEvent::error(i18n_f("Could not mark {len} messages as not spam: {e}", &[("len", &(uids.len()).to_string()), ("e", &(e).to_string())])));
+                    emit(WorkerEvent::error(i18n_f(
+                        "Could not mark {len} messages as not spam: {e}",
+                        &[("len", &(uids.len()).to_string()), ("e", &(e).to_string())],
+                    )));
                 }
                 emit(WorkerEvent::BulkComplete);
             }
 
             MailRequest::MoveMessages { path, uids, dest } => {
-                if let Err(e) =
-                    graph_move_uids(&account, account_id, &mut state, &path, &uids, &dest, cache.as_ref())
-                        .await
+                if let Err(e) = graph_move_uids(
+                    &account,
+                    account_id,
+                    &mut state,
+                    &path,
+                    &uids,
+                    &dest,
+                    cache.as_ref(),
+                )
+                .await
                 {
-                    emit(WorkerEvent::error(i18n_f("Could not move messages: {e}", &[("e", &(e).to_string())])));
+                    emit(WorkerEvent::error(i18n_f(
+                        "Could not move messages: {e}",
+                        &[("e", &(e).to_string())],
+                    )));
                 }
                 emit(WorkerEvent::BulkComplete);
             }
 
             MailRequest::PurgeMessages { path, uids } => {
-                graph_purge_uids(&account, account_id, &mut state, &path, uids, cache.as_ref(), &emit).await;
+                graph_purge_uids(
+                    &account,
+                    account_id,
+                    &mut state,
+                    &path,
+                    uids,
+                    cache.as_ref(),
+                    &emit,
+                )
+                .await;
                 emit(WorkerEvent::BulkComplete);
             }
 
@@ -829,23 +1075,65 @@ pub(super) async fn run_graph(
             MailRequest::EmptyFolder { folder_id, path } => {
                 // No bulk endpoint for an arbitrary folder: list it, then
                 // delete each message the way a purge does.
-                let Some(token) = graph_token(&account, &emit).await else { continue };
-                match graph_load_folder(&token, account_id, folder_id, &path, cache.as_ref(), &mut state).await {
+                let Some(token) = graph_token(&account, &emit).await else {
+                    continue;
+                };
+                match graph_load_folder(
+                    &token,
+                    account_id,
+                    folder_id,
+                    &path,
+                    cache.as_ref(),
+                    &mut state,
+                )
+                .await
+                {
                     Ok(messages) => {
                         let uids: Vec<u32> = messages.iter().map(|m| m.uid).collect();
                         let n = uids.len();
-                        graph_purge_uids(&account, account_id, &mut state, &path, uids, cache.as_ref(), &emit).await;
+                        graph_purge_uids(
+                            &account,
+                            account_id,
+                            &mut state,
+                            &path,
+                            uids,
+                            cache.as_ref(),
+                            &emit,
+                        )
+                        .await;
                         tracing::info!("emptied {path}: {n} message(s) erased");
-                        emit(WorkerEvent::Messages { folder_id, messages: Vec::new() });
-                        emit(WorkerEvent::FolderUnread { folder_id, unread: 0 });
+                        emit(WorkerEvent::Messages {
+                            folder_id,
+                            messages: Vec::new(),
+                        });
+                        emit(WorkerEvent::FolderUnread {
+                            folder_id,
+                            unread: 0,
+                        });
                     }
-                    Err(e) => emit(WorkerEvent::error(i18n_f("Could not empty the folder: {e}", &[("e", &e.to_string())]))),
+                    Err(e) => emit(WorkerEvent::error(i18n_f(
+                        "Could not empty the folder: {e}",
+                        &[("e", &e.to_string())],
+                    ))),
                 }
             }
 
-            MailRequest::UndoMove { path, dest, dest_folder_id, message_ids } => {
-                match graph_undo_move(&account, account_id, &mut state, &path, &dest, &message_ids, cache.as_ref())
-                    .await
+            MailRequest::UndoMove {
+                path,
+                dest,
+                dest_folder_id,
+                message_ids,
+            } => {
+                match graph_undo_move(
+                    &account,
+                    account_id,
+                    &mut state,
+                    &path,
+                    &dest,
+                    &message_ids,
+                    cache.as_ref(),
+                )
+                .await
                 {
                     Ok(0) => {
                         tracing::info!("undo: the messages are no longer where that move put them");
@@ -875,14 +1163,19 @@ pub(super) async fn run_graph(
                             }
                         }
                     }
-                    Err(e) => emit(WorkerEvent::error(i18n_f("Undo failed: {e}", &[("e", &(e).to_string())]))),
+                    Err(e) => emit(WorkerEvent::error(i18n_f(
+                        "Undo failed: {e}",
+                        &[("e", &(e).to_string())],
+                    ))),
                 }
                 // The app spins its busy indicator until an undo answers.
                 emit(WorkerEvent::BulkComplete);
             }
 
             MailRequest::CreateFolder { path } => {
-                let Some(token) = graph_token(&account, &emit).await else { continue };
+                let Some(token) = graph_token(&account, &emit).await else {
+                    continue;
+                };
                 // "A/B" nests under A (resolved from the last listing);
                 // otherwise a top-level folder.
                 let (url, name) = match path.rsplit_once('/') {
@@ -900,17 +1193,30 @@ pub(super) async fn run_graph(
                 let r = blocking(move || graph_send_json(&t, "POST", &url, &body)).await;
                 match r {
                     Ok(_) => {
-                        refresh_graph_folders(&token, account_id, cache.as_ref(), &mut state, &emit)
-                            .await;
+                        refresh_graph_folders(
+                            &token,
+                            account_id,
+                            cache.as_ref(),
+                            &mut state,
+                            &emit,
+                        )
+                        .await;
                     }
-                    Err(e) => emit(WorkerEvent::error(i18n_f("Could not create folder: {e}", &[("e", &(e).to_string())]))),
+                    Err(e) => emit(WorkerEvent::error(i18n_f(
+                        "Could not create folder: {e}",
+                        &[("e", &(e).to_string())],
+                    ))),
                 }
             }
 
             MailRequest::RenameFolder { old_path, new_path } => {
-                let Some(token) = graph_token(&account, &emit).await else { continue };
+                let Some(token) = graph_token(&account, &emit).await else {
+                    continue;
+                };
                 let Some((_, gid)) = state.folders.get(&old_path).cloned() else {
-                    emit(WorkerEvent::error(i18n("Could not rename folder: unknown folder")));
+                    emit(WorkerEvent::error(i18n(
+                        "Could not rename folder: unknown folder",
+                    )));
                     continue;
                 };
                 // Graph renames by displayName; moving between parents would be
@@ -919,29 +1225,43 @@ pub(super) async fn run_graph(
                 let t = token.clone();
                 let url = format!("{GRAPH_BASE}/me/mailFolders/{gid}");
                 let body = serde_json::json!({ "displayName": leaf });
-                let r =
-                    blocking(move || graph_send_json(&t, "PATCH", &url, &body)).await;
+                let r = blocking(move || graph_send_json(&t, "PATCH", &url, &body)).await;
                 match r {
                     Ok(_) => {
-                        refresh_graph_folders(&token, account_id, cache.as_ref(), &mut state, &emit)
-                            .await;
+                        refresh_graph_folders(
+                            &token,
+                            account_id,
+                            cache.as_ref(),
+                            &mut state,
+                            &emit,
+                        )
+                        .await;
                     }
-                    Err(e) => emit(WorkerEvent::error(i18n_f("Could not rename folder: {e}", &[("e", &(e).to_string())]))),
+                    Err(e) => emit(WorkerEvent::error(i18n_f(
+                        "Could not rename folder: {e}",
+                        &[("e", &(e).to_string())],
+                    ))),
                 }
             }
 
             MailRequest::SetHiddenFolders { paths } => {
                 state.hidden = paths;
-                let Some(token) = graph_token(&account, &emit).await else { continue };
+                let Some(token) = graph_token(&account, &emit).await else {
+                    continue;
+                };
                 refresh_graph_folders(&token, account_id, cache.as_ref(), &mut state, &emit).await;
             }
 
             MailRequest::DeleteFolder { path, trash: _ } => {
                 // Graph's folder delete moves the folder (contents included) to
                 // Deleted Items itself; no separate content move needed.
-                let Some(token) = graph_token(&account, &emit).await else { continue };
+                let Some(token) = graph_token(&account, &emit).await else {
+                    continue;
+                };
                 let Some((_, gid)) = state.folders.get(&path).cloned() else {
-                    emit(WorkerEvent::error(i18n("Could not delete folder: unknown folder")));
+                    emit(WorkerEvent::error(i18n(
+                        "Could not delete folder: unknown folder",
+                    )));
                     continue;
                 };
                 let t = token.clone();
@@ -949,14 +1269,29 @@ pub(super) async fn run_graph(
                 let r = blocking(move || graph_delete_req(&t, &url)).await;
                 match r {
                     Ok(()) => {
-                        refresh_graph_folders(&token, account_id, cache.as_ref(), &mut state, &emit)
-                            .await;
+                        refresh_graph_folders(
+                            &token,
+                            account_id,
+                            cache.as_ref(),
+                            &mut state,
+                            &emit,
+                        )
+                        .await;
                     }
-                    Err(e) => emit(WorkerEvent::error(i18n_f("Could not delete folder: {e}", &[("e", &(e).to_string())]))),
+                    Err(e) => emit(WorkerEvent::error(i18n_f(
+                        "Could not delete folder: {e}",
+                        &[("e", &(e).to_string())],
+                    ))),
                 }
             }
 
-            MailRequest::SaveDraft { message, folder_id, path, autosave, template } => {
+            MailRequest::SaveDraft {
+                message,
+                folder_id,
+                path,
+                autosave,
+                template,
+            } => {
                 if autosave.is_none() {
                     emit(WorkerEvent::Status(saving_text(template)));
                 }
@@ -971,7 +1306,16 @@ pub(super) async fn run_graph(
                             let (t, url) = (token.clone(), format!("{GRAPH_BASE}/me/mailFolders"));
                             let body = serde_json::json!({ "displayName": path });
                             match blocking(move || graph_send_json(&t, "POST", &url, &body)).await {
-                                Ok(_) => refresh_graph_folders(&token, account_id, cache.as_ref(), &mut state, &emit).await,
+                                Ok(_) => {
+                                    refresh_graph_folders(
+                                        &token,
+                                        account_id,
+                                        cache.as_ref(),
+                                        &mut state,
+                                        &emit,
+                                    )
+                                    .await
+                                }
                                 Err(e) => tracing::warn!("graph: could not create {path}: {e}"),
                             }
                         }
@@ -981,7 +1325,11 @@ pub(super) async fn run_graph(
                         template_gid = Some(gid.clone());
                     }
                 }
-                let mut message = OutgoingMessage { sign: false, encrypt: false, ..*message };
+                let mut message = OutgoingMessage {
+                    sign: false,
+                    encrypt: false,
+                    ..*message
+                };
                 restore_msgid_case(cache.as_ref(), &mut message);
                 let mut why = String::new();
                 let saved = match build_draft(&account, &message) {
@@ -992,15 +1340,19 @@ pub(super) async fn run_graph(
                             Some(token) => {
                                 let t = token.clone();
                                 let url = format!("{GRAPH_BASE}/me/messages");
-                                let r = blocking(move || {
-                                    graph_post_mime(&t, &url, &raw)
-                                }).await;
+                                let r = blocking(move || graph_post_mime(&t, &url, &raw)).await;
                                 let r = match (r, &template_gid) {
                                     (Ok(created), Some(dest)) => match created["id"].as_str() {
                                         Some(gid) => {
-                                            let (t, url) = (token.clone(), format!("{GRAPH_BASE}/me/messages/{gid}/move"));
+                                            let (t, url) = (
+                                                token.clone(),
+                                                format!("{GRAPH_BASE}/me/messages/{gid}/move"),
+                                            );
                                             let body = serde_json::json!({ "destinationId": dest });
-                                            blocking(move || graph_send_json(&t, "POST", &url, &body)).await
+                                            blocking(move || {
+                                                graph_send_json(&t, "POST", &url, &body)
+                                            })
+                                            .await
                                         }
                                         None => Err("the new message has no id".to_string()),
                                     },
@@ -1011,7 +1363,15 @@ pub(super) async fn run_graph(
                                     Ok(_) => {
                                         // Replace the previous version of this draft.
                                         if let Some(o) = &message.draft_origin {
-                                            graph_drop_draft_origin(&account, &mut state, account_id, o, cache.as_ref(), &emit).await;
+                                            graph_drop_draft_origin(
+                                                &account,
+                                                &mut state,
+                                                account_id,
+                                                o,
+                                                cache.as_ref(),
+                                                &emit,
+                                            )
+                                            .await;
                                         }
                                         if let Ok(messages) = graph_load_folder(
                                             &token,
@@ -1023,7 +1383,10 @@ pub(super) async fn run_graph(
                                         )
                                         .await
                                         {
-                                            emit(WorkerEvent::Messages { folder_id, messages });
+                                            emit(WorkerEvent::Messages {
+                                                folder_id,
+                                                messages,
+                                            });
                                         }
                                         Some(message_id)
                                     }
@@ -1099,7 +1462,15 @@ pub(super) async fn run_graph(
                         // If sending an edited draft, remove the obsolete draft.
                         if let Some(o) = message.draft_origin.clone() {
                             if o.account_id == account_id {
-                                graph_drop_draft_origin(&account, &mut state, account_id, &o, cache.as_ref(), &emit).await;
+                                graph_drop_draft_origin(
+                                    &account,
+                                    &mut state,
+                                    account_id,
+                                    &o,
+                                    cache.as_ref(),
+                                    &emit,
+                                )
+                                .await;
                                 if let Some(token) = graph_token(&account, &emit).await {
                                     if let Ok(messages) = graph_load_folder(
                                         &token,
@@ -1123,18 +1494,28 @@ pub(super) async fn run_graph(
                         // The server files the copy in Sent Items itself; list
                         // that folder now so the copy is in the cache and can
                         // join the conversation it answers (#199).
-                        let sent = cache
-                            .as_ref()
-                            .and_then(|c| c.load_folders(account_id).into_iter().find(|f| f.kind == FolderKind::Sent));
+                        let sent = cache.as_ref().and_then(|c| {
+                            c.load_folders(account_id)
+                                .into_iter()
+                                .find(|f| f.kind == FolderKind::Sent)
+                        });
                         if let (Some(c), Some(sent)) = (cache.as_ref(), sent) {
                             if let Some(token) = graph_token(&account, &emit).await {
                                 if let Ok(messages) = graph_load_folder(
-                                    &token, account_id, sent.id, &sent.path, cache.as_ref(), &mut state,
+                                    &token,
+                                    account_id,
+                                    sent.id,
+                                    &sent.path,
+                                    cache.as_ref(),
+                                    &mut state,
                                 )
                                 .await
                                 {
                                     c.upsert_messages(account_id, &sent.path, &messages);
-                                    emit(WorkerEvent::Messages { folder_id: sent.id, messages });
+                                    emit(WorkerEvent::Messages {
+                                        folder_id: sent.id,
+                                        messages,
+                                    });
                                 }
                             }
                         }
@@ -1175,8 +1556,16 @@ pub(super) async fn run_graph(
                 if let Some(token) = graph_token(&account, &quiet).await {
                     graph_refresh_unread(&token, account_id, cache.as_ref(), &mut state, &emit)
                         .await;
-                    auto_empty_graph(&token, account_id, &account, cache.as_ref(), &mut state, &mut last_auto_empty, &emit)
-                        .await;
+                    auto_empty_graph(
+                        &token,
+                        account_id,
+                        &account,
+                        cache.as_ref(),
+                        &mut state,
+                        &mut last_auto_empty,
+                        &emit,
+                    )
+                    .await;
                 }
             }
 
@@ -1189,7 +1578,9 @@ pub(super) async fn run_graph(
 
             MailRequest::Settle { path, uids } => emit(WorkerEvent::MovesSettled { path, uids }),
 
-            MailRequest::ExportRaw { token, path, uid, .. } => {
+            MailRequest::ExportRaw {
+                token, path, uid, ..
+            } => {
                 let raw = graph_fetch_raw(&account, &mut state, &path, uid, &emit).await;
                 emit(WorkerEvent::RawExported { token, raw });
             }
@@ -1198,14 +1589,24 @@ pub(super) async fn run_graph(
             // offered as a destination.
             MailRequest::ImportRaw { token, .. } => emit(WorkerEvent::RawImported {
                 token,
-                result: Err(i18n("A Microsoft account can't receive mail from another account")),
+                result: Err(i18n(
+                    "A Microsoft account can't receive mail from another account",
+                )),
             }),
 
             // Microsoft 365 deletes an attachment in place: the message
             // keeps its id, and only what the cache holds of it changes.
-            MailRequest::DeleteAttachment { message_id, path, uid, name, size } => {
+            MailRequest::DeleteAttachment {
+                message_id,
+                path,
+                uid,
+                name,
+                size,
+            } => {
                 emit(WorkerEvent::Status(i18n("Removing the attachment…")));
-                let result = graph_delete_attachment(&account, &mut state, &path, uid, &name, size, &emit).await;
+                let result =
+                    graph_delete_attachment(&account, &mut state, &path, uid, &name, size, &emit)
+                        .await;
                 emit(WorkerEvent::Status(String::new()));
                 match result {
                     Ok(()) => {
@@ -1220,7 +1621,14 @@ pub(super) async fn run_graph(
                                 }
                             }
                         }
-                        emit(WorkerEvent::AttachmentDeleted { message_id, path, uid, new_uid: Some(uid), name, size });
+                        emit(WorkerEvent::AttachmentDeleted {
+                            message_id,
+                            path,
+                            uid,
+                            new_uid: Some(uid),
+                            name,
+                            size,
+                        });
                     }
                     Err(e) => strip_refused(
                         &emit,
@@ -1247,18 +1655,25 @@ async fn graph_poll_inbox(
     emit: &impl Fn(WorkerEvent),
 ) {
     let quiet = |_: WorkerEvent| {};
-    let Some(token) = graph_token(account, &quiet).await else { return };
+    let Some(token) = graph_token(account, &quiet).await else {
+        return;
+    };
     if state.inbox.is_none() {
         // The startup folder listing may have failed (offline launch).
         refresh_graph_folders(&token, account_id, cache, state, emit).await;
     }
-    let Some((folder_id, path)) = state.inbox.clone() else { return };
+    let Some((folder_id, path)) = state.inbox.clone() else {
+        return;
+    };
     if let Ok(messages) =
         graph_load_folder(&token, account_id, folder_id, &path, cache, state).await
     {
         let unread = messages.iter().filter(|m| m.unread).count() as u32;
         emit_graph_body_hits(&token, account, folder_id, &path, &messages, state, emit).await;
-        emit(WorkerEvent::Messages { folder_id, messages });
+        emit(WorkerEvent::Messages {
+            folder_id,
+            messages,
+        });
         emit(WorkerEvent::FolderUnread { folder_id, unread });
     }
     // The poll only re-syncs the inbox; mail filed by server-side rules lands
@@ -1284,8 +1699,7 @@ pub(super) async fn graph_refresh_unread(
 ) {
     let t = token.to_string();
     let roles = state.roles.clone();
-    let Ok(list) = blocking(move || graph_list_folders(&t, account_id, &roles)).await
-    else {
+    let Ok(list) = blocking(move || graph_list_folders(&t, account_id, &roles)).await else {
         return;
     };
     if list.is_empty() {
@@ -1318,7 +1732,8 @@ async fn graph_purge_uids(
         let deleted = match graph_resolve(account, state, path, uid, emit).await {
             Some((token, gid)) => {
                 let url = format!("{GRAPH_BASE}/me/messages/{gid}");
-                blocking(move || graph_delete_req(&token, &url)).await
+                blocking(move || graph_delete_req(&token, &url))
+                    .await
                     .is_ok()
             }
             None => false,
@@ -1371,7 +1786,9 @@ async fn refresh_graph_folders(
     match r {
         Ok(mut list) => {
             // Hidden folders (#239) leave here, before the ids settle.
-            list.retain(|f| !crate::models::folder_is_hidden(&f.folder.path, Some("/"), &state.hidden));
+            list.retain(|f| {
+                !crate::models::folder_is_hidden(&f.folder.path, Some("/"), &state.hidden)
+            });
             state.adopt_folders(&list);
             let folders: Vec<Folder> = list.into_iter().map(|f| f.folder).collect();
             if let Some(c) = cache {
@@ -1379,7 +1796,10 @@ async fn refresh_graph_folders(
             }
             emit(WorkerEvent::Folders(folders));
         }
-        Err(e) => emit(WorkerEvent::net_error(i18n_f("Could not list folders: {e}", &[("e", &(e).to_string())]))),
+        Err(e) => emit(WorkerEvent::net_error(i18n_f(
+            "Could not list folders: {e}",
+            &[("e", &(e).to_string())],
+        ))),
     }
 }
 
@@ -1397,9 +1817,7 @@ async fn graph_load_folder(
     if !state.folders.contains_key(path) {
         let t = token.to_string();
         let roles = state.roles.clone();
-        if let Ok(list) =
-            blocking(move || graph_list_folders(&t, account_id, &roles)).await
-        {
+        if let Ok(list) = blocking(move || graph_list_folders(&t, account_id, &roles)).await {
             state.adopt_folders(&list);
         }
     }
@@ -1410,9 +1828,7 @@ async fn graph_load_folder(
         .ok_or_else(|| format!("unknown folder {path}"))?;
 
     let t = token.to_string();
-    let listed = blocking(move || {
-        graph_list_messages(&t, &gid, account_id, folder_id)
-    }).await?;
+    let listed = blocking(move || graph_list_messages(&t, &gid, account_id, folder_id)).await?;
 
     let mut messages = Vec::with_capacity(listed.len());
     for (m, gid) in listed {
@@ -1492,8 +1908,12 @@ async fn graph_delete_attachment(
             .min_by_key(|a| a["size"].as_u64().unwrap_or(0).abs_diff(size))
             .and_then(|a| a["id"].as_str().map(str::to_string))
             .ok_or_else(|| i18n("The attachment is no longer in the message on the server"))?;
-        graph_delete_req(&token, &format!("{GRAPH_BASE}/me/messages/{gid}/attachments/{aid}"))
-    }).await
+        graph_delete_req(
+            &token,
+            &format!("{GRAPH_BASE}/me/messages/{gid}/attachments/{aid}"),
+        )
+    })
+    .await
 }
 
 /// Fetch a message's raw RFC 822 bytes.
@@ -1551,7 +1971,9 @@ async fn graph_move_uids(
         None => return Err(format!("unknown folder {dest}")),
     };
     for &uid in uids {
-        let Some(gid) = state.uids.get(&uid).cloned() else { continue };
+        let Some(gid) = state.uids.get(&uid).cloned() else {
+            continue;
+        };
         let t = token.clone();
         let url = format!("{GRAPH_BASE}/me/messages/{gid}/move");
         let body = serde_json::json!({ "destinationId": dest_gid });
@@ -1584,13 +2006,10 @@ async fn graph_undo_move(
         .get(path)
         .cloned()
         .ok_or_else(|| format!("unknown folder {path}"))?;
-    let wanted: std::collections::HashSet<&str> =
-        message_ids.iter().map(|s| s.as_str()).collect();
+    let wanted: std::collections::HashSet<&str> = message_ids.iter().map(|s| s.as_str()).collect();
 
     let t = token.clone();
-    let listed = blocking(move || {
-        graph_list_messages(&t, &gid, account_id, folder_id)
-    }).await?;
+    let listed = blocking(move || graph_list_messages(&t, &gid, account_id, folder_id)).await?;
 
     let mut uids = Vec::new();
     for (m, mgid) in listed {
@@ -1664,7 +2083,13 @@ async fn graph_flush_outbox(
             }
             Err(e) => {
                 cache.record_outbox_failure(item.id, &e);
-                emit(WorkerEvent::error(i18n_f("Still could not send “{subject}”: {e}", &[("subject", &item.subject.to_string()), ("e", &e.to_string())])));
+                emit(WorkerEvent::error(i18n_f(
+                    "Still could not send “{subject}”: {e}",
+                    &[
+                        ("subject", &item.subject.to_string()),
+                        ("e", &e.to_string()),
+                    ],
+                )));
                 break;
             }
         }
@@ -1724,7 +2149,9 @@ async fn auto_empty_graph(
     if !auto_empty_due(account, last) {
         return;
     }
-    let folders = cache.map(|c| c.load_folders(account_id)).unwrap_or_default();
+    let folders = cache
+        .map(|c| c.load_folders(account_id))
+        .unwrap_or_default();
     let mut purged_any = false;
     for (kind, role, days) in auto_empty_roles(account) {
         let well_known = match kind {
@@ -1740,9 +2167,14 @@ async fn auto_empty_graph(
         let t = token.to_string();
         let items = blocking(move || graph_paged(&t, &url, GRAPH_INDEX_CAP)).await;
         let ids: Vec<String> = match items {
-            Ok(items) => items.iter().filter_map(|v| v["id"].as_str().map(str::to_string)).collect(),
+            Ok(items) => items
+                .iter()
+                .filter_map(|v| v["id"].as_str().map(str::to_string))
+                .collect(),
             Err(e) => {
-                tracing::warn!("auto-empty: could not list {well_known} on account {account_id}: {e}");
+                tracing::warn!(
+                    "auto-empty: could not list {well_known} on account {account_id}: {e}"
+                );
                 continue;
             }
         };
@@ -1753,8 +2185,7 @@ async fn auto_empty_graph(
         for gid in ids {
             let t = token.to_string();
             let url = format!("{GRAPH_BASE}/me/messages/{gid}");
-            let ok = blocking(move || graph_delete_req(&t, &url)).await
-                .is_ok();
+            let ok = blocking(move || graph_delete_req(&t, &url)).await.is_ok();
             if ok {
                 deleted += 1;
                 let uid = hash_uid(&gid);
@@ -1793,7 +2224,9 @@ async fn emit_graph_body_hits(
     if needles.is_empty() {
         return;
     }
-    let Some((_, gid)) = state.folders.get(path).cloned() else { return };
+    let Some((_, gid)) = state.folders.get(path).cloned() else {
+        return;
+    };
     let listed: std::collections::HashSet<u32> = messages.iter().map(|m| m.uid).collect();
     let mut hits: std::collections::HashMap<u32, Vec<String>> = Default::default();
     for needle in needles {
@@ -1819,7 +2252,11 @@ async fn emit_graph_body_hits(
             Err(e) => tracing::warn!("filter: Graph body search for {needle:?} failed: {e}"),
         }
     }
-    tracing::info!("filter: Graph body search over {} messages hit {}", listed.len(), hits.len());
+    tracing::info!(
+        "filter: Graph body search over {} messages hit {}",
+        listed.len(),
+        hits.len()
+    );
     emit(WorkerEvent::BodyHits { folder_id, hits });
 }
 
@@ -1840,6 +2277,9 @@ mod tests {
         assert_eq!(graph_due(&flag("flagged")), 1_791_172_800);
         assert_eq!(graph_due(&flag("complete")), 0);
         assert_eq!(graph_due(&flag("notFlagged")), 0);
-        assert_eq!(graph_due(&serde_json::json!({ "flagStatus": "flagged" })), 0);
+        assert_eq!(
+            graph_due(&serde_json::json!({ "flagStatus": "flagged" })),
+            0
+        );
     }
 }

@@ -10,13 +10,6 @@ name: Build aarch64 Flatpak
 # project's GPG key. The signing key never leaves the maintainer's machine.
 
 on:
-  push:
-    tags:
-      - 'v*'
-      # The beta channel ships x86_64 only — no ARM build (old vX.Y.Zb
-      # tags and the current vX.Y.Z-beta.N scheme alike).
-      - '!v*b'
-      - '!v*-beta.*'
   workflow_dispatch:
     inputs:
       ref:
