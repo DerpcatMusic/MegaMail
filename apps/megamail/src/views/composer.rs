@@ -21,9 +21,9 @@ use gpui_kit::{
 };
 
 use crate::store::{
-    ComposeDraft, ComposeFont, EmailSignature, MailStore, RichComposeOptions, SendLaterPreset,
-    SignatureStyle, TextAlign, apply_merge_vars, compose_body_to_plain, compose_rich_to_html,
-    parse_mass_recipients,
+    ComposeDraft, ComposeFont, EmailSignature, MailStore, QuickSnippet, RichComposeOptions,
+    SendLaterPreset, SignatureStyle, TextAlign, apply_merge_vars, compose_body_to_plain,
+    compose_rich_to_html, parse_mass_recipients,
 };
 use crate::ui::atoms::{
     action_btn, container_card, hairline_h, hairline_v, kit_btn, pill_tag, row_bond, row_peer,
@@ -117,6 +117,11 @@ pub struct ComposerView {
     sig_company_input: Entity<InputState>,
     sig_website_input: Entity<InputState>,
     sig_tagline_input: Entity<InputState>,
+    sig_raw_html_input: Entity<TextareaState>,
+    // Inline Save-as-Reusable-Template bar
+    show_tpl_save: bool,
+    tpl_save_name_input: Entity<InputState>,
+    tpl_save_default: bool,
     send_later: Option<SendLaterPreset>,
     show_send_later_menu: bool,
     remind_if_no_reply: bool,
@@ -241,6 +246,15 @@ impl ComposerView {
                 .placeholder("Optional sign-off tagline")
                 .default_value(initial_sig.tagline.clone())
         });
+        let sig_raw_html_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("<table>...</table> — paste custom HTML/CSS footer (used when style = Custom HTML)")
+                .default_value(initial_sig.raw_html.clone())
+        });
+        let tpl_save_name_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Template name (e.g. Launch Outreach, Support Reply)")
+        });
 
         if draft.to.trim().is_empty() {
             to_input.update(cx, |s, cx| s.focus(window, cx));
@@ -290,6 +304,10 @@ impl ComposerView {
             sig_company_input,
             sig_website_input,
             sig_tagline_input,
+            sig_raw_html_input,
+            show_tpl_save: false,
+            tpl_save_name_input,
+            tpl_save_default: false,
             send_later: draft.send_later,
             show_send_later_menu: false,
             remind_if_no_reply: draft.remind_if_no_reply,
@@ -320,6 +338,7 @@ impl ComposerView {
         let company = sig.company.clone();
         let site = sig.website.clone();
         let tag = sig.tagline.clone();
+        let raw_html = sig.raw_html.clone();
         self.sig_name_input
             .update(cx, |i, cx| i.set_value(name, window, cx));
         self.sig_full_name_input
@@ -332,6 +351,8 @@ impl ComposerView {
             .update(cx, |i, cx| i.set_value(site, window, cx));
         self.sig_tagline_input
             .update(cx, |i, cx| i.set_value(tag, window, cx));
+        self.sig_raw_html_input
+            .update(cx, |i, cx| i.set_value(raw_html, window, cx));
     }
 
     fn studio_draft_signature(&self, cx: &Context<Self>) -> EmailSignature {
@@ -350,6 +371,7 @@ impl ComposerView {
             website: self.sig_website_input.read(cx).value().to_string(),
             tagline: self.sig_tagline_input.read(cx).value().to_string(),
             accent_hex: self.sig_edit_accent.clone(),
+            raw_html: self.sig_raw_html_input.read(cx).value().to_string(),
         }
     }
 
@@ -557,6 +579,20 @@ fn render_signature_preview(
         (true, true) => String::new(),
     };
 
+    let is_custom_html = sig.style == SignatureStyle::CustomHtml && !sig.raw_html.trim().is_empty();
+    let display_title = if !sig.full_name.trim().is_empty() {
+        sig.full_name.trim().to_owned()
+    } else if is_custom_html {
+        sig.name.clone()
+    } else {
+        "(Your name)".to_owned()
+    };
+    let custom_hint = if is_custom_html {
+        Some("Rich HTML/CSS footer with brand styling (switch to Split / Preview to inspect live render)".to_owned())
+    } else {
+        None
+    };
+
     let mut content = div()
         .flex_1()
         .min_w_0()
@@ -568,11 +604,7 @@ fn render_signature_preview(
                 .text_size(px(tokens.text(TYPE_TITLE_S)))
                 .font_weight(WEIGHT_BOLD)
                 .text_color(tokens.text_primary)
-                .child(if sig.full_name.trim().is_empty() {
-                    "(Your name)".to_owned()
-                } else {
-                    sig.full_name.trim().to_owned()
-                }),
+                .child(display_title),
         )
         .when(!role_line.is_empty(), |el| {
             el.child(
@@ -598,9 +630,20 @@ fn render_signature_preview(
                     .text_color(tokens.text_muted)
                     .child(sig.tagline.trim().to_owned()),
             )
+        })
+        .when_some(custom_hint, |el, hint| {
+            el.child(
+                div()
+                    .text_size(px(tokens.text(TYPE_DETAIL)))
+                    .text_color(tokens.text_muted)
+                    .child(hint),
+            )
         });
 
-    if sig.style == SignatureStyle::AccentBar || sig.style == SignatureStyle::ExecutiveCard {
+    if sig.style == SignatureStyle::AccentBar
+        || sig.style == SignatureStyle::ExecutiveCard
+        || sig.style == SignatureStyle::CustomHtml
+    {
         content = div()
             .flex_1()
             .min_w_0()
@@ -896,34 +939,83 @@ impl Render for ComposerView {
                             })
                     })
                     .child({
+                        let e = entity.clone();
+                        kit_btn("fmt-card", ButtonTone::Quiet, None, Some("Card"), Some("Insert styled CSS callout card (:::card)"))
+                            .xsmall()
+                            .on_click(move |_, window, cx| {
+                                e.update(cx, |this, cx| {
+                                    this.append_snippet("\n:::card\n**Highlight**\nKey details go here.\n:::\n", window, cx);
+                                });
+                            })
+                    })
+                    .child({
+                        let e = entity.clone();
+                        kit_btn("fmt-center-blk", ButtonTone::Quiet, None, Some("Center"), Some("Insert centered CSS section (:::center)"))
+                            .xsmall()
+                            .on_click(move |_, window, cx| {
+                                e.update(cx, |this, cx| {
+                                    this.append_snippet("\n:::center\nCentered text or CTA\n:::\n", window, cx);
+                                });
+                            })
+                    })
+                    .child({
                         let snips = snippets.clone();
                         let e_sn = entity.clone();
-                        kit_btn("fmt-snippets", ButtonTone::Quiet, None, Some("Templates"), Some("Insert reusable snippet"))
+                        let e_save_open = entity.clone();
+                        kit_btn("fmt-snippets", ButtonTone::Quiet, None, Some("Templates"), Some("Insert or save reusable email body template"))
                             .xsmall()
                             .dropdown_caret(true)
                             .dropdown_menu(move |mut menu, _window, _cx| {
                                 for sn in &snips {
-                                    let body = sn.body.clone();
-                                    let subj = sn.subject.clone();
+                                    let sn_clone = sn.clone();
                                     let e_p = e_sn.clone();
                                     menu = menu.item(
                                         PopupMenuItem::new(sn.name.clone()).on_click(
                                             move |_, window, cx| {
-                                                let body = body.clone();
-                                                let subj = subj.clone();
+                                                let sn_c = sn_clone.clone();
                                                 e_p.update(cx, |this, cx| {
-                                                    if this.subject_input.read(cx).value().trim().is_empty() {
+                                                    if this.subject_input.read(cx).value().trim().is_empty()
+                                                        && !sn_c.subject.trim().is_empty()
+                                                    {
+                                                        let subj = sn_c.subject.clone();
                                                         this.subject_input.update(cx, |i, cx| {
                                                             i.set_value(subj, window, cx);
                                                         });
                                                     }
-                                                    this.append_snippet(&body, window, cx);
+                                                    this.align = sn_c.align;
+                                                    this.font = sn_c.font;
+                                                    if sn_c.font_size_px >= 11 {
+                                                        this.font_size_px = sn_c.font_size_px.clamp(12, 22);
+                                                    }
+                                                    if sn_c.body.trim_start().starts_with('<')
+                                                        && this.body_input.read(cx).value().trim().is_empty()
+                                                    {
+                                                        let b = sn_c.body.clone();
+                                                        this.body_input.update(cx, |i, cx| {
+                                                            i.set_value(b, window, cx);
+                                                        });
+                                                        this.view_mode = ComposerViewMode::SplitLive;
+                                                        this.preview_rev = this.preview_rev.wrapping_add(1);
+                                                        cx.notify();
+                                                    } else {
+                                                        this.append_snippet(&sn_c.body, window, cx);
+                                                    }
                                                 });
                                             },
                                         ),
                                     );
                                 }
-                                menu
+                                let e_so = e_save_open.clone();
+                                menu.separator().item(
+                                    PopupMenuItem::new("Save current body as Template…")
+                                        .icon(icons::compose())
+                                        .on_click(move |_, _, cx| {
+                                            e_so.update(cx, |this, cx| {
+                                                this.show_tpl_save = !this.show_tpl_save;
+                                                cx.notify();
+                                            });
+                                        }),
+                                )
                             })
                     })
                     .child({
@@ -1249,6 +1341,35 @@ impl Render for ComposerView {
                                     .child(Input::new(&self.sig_tagline_input).appearance(false).bordered(false)),
                             ),
                     )
+                    .when(self.sig_edit_style == SignatureStyle::CustomHtml, |el| {
+                        el.child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .text_size(px(tokens.text(TYPE_DETAIL)))
+                                        .text_color(tokens.text_muted)
+                                        .child("Custom HTML/CSS Footer Source (supports inline CSS, tables, images & data-URI logos):"),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .rounded(px(RADIUS_MD))
+                                        .bg(tokens.surface(SurfaceLayer::Layer2))
+                                        .border_1()
+                                        .border_color(tokens.border)
+                                        .child(
+                                            Textarea::new(&self.sig_raw_html_input)
+                                                .appearance(false)
+                                                .bordered(false)
+                                                .h(px(96.0)),
+                                        ),
+                                ),
+                        )
+                    })
                     .child(
                         div()
                             .w_full()
@@ -1606,11 +1727,24 @@ impl Render for ComposerView {
                                                                 let id = aid.clone();
                                                                 e_set.update(cx, |this, cx| {
                                                                     this.account_id = id.clone();
-                                                                    this.signature_id = this
-                                                                        .store
-                                                                        .read(cx)
+                                                                    let store_r = this.store.read(cx);
+                                                                    this.signature_id = store_r
                                                                         .default_signature_for(&id)
                                                                         .map(|s| s.id.clone());
+                                                                    let default_tpl = store_r
+                                                                        .default_snippet_for(&id)
+                                                                        .cloned();
+                                                                    let _ = store_r;
+                                                                    if this.body_input.read(cx).value().trim().is_empty()
+                                                                        && let Some(tpl) = default_tpl
+                                                                    {
+                                                                        this.align = tpl.align;
+                                                                        this.font = tpl.font;
+                                                                        if tpl.font_size_px >= 11 {
+                                                                            this.font_size_px = tpl.font_size_px.clamp(12, 22);
+                                                                        }
+                                                                    }
+                                                                    this.preview_rev = this.preview_rev.wrapping_add(1);
                                                                     cx.notify();
                                                                 });
                                                             }),
@@ -1797,6 +1931,138 @@ impl Render for ComposerView {
                     .child(hairline_h(&tokens))
                     .when_some(sig_studio, |el, panel| {
                         el.child(panel).child(hairline_h(&tokens))
+                    })
+                    .when(self.show_tpl_save, |el| {
+                        let e_def = entity.clone();
+                        let e_save_tpl = entity.clone();
+                        let e_cancel_tpl = entity.clone();
+                        let make_def = self.tpl_save_default;
+                        el.child(
+                            div()
+                                .w_full()
+                                .px(px(SP_12))
+                                .py(px(SP_8))
+                                .bg(tokens.surface(SurfaceLayer::Layer1))
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(SP_8))
+                                .child(
+                                    div()
+                                        .text_size(px(tokens.text(TYPE_DETAIL)))
+                                        .font_weight(WEIGHT_BOLD)
+                                        .text_color(tokens.text_primary)
+                                        .child("Save Reusable Body:"),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(200.0))
+                                        .px(px(SP_8))
+                                        .rounded(px(RADIUS_MD))
+                                        .bg(tokens.surface(SurfaceLayer::Layer2))
+                                        .border_1()
+                                        .border_color(tokens.border)
+                                        .child(
+                                            Input::new(&self.tpl_save_name_input)
+                                                .appearance(false)
+                                                .bordered(false),
+                                        ),
+                                )
+                                .child(action_btn(
+                                    "tpl-save-default-toggle",
+                                    &tokens,
+                                    ButtonTone::Secondary,
+                                    None,
+                                    Some(if make_def {
+                                        "Auto-fill for this account ✓"
+                                    } else {
+                                        "Auto-fill on Compose"
+                                    }),
+                                    Some("Automatically pre-fill this body every time you compose from this account"),
+                                    make_def,
+                                    move |_, cx| {
+                                        e_def.update(cx, |this, cx| {
+                                            this.tpl_save_default = !this.tpl_save_default;
+                                            cx.notify();
+                                        });
+                                    },
+                                ))
+                                .child(
+                                    kit_btn(
+                                        "tpl-save-commit",
+                                        ButtonTone::Accent,
+                                        Some(icons::check()),
+                                        Some("Save Template"),
+                                        Some("Save current body + formatting as reusable template"),
+                                    )
+                                    .xsmall()
+                                    .on_click(move |_, window, cx| {
+                                        e_save_tpl.update(cx, |this, cx| {
+                                            let raw_name = this
+                                                .tpl_save_name_input
+                                                .read(cx)
+                                                .value()
+                                                .trim()
+                                                .to_owned();
+                                            let name = if raw_name.is_empty() {
+                                                "Reusable Body".to_owned()
+                                            } else {
+                                                raw_name
+                                            };
+                                            let id = format!(
+                                                "tpl-{}",
+                                                std::time::SystemTime::now()
+                                                    .duration_since(std::time::UNIX_EPOCH)
+                                                    .map(|d| d.as_secs())
+                                                    .unwrap_or(1)
+                                            );
+                                            let tpl = QuickSnippet {
+                                                id: id.clone(),
+                                                name,
+                                                subject: this.subject_input.read(cx).value().to_string(),
+                                                body: this.body_input.read(cx).value().to_string(),
+                                                align: this.align,
+                                                font: this.font,
+                                                font_size_px: this.font_size_px,
+                                                text_color_hex: this.text_color_hex.clone(),
+                                            };
+                                            let acc = this.account_id.clone();
+                                            let set_def = this.tpl_save_default;
+                                            this.store.update(cx, |s, cx| {
+                                                s.save_snippet(tpl);
+                                                if set_def {
+                                                    s.set_default_snippet(&acc, Some(id));
+                                                }
+                                                cx.notify();
+                                            });
+                                            this.tpl_save_name_input
+                                                .update(cx, |i, cx| i.set_value("", window, cx));
+                                            this.show_tpl_save = false;
+                                            this.tpl_save_default = false;
+                                            cx.notify();
+                                        });
+                                    }),
+                                )
+                                .child(
+                                    kit_btn(
+                                        "tpl-save-cancel",
+                                        ButtonTone::Quiet,
+                                        Some(icons::close()),
+                                        None,
+                                        Some("Cancel"),
+                                    )
+                                    .xsmall()
+                                    .on_click(move |_, _, cx| {
+                                        e_cancel_tpl.update(cx, |this, cx| {
+                                            this.show_tpl_save = false;
+                                            cx.notify();
+                                        });
+                                    }),
+                                ),
+                        )
+                        .child(hairline_h(&tokens))
                     })
                     .when_some(attachment_strip, |el, strip| {
                         el.child(strip).child(hairline_h(&tokens))

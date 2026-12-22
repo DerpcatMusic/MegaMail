@@ -13,8 +13,8 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
-    ParentElement as _, Pixels, Render, ScrollStrategy, Size, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Window, div, px, size,
+    ParentElement as _, Pixels, Render, ScrollStrategy, SharedString, Size,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px, size,
 };
 
 use crate::store::{
@@ -27,7 +27,7 @@ use crate::ui::atoms::{
 };
 use crate::ui::icons;
 use crate::ui::tokens::{
-    ButtonTone, RADIUS_MD, RADIUS_PILL, RADIUS_SM, S2Tokens, SP_4, SP_6, SP_8, SP_12, SurfaceLayer,
+    ButtonTone, RADIUS_MD, RADIUS_PILL, S2Tokens, SP_4, SP_6, SP_8, SP_12, SurfaceLayer,
     TYPE_BODY_S, TYPE_DETAIL, TYPE_TITLE_S, WEIGHT_BOLD, WEIGHT_MEDIUM, WEIGHT_REGULAR,
 };
 
@@ -447,35 +447,19 @@ fn render_thread_row(
         format!(" — {}", row.snippet.trim())
     };
 
-    // Multi-select checkbox (visible when checked, when any row is checked, or on row hover)
-    let checkbox = div()
+    // Avatar/Logo <-> Checkbox morph: checkbox stays completely hidden until the user
+    // hovers directly over the sender avatar/logo (or the row is checked / bulk-select active).
+    let avatar_sz = tokens.avatar_row_size();
+    let avatar_group: SharedString = format!("row-avatar-{idx}").into();
+    let show_checkbox_always = checked || any_checked;
+    let avatar_checkbox_slot = div()
         .id(("row-check", idx))
-        .w(px(16.0))
-        .h(px(16.0))
+        .group(avatar_group.clone())
+        .relative()
+        .w(px(avatar_sz))
+        .h(px(avatar_sz))
         .flex_shrink_0()
-        .rounded(px(RADIUS_SM))
-        .border_1()
-        .border_color(if checked {
-            tokens.accent
-        } else {
-            tokens.border_strong
-        })
-        .bg(if checked {
-            tokens.accent
-        } else {
-            tokens.surface(SurfaceLayer::Layer2)
-        })
-        .flex()
-        .items_center()
-        .justify_center()
         .cursor_pointer()
-        .when(!checked && !any_checked, |el| {
-            el.opacity(0.35)
-                .group_hover(group_name.clone(), |s| s.opacity(1.0))
-        })
-        .when(checked, |el| {
-            el.child(icons::icon(icons::check(), 11.0, tokens.on_accent))
-        })
         .on_click(move |ev, _, cx| {
             cx.stop_propagation();
             let shift = ev.modifiers().shift;
@@ -487,7 +471,52 @@ fn render_thread_row(
                 }
                 cx.notify();
             });
-        });
+        })
+        // Underlying sender logo / avatar (fades out when checkbox takes over)
+        .child(
+            div()
+                .w_full()
+                .h_full()
+                .when(show_checkbox_always, |el| el.opacity(0.0))
+                .when(!show_checkbox_always, |el| {
+                    el.group_hover(avatar_group.clone(), |s| s.opacity(0.0))
+                })
+                .child(sender_avatar(
+                    tokens,
+                    &row.sender_name,
+                    &row.sender_email,
+                    row.avatar_path.as_deref(),
+                    avatar_sz,
+                )),
+        )
+        // Checkbox overlay: 0% opacity by default, reveals cleanly on avatar hover or when active
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .rounded(px(RADIUS_PILL))
+                .bg(if checked {
+                    tokens.accent
+                } else {
+                    tokens.surface(SurfaceLayer::Layer2)
+                })
+                .border_1()
+                .border_color(if checked {
+                    tokens.accent
+                } else {
+                    tokens.border_strong
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(!show_checkbox_always, |el| {
+                    el.opacity(0.0)
+                        .group_hover(avatar_group.clone(), |s| s.opacity(1.0))
+                })
+                .when(checked, |el| {
+                    el.child(icons::icon(icons::check(), 13.0, tokens.on_accent))
+                }),
+        );
 
     div()
         .id(("thread-row", idx))
@@ -529,19 +558,12 @@ fn render_thread_row(
                 cx.emit(ThreadListEvent::OpenThread(tid_click.clone()));
             });
         })
-        // Gestalt leading group: checkbox + conditional unread dot (no dead gap on read rows!) + avatar
+        // Gestalt leading group: conditional unread dot (no dead gap on read rows!) + avatar/checkbox morph
         .child(
             row_bond(tokens)
                 .flex_shrink_0()
-                .child(checkbox)
                 .when(row.unread, |el| el.child(status_dot(tokens)))
-                .child(sender_avatar(
-                    tokens,
-                    &row.sender_name,
-                    &row.sender_email,
-                    row.avatar_path.as_deref(),
-                    tokens.avatar_row_size(),
-                )),
+                .child(avatar_checkbox_slot),
         )
         // Tightly bonded 2-line content column (sender+meta tightly coupled to subject+snippet)
         .child(
