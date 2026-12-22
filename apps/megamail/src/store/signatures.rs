@@ -544,10 +544,10 @@ impl SignatureStore {
             signatures: vec![
                 EmailSignature {
                     id: "sig-accent".into(),
-                    name: "Studio Accent".into(),
+                    name: "Studio Executive".into(),
                     style: SignatureStyle::AccentBar,
                     full_name: display_name.clone(),
-                    role: "Founder & Audio Engineer".into(),
+                    role: "Founder".into(),
                     company: String::new(),
                     website: site.clone(),
                     tagline: String::new(),
@@ -562,13 +562,13 @@ impl SignatureStore {
                     role: "Creative Director".into(),
                     company: String::new(),
                     website: site.clone(),
-                    tagline: "Sent via MegaMail".into(),
+                    tagline: String::new(),
                     accent_hex: "#1473E6".into(),
                     raw_html: String::new(),
                 },
                 EmailSignature {
                     id: "sig-minimal".into(),
-                    name: "Minimal Sign-off".into(),
+                    name: "Clean Minimal".into(),
                     style: SignatureStyle::Minimal,
                     full_name: display_name,
                     role: String::new(),

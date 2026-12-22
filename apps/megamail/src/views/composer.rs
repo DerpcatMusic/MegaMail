@@ -27,8 +27,8 @@ use gpui_kit::{
 
 use crate::store::{
     ComposeDraft, ComposeFont, EmailSignature, MailStore, QuickSnippet, RichComposeOptions,
-    SendLaterPreset, SignatureStyle, TextAlign, apply_merge_vars, compose_body_to_plain,
-    compose_rich_to_html, parse_mass_recipients,
+    SendLaterPreset, TextAlign, apply_merge_vars, compose_body_to_plain, compose_rich_to_html,
+    parse_mass_recipients,
 };
 use crate::ui::atoms::{
     DialogAlign, DialogBodyMode, DialogConfig, DialogHeight, action_btn, dialog_bounds,
@@ -40,13 +40,14 @@ use crate::ui::motion;
 use crate::ui::tokens::{
     ButtonTone, RADIUS_MD, RADIUS_PILL, S2Tokens, SP_4, SP_6, SP_8, SP_12, SurfaceLayer,
     TYPE_BODY_S, TYPE_DETAIL, TYPE_TITLE_M, TYPE_TITLE_S, WEIGHT_BOLD, WEIGHT_MEDIUM,
-    parse_css_color,
 };
 use crate::views::blitz_pane::{
     RenderedTile, blitz_cache_key, lookup_cached_snapshot, render_static_preview_tiles,
 };
 use crate::views::format_bytes;
-use crate::views::signature_editor::{SignatureForm, make_timestamp_id};
+use crate::views::signature_editor::{
+    SignatureForm, make_timestamp_id, render_live_signature_surface,
+};
 
 /// Events emitted by [`ComposerView`] to [`WorkspaceView`].
 #[derive(Clone, Debug)]
@@ -174,6 +175,7 @@ pub struct ComposerView {
     text_color_hex: Option<String>,
     attachments: Vec<String>,
     signature_id: Option<String>,
+    sig_footer_dark: bool,
     show_sig_studio: bool,
     sig_form: SignatureForm,
     show_tpl_save: bool,
@@ -284,6 +286,7 @@ impl ComposerView {
 
         let obs = cx.observe(&store, |_, _, cx| cx.notify());
 
+        let wide_viewport = f32::from(window.viewport_size().width) >= 960.0;
         Self {
             focus_handle: cx.focus_handle(),
             store,
@@ -300,7 +303,7 @@ impl ComposerView {
             mass_mode,
             mass_recipients_input,
             show_cc_bcc,
-            view_mode: if mass_mode {
+            view_mode: if mass_mode || wide_viewport {
                 ComposerViewMode::SplitLive
             } else {
                 ComposerViewMode::Write
@@ -311,6 +314,7 @@ impl ComposerView {
             text_color_hex: draft.text_color_hex,
             attachments: draft.attachments,
             signature_id: draft.signature_id,
+            sig_footer_dark: false,
             show_sig_studio: false,
             sig_form,
             show_tpl_save: false,
@@ -602,123 +606,63 @@ fn field_row(tokens: &S2Tokens, label: &str, input: &Entity<InputState>) -> gpui
 fn render_signature_preview(
     tokens: &S2Tokens,
     sig: &EmailSignature,
+    preview_width: f32,
+    scale: f32,
+    dark_preview: bool,
     entity: Entity<ComposerView>,
 ) -> gpui_kit::Div {
-    let accent = parse_css_color(&sig.accent_hex).unwrap_or(tokens.accent);
-    let role_line = match (sig.role.trim().is_empty(), sig.company.trim().is_empty()) {
-        (false, false) => format!("{} · {}", sig.role.trim(), sig.company.trim()),
-        (false, true) => sig.role.trim().to_owned(),
-        (true, false) => sig.company.trim().to_owned(),
-        (true, true) => String::new(),
-    };
-    let is_custom_html = sig.style == SignatureStyle::CustomHtml && !sig.raw_html.trim().is_empty();
-    let display_title = if !sig.full_name.trim().is_empty() {
-        sig.full_name.trim().to_owned()
-    } else if is_custom_html {
-        sig.name.clone()
-    } else {
-        "(Your name)".to_owned()
-    };
-
-    let mut content = div()
-        .flex_1()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .gap(px(2.0))
-        .child(
-            div()
-                .text_size(px(tokens.text(TYPE_TITLE_S)))
-                .font_weight(WEIGHT_BOLD)
-                .text_color(tokens.text_primary)
-                .child(display_title),
-        )
-        .when(!role_line.is_empty(), |el| {
-            el.child(
-                div()
-                    .text_size(px(tokens.text(TYPE_DETAIL)))
-                    .text_color(tokens.text_secondary)
-                    .child(role_line),
-            )
-        })
-        .when(!sig.website.trim().is_empty(), |el| {
-            el.child(
-                div()
-                    .text_size(px(tokens.text(TYPE_DETAIL)))
-                    .font_weight(WEIGHT_MEDIUM)
-                    .text_color(accent)
-                    .child(sig.website.trim().to_owned()),
-            )
-        })
-        .when(!sig.tagline.trim().is_empty(), |el| {
-            el.child(
-                div()
-                    .text_size(px(tokens.text(TYPE_DETAIL)))
-                    .text_color(tokens.text_muted)
-                    .child(sig.tagline.trim().to_owned()),
-            )
-        })
-        .when(is_custom_html, |el| {
-            el.child(
-                div()
-                    .text_size(px(tokens.text(TYPE_DETAIL)))
-                    .text_color(tokens.text_muted)
-                    .child("Rich HTML/CSS footer with brand styling (switch to Split / Preview to inspect live render)"),
-            )
-        });
-
-    if matches!(
-        sig.style,
-        SignatureStyle::AccentBar | SignatureStyle::ExecutiveCard | SignatureStyle::CustomHtml
-    ) {
-        content = div()
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .flex_row()
-            .items_stretch()
-            .gap(px(10.0))
-            .child(div().w(px(3.0)).rounded(px(RADIUS_PILL)).bg(accent))
-            .child(content);
-    }
-
     let sig_edit = sig.clone();
     let e_edit = entity.clone();
+    let e_dark = entity.clone();
 
-    div()
+    let header_bar = div()
         .w_full()
-        .flex_shrink_0()
-        .px(px(SP_12))
-        .py(px(SP_8))
-        .rounded(px(RADIUS_MD))
-        .bg(if sig.style == SignatureStyle::ExecutiveCard {
-            tokens.surface(SurfaceLayer::Layer1)
-        } else {
-            tokens.surface(SurfaceLayer::Layer2)
-        })
-        .border_1()
-        .border_color(tokens.border)
         .flex()
         .flex_row()
-        .items_start()
+        .items_center()
         .justify_between()
         .gap(px(SP_8))
-        .child(content)
         .child(
             row_bond(tokens)
+                .child(
+                    div()
+                        .text_size(px(tokens.text(TYPE_DETAIL)))
+                        .font_weight(WEIGHT_MEDIUM)
+                        .text_color(tokens.text_muted)
+                        .child("FOOTER"),
+                )
                 .child(pill_tag(
                     tokens,
                     tokens.gray_100,
-                    tokens.text_muted,
+                    tokens.text_secondary,
                     sig.name.clone(),
-                ))
+                )),
+        )
+        .child(
+            row_bond(tokens)
+                .child(
+                    kit_btn(
+                        "sig-preview-paper-toggle",
+                        ButtonTone::Quiet,
+                        None,
+                        Some(if dark_preview { "Dark" } else { "Light" }),
+                        Some("Toggle light vs dark email paper preview for footer"),
+                    )
+                    .xsmall()
+                    .on_click(move |_, _, cx| {
+                        e_dark.update(cx, |this, cx| {
+                            this.sig_footer_dark = !this.sig_footer_dark;
+                            cx.notify();
+                        });
+                    }),
+                )
                 .child(
                     kit_btn(
                         "sig-preview-edit",
                         ButtonTone::Quiet,
                         Some(icons::sliders()),
-                        None,
-                        Some("Customize signature"),
+                        Some("Edit"),
+                        Some("Customize signature in live studio"),
                     )
                     .xsmall()
                     .on_click(move |_, window, cx| {
@@ -746,7 +690,31 @@ fn render_signature_preview(
                         });
                     }),
                 ),
-        )
+        );
+
+    let live_surface = render_live_signature_surface(
+        sig,
+        tokens,
+        preview_width,
+        scale,
+        dark_preview,
+        190.0,
+    );
+
+    div()
+        .w_full()
+        .flex_shrink_0()
+        .px(px(SP_8))
+        .py(px(SP_6))
+        .rounded(px(RADIUS_MD))
+        .bg(tokens.surface(SurfaceLayer::Layer1))
+        .border_1()
+        .border_color(tokens.border)
+        .flex()
+        .flex_col()
+        .gap(px(SP_6))
+        .child(header_bar)
+        .child(live_surface)
 }
 
 impl Render for ComposerView {
@@ -1234,7 +1202,30 @@ impl Render for ComposerView {
                                 ),
                         ),
                 )
-                .child(self.sig_form.render_fields(&tokens, 96.0))
+                .child({
+                    let e_dk = entity.clone();
+                    let e_cd = entity.clone();
+                    self.sig_form.render_live_studio(
+                        "composer-sig-live",
+                        &tokens,
+                        window,
+                        cx,
+                        (dialog_w - 64.0).clamp(360.0, 720.0),
+                        110.0,
+                        move |cx| {
+                            e_dk.update(cx, |this, cx| {
+                                this.sig_form.preview_dark = !this.sig_form.preview_dark;
+                                cx.notify();
+                            });
+                        },
+                        move |cx| {
+                            e_cd.update(cx, |this, cx| {
+                                this.sig_form.show_html_code = !this.sig_form.show_html_code;
+                                cx.notify();
+                            });
+                        },
+                    )
+                })
                 .child(
                     div()
                         .w_full()
@@ -1540,9 +1531,16 @@ impl Render for ComposerView {
                     )
             }
             ComposerViewMode::Write => {
-                let sig_card = active_sig
-                    .as_ref()
-                    .map(|sig| render_signature_preview(&tokens, sig, entity.clone()));
+                let sig_card = active_sig.as_ref().map(|sig| {
+                    render_signature_preview(
+                        &tokens,
+                        sig,
+                        (dialog_w - 64.0).clamp(360.0, 760.0),
+                        window.scale_factor(),
+                        self.sig_footer_dark,
+                        entity.clone(),
+                    )
+                });
                 div()
                     .id("composer-write-pane")
                     .flex_1()
@@ -1667,24 +1665,24 @@ impl Render for ComposerView {
                     .child({
                         let e = entity.clone();
                         let mass = self.mass_mode;
-                        action_btn(
+                        kit_btn(
                             "composer-mass-toggle",
-                            &tokens,
                             ButtonTone::Secondary,
-                            None,
+                            Some(icons::send()),
                             Some(if mass { "Mass Send ✓" } else { "Mass Send" }),
                             Some("Individualized 1:1 mail-merge with {{first_name}}"),
-                            mass,
-                            move |_, cx| {
-                                e.update(cx, |this, cx| {
-                                    this.mass_mode = !this.mass_mode;
-                                    if this.mass_mode {
-                                        this.view_mode = ComposerViewMode::SplitLive;
-                                    }
-                                    cx.notify();
-                                });
-                            },
                         )
+                        .xsmall()
+                        .selected(mass)
+                        .on_click(move |_, _, cx| {
+                            e.update(cx, |this, cx| {
+                                this.mass_mode = !this.mass_mode;
+                                if this.mass_mode {
+                                    this.view_mode = ComposerViewMode::SplitLive;
+                                }
+                                cx.notify();
+                            });
+                        })
                     })
                     .child({
                         let e = entity.clone();

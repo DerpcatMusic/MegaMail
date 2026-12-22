@@ -26,9 +26,7 @@ use crate::ui::motion;
 use crate::ui::tokens::{
     ButtonTone, RADIUS_MD, S2Tokens, SurfaceLayer, TYPE_DETAIL, TYPE_TITLE_M, WEIGHT_BOLD,
 };
-use crate::views::command_palette::{
-    CommandPaletteView, PaletteCommand, PaletteEvent, STATIC_COMMANDS,
-};
+use crate::views::command_palette::{CommandPaletteView, PaletteCommand, PaletteEvent};
 use crate::views::composer::{ComposerEvent, ComposerView};
 use crate::views::files_view::{FilesEvent, FilesView};
 use crate::views::nav_rail::{NavEvent, NavRailView};
@@ -637,17 +635,16 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) -> Stateful<gpui_kit::Div> {
         let ws = cx.entity();
-        let mut entries: Vec<(&'static str, &'static str)> = vec![
-            ("Next / Previous thread", "J / K"),
-            ("Open / Clear selection / Back", "Enter / Esc"),
-            ("Search mail", "/"),
-            ("Command palette", "Ctrl+K"),
-        ];
-        entries.extend(
-            STATIC_COMMANDS
-                .iter()
-                .filter_map(|s| s.shortcut.map(|k| (s.label, k))),
-        );
+        let prefs = self.store.read(cx).prefs().clone();
+        let entries: Vec<(&'static str, String)> = crate::views::KEYBIND_SPECS
+            .iter()
+            .map(|spec| {
+                let raw = prefs
+                    .effective_shortcut(spec.id, Some(spec.default_key))
+                    .unwrap_or_else(|| spec.default_key.to_owned());
+                (spec.label, crate::views::display_keystroke(&raw))
+            })
+            .collect();
 
         let header = div()
             .w_full()
@@ -702,7 +699,7 @@ impl WorkspaceView {
                             .text_color(tokens.text_secondary)
                             .child(desc),
                     )
-                    .child(kbd_hint(tokens, keys)),
+                    .child(kbd_hint(tokens, &keys)),
             );
         }
 

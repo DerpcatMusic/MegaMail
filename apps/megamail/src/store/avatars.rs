@@ -149,24 +149,6 @@ fn is_valid_cached_file(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() > MIN_PNG_BYTES)
 }
 
-/// Return an already-cached avatar PNG path for `email` without hitting the network.
-/// Checks non-shared domain logo first, then Gravatar cache.
-pub fn cached_avatar_path(email: &str) -> Option<PathBuf> {
-    if let Some(org) = organization_domain(email)
-        && !is_shared_domain(&org)
-        && let Some(path) = logo_cache_path(&org)
-        && is_valid_cached_file(&path)
-    {
-        return Some(path);
-    }
-    if let Some(path) = gravatar_cache_path(email)
-        && is_valid_cached_file(&path)
-    {
-        return Some(path);
-    }
-    None
-}
-
 fn recently_missed(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|meta| {
         meta.len() == 0

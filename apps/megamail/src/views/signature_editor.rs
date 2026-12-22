@@ -8,14 +8,16 @@ use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Div, Entity, InteractiveElement as _, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    StatefulInteractiveElement as _, Styled as _, Window, div, img, px,
 };
 
 use crate::store::{ComposeFont, EmailSignature, QuickSnippet, SignatureStyle, TextAlign};
 use crate::ui::atoms::{action_btn, input_shell, row_bond, row_peer};
 use crate::ui::tokens::{
-    ButtonTone, RADIUS_PILL, S2Tokens, SP_4, SP_6, TYPE_DETAIL, parse_css_color,
+    ButtonTone, RADIUS_MD, RADIUS_PILL, S2Tokens, SP_4, SP_6, SP_8, SP_12, SurfaceLayer,
+    TYPE_DETAIL, ThemeMode, WEIGHT_MEDIUM, parse_css_color,
 };
+use crate::views::blitz_pane::render_static_preview_tiles;
 
 /// Curated email-safe brand accent swatches shared by Signature Studio & Settings.
 pub const SIG_ACCENT_HEXES: [&str; 6] = [
@@ -52,11 +54,72 @@ pub fn signature_subtitle(sig: &EmailSignature) -> String {
     }
 }
 
+/// Render a real pixel-accurate Blitz HTML/CSS preview of an [`EmailSignature`]
+/// (including embedded PNG/SVG logos, brand colors, tables, and borders) inside a
+/// clean paper-light or auto-dark card. Uses the global Blitz LRU cache (`< 0.05ms` hit).
+pub fn render_live_signature_surface(
+    sig: &EmailSignature,
+    tokens: &S2Tokens,
+    css_width: f32,
+    scale: f32,
+    dark_preview: bool,
+    max_height_px: f32,
+) -> Div {
+    let raw_html = sig.to_html();
+    let wrapped = format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><style>\
+         html, body {{ margin: 0; padding: 10px 14px; background: #FFFFFF; color: #18181B; \
+           font-family: -apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', system-ui, sans-serif; \
+           font-size: 13.5px; line-height: 1.45; }}\
+         body > div:first-child {{ margin-top: 0 !important; }}\
+         img {{ max-width: 100%; height: auto; }}\
+         </style></head><body>{raw_html}</body></html>"
+    );
+    let tiles = render_static_preview_tiles(
+        &wrapped,
+        css_width.clamp(320.0, 760.0),
+        scale.clamp(1.0, 2.5),
+        dark_preview,
+        tokens.blitz_theme(),
+    );
+
+    let paper_bg = if dark_preview {
+        tokens.surface(SurfaceLayer::Layer2)
+    } else {
+        S2Tokens::for_mode(ThemeMode::Light).surface(SurfaceLayer::Layer2)
+    };
+
+    let mut tile_col = div().w_full().flex().flex_col();
+    for tile in tiles {
+        let w = tile.css_w;
+        let h = tile.css_h;
+        tile_col = tile_col.child(
+            img(tile.image)
+                .w(px(w))
+                .h(px(h))
+                .max_w_full()
+                .flex_shrink_0(),
+        );
+    }
+
+    div()
+        .w_full()
+        .max_h(px(max_height_px))
+        .overflow_hidden()
+        .rounded(px(RADIUS_MD))
+        .bg(paper_bg)
+        .border_1()
+        .border_color(tokens.border)
+        .child(tile_col)
+}
+
 /// Shared form controller for creating and editing structured or custom HTML signatures.
 pub struct SignatureForm {
     pub sig_edit_id: Option<String>,
     pub style: SignatureStyle,
     pub accent_hex: String,
+    pub preview_dark: bool,
+    pub show_html_code: bool,
     name: Entity<InputState>,
     full_name: Entity<InputState>,
     role: Entity<InputState>,
@@ -83,6 +146,8 @@ impl SignatureForm {
             sig_edit_id: None,
             style: SignatureStyle::AccentBar,
             accent_hex: SIG_ACCENT_HEXES[0].to_owned(),
+            preview_dark: false,
+            show_html_code: false,
             name,
             full_name,
             role,
@@ -97,6 +162,7 @@ impl SignatureForm {
     pub fn load(&mut self, sig: &EmailSignature, window: &mut Window, cx: &mut App) {
         self.sig_edit_id = Some(sig.id.clone());
         self.style = sig.style;
+        self.show_html_code = sig.style == SignatureStyle::CustomHtml;
         self.accent_hex = sig.accent_hex.clone();
         let (n, f, r, c, w, t, h) = (
             sig.name.clone(),
@@ -215,6 +281,128 @@ impl SignatureForm {
                     .child("Accent:"),
             )
             .child(swatches)
+    }
+
+    /// Render live Blitz visual preview card (with Light/Dark + Show HTML code toggles)
+    /// directly ABOVE structured fields & HTML/CSS source editor.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_live_studio(
+        &self,
+        id_prefix: &'static str,
+        tokens: &S2Tokens,
+        window: &Window,
+        cx: &App,
+        preview_width: f32,
+        html_editor_h: f32,
+        on_toggle_dark: impl Fn(&mut App) + 'static,
+        on_toggle_code: impl Fn(&mut App) + 'static,
+    ) -> Div {
+        let live_sig = self.to_signature(cx);
+        let scale = window.scale_factor();
+        let dark = self.preview_dark;
+        let show_code = self.show_html_code || self.style == SignatureStyle::CustomHtml;
+
+        let preview_header = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(SP_8))
+            .child(
+                div()
+                    .text_size(px(tokens.text(TYPE_DETAIL)))
+                    .font_weight(WEIGHT_MEDIUM)
+                    .text_color(tokens.text_secondary)
+                    .child("LIVE EMAIL PREVIEW"),
+            )
+            .child(
+                row_bond(tokens)
+                    .child(action_btn(
+                        (id_prefix, 100usize),
+                        tokens,
+                        ButtonTone::Quiet,
+                        None,
+                        Some(if dark { "Dark Paper" } else { "Light Paper" }),
+                        Some("Preview how signature looks on light vs dark email clients"),
+                        dark,
+                        move |_, cx| on_toggle_dark(cx),
+                    ))
+                    .child(action_btn(
+                        (id_prefix, 101usize),
+                        tokens,
+                        ButtonTone::Quiet,
+                        None,
+                        Some(if show_code { "Hide HTML" } else { "HTML Code" }),
+                        Some("Show or edit raw HTML/CSS signature code"),
+                        show_code,
+                        move |_, cx| on_toggle_code(cx),
+                    )),
+            );
+
+        let preview_card = render_live_signature_surface(
+            &live_sig,
+            tokens,
+            preview_width,
+            scale,
+            dark,
+            240.0,
+        );
+
+        let mut col = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(SP_8))
+            .child(
+                div()
+                    .w_full()
+                    .p(px(SP_8))
+                    .rounded(px(RADIUS_MD))
+                    .bg(tokens.surface(SurfaceLayer::Layer1))
+                    .border_1()
+                    .border_color(tokens.border)
+                    .flex()
+                    .flex_col()
+                    .gap(px(SP_6))
+                    .child(preview_header)
+                    .child(preview_card),
+            )
+            .child(self.render_fields(tokens, html_editor_h));
+
+        if show_code && self.style != SignatureStyle::CustomHtml {
+            let generated = live_sig.to_html();
+            col = col.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(SP_4))
+                    .child(
+                        div()
+                            .text_size(px(tokens.text(TYPE_DETAIL)))
+                            .text_color(tokens.text_muted)
+                            .child("Generated HTML/CSS (switch style to Custom HTML to hand-edit):"),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .max_h(px(120.0))
+                            .overflow_hidden()
+                            .px(px(SP_12))
+                            .py(px(SP_8))
+                            .rounded(px(RADIUS_MD))
+                            .bg(tokens.surface(SurfaceLayer::Layer1))
+                            .border_1()
+                            .border_color(tokens.border)
+                            .text_size(px(11.0))
+                            .text_color(tokens.text_secondary)
+                            .child(generated),
+                    ),
+            );
+        }
+
+        col
     }
 
     /// Render all structured fields plus the conditional `CustomHtml` source editor.

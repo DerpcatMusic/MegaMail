@@ -230,8 +230,8 @@ impl HtmlPane {
         s
     }
 
-    /// Lazily hydrate interactive Blitz DOM on drag start, applying anchor + initial focus
-    /// before performing a single Vello CPU tile paint (instead of 2-3 back-to-back paints).
+    /// Lazily hydrate interactive Blitz DOM on drag start while reusing already-rasterized
+    /// snapshot tiles so zero Vello CPU tile rasterization occurs during text selection.
     fn hydrate_interactive_blitz_for_drag(
         &mut self,
         scale: f32,
@@ -253,7 +253,11 @@ impl HtmlPane {
             .unwrap_or(720.0)
             .clamp(280.0, 1600.0);
         let width_bucket = quantize_blitz_width(measured_w);
-        let mut surface = BlitzEmailSurface::load_unpainted(
+        let existing_tiles = self
+            .active_snapshot(None)
+            .map(|snap| snap.tiles.clone())
+            .unwrap_or_default();
+        let mut surface = BlitzEmailSurface::new_for_selection(
             raw_html,
             width_bucket,
             scale,
@@ -262,6 +266,7 @@ impl HtmlPane {
             dark_adapt,
             tokens.blitz_theme(),
             Some(self.net_wakeup_tx.clone()),
+            existing_tiles,
         );
         let (_, _, ratio) = tile_display_metrics(
             surface.render_css_w,
@@ -270,9 +275,8 @@ impl HtmlPane {
             surface.content_overflows_x,
         );
         self.css_per_display_px.set(ratio);
-        surface.begin_selection_unpainted(origin_local.0 * ratio, origin_local.1 * ratio);
-        surface.extend_selection_unpainted(current_local.0 * ratio, current_local.1 * ratio);
-        surface.repaint_tiles();
+        surface.begin_selection(origin_local.0 * ratio, origin_local.1 * ratio);
+        surface.extend_selection(current_local.0 * ratio, current_local.1 * ratio);
         self.blitz = Some(surface);
         true
     }
@@ -321,6 +325,22 @@ impl HtmlPane {
             return true;
         }
         false
+    }
+
+    /// Clear any lingering press/drag state when the left mouse button is not actively held,
+    /// preventing stuck drag-selection if a mouse-up occurred outside the pane or window.
+    fn clear_drag_if_unpressed(&mut self, pressed_button: Option<MouseButton>) -> bool {
+        if pressed_button == Some(MouseButton::Left) {
+            return false;
+        }
+        let had_origin = self.press_origin.take().is_some();
+        let had_drag_pt = self.last_drag_point.take().is_some();
+        let was_dragging = self.blitz.as_mut().is_some_and(|blitz| {
+            let dragging = blitz.is_dragging;
+            blitz.end_selection();
+            dragging
+        });
+        had_origin || had_drag_pt || was_dragging
     }
 }
 
@@ -423,6 +443,11 @@ impl Render for HtmlPane {
                         .as_ref()
                         .and_then(|b| b.selected_text())
                         .is_some();
+                    let selection_rects = self
+                        .blitz
+                        .as_ref()
+                        .map(|b| b.selection_rects.clone())
+                        .unwrap_or_default();
                     let (tiles, content_overflows_x) = if let Some(blitz) = self.blitz.as_ref() {
                         (blitz.tiles.clone(), blitz.content_overflows_x)
                     } else if let Some(snap) = self.active_snapshot(desired_key) {
@@ -592,6 +617,7 @@ impl Render for HtmlPane {
                     let entity_down = entity.clone();
                     let entity_move = entity.clone();
                     let entity_up = entity.clone();
+                    let entity_up_out = entity.clone();
                     let entity_key = entity.clone();
 
                     let mut surface_div = div()
@@ -635,11 +661,14 @@ impl Render for HtmlPane {
                         })
                         .on_mouse_move(move |ev: &MouseMoveEvent, window, cx| {
                             let scale_now = window.scale_factor();
+                            let pressed_button = ev.pressed_button;
+                            let left_pressed = pressed_button == Some(MouseButton::Left);
                             entity_move.update(cx, |pane, cx| {
+                                let mut changed = pane.clear_drag_if_unpressed(pressed_button);
                                 if let Some((lx, ly)) = pane.local_coords(ev.position) {
-                                    let mut changed = false;
-                                    // Lazily hydrate interactive Blitz DOM ONLY when the user drags to select text.
-                                    if let Some((ox, oy)) = pane.press_origin
+                                    // Lazily hydrate interactive Blitz DOM ONLY when actively dragging with left button.
+                                    if left_pressed
+                                        && let Some((ox, oy)) = pane.press_origin
                                         && pane.blitz.is_none()
                                         && ((lx - ox).powi(2) + (ly - oy).powi(2)).sqrt() >= 5.0
                                     {
@@ -653,11 +682,13 @@ impl Render for HtmlPane {
                                             pane.last_drag_point = Some((lx, ly));
                                             changed = true;
                                         }
-                                    } else if pane.blitz.as_ref().is_some_and(|b| b.is_dragging) {
-                                        // Coalesce high-frequency pointer moves (< 2.5px) while dragging.
+                                    } else if left_pressed
+                                        && pane.blitz.as_ref().is_some_and(|b| b.is_dragging)
+                                    {
+                                        // Coalesce sub-pixel pointer jitter (< 1.0px) while dragging.
                                         if let Some((px_x, px_y)) = pane.last_drag_point
                                             && ((lx - px_x).powi(2) + (ly - px_y).powi(2)).sqrt()
-                                                < 2.5
+                                                < 1.0
                                         {
                                             return;
                                         }
@@ -687,9 +718,9 @@ impl Render for HtmlPane {
                                             changed = true;
                                         }
                                     }
-                                    if changed {
-                                        cx.notify();
-                                    }
+                                }
+                                if changed {
+                                    cx.notify();
                                 }
                             });
                         })
@@ -732,13 +763,27 @@ impl Render for HtmlPane {
                                 }
                                 cx.notify();
                             });
+                        })
+                        .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
+                            entity_up_out.update(cx, |pane, cx| {
+                                if pane.clear_drag_if_unpressed(None) {
+                                    cx.notify();
+                                }
+                            });
                         });
 
                     if hovered_link.is_some() {
                         surface_div = surface_div.cursor_pointer();
                     }
 
+                    let selection_bg = tokens.accent.opacity(0.28);
+                    let inv_css_per_px = if css_per_display_px > 0.0 {
+                        1.0 / css_per_display_px
+                    } else {
+                        1.0
+                    };
                     let tiles_inner = div()
+                        .relative()
                         .min_h(px(48.0))
                         .flex()
                         .flex_col()
@@ -752,6 +797,16 @@ impl Render for HtmlPane {
                                 content_overflows_x,
                             );
                             img(tile.image).w(px(tw)).h(px(th))
+                        }))
+                        .children(selection_rects.into_iter().map(|r| {
+                            div()
+                                .absolute()
+                                .left(px(r.x * inv_css_per_px))
+                                .top(px(r.y * inv_css_per_px))
+                                .w(px(r.w * inv_css_per_px))
+                                .h(px(r.h * inv_css_per_px))
+                                .rounded(px(2.0))
+                                .bg(selection_bg)
                         }));
 
                     let tiles_column = div()
@@ -1214,5 +1269,48 @@ mod tests {
         assert!((dw3 - 1100.0).abs() < 0.01);
         assert!((dh3 - 1024.0).abs() < 0.01);
         assert!((ratio3 - 1.0).abs() < 0.0001);
+    }
+
+    #[test]
+    fn clear_drag_if_unpressed_kills_stuck_drag_state() {
+        let mut pane = make_test_pane();
+        let theme = crate::ui::tokens::BlitzThemeColors {
+            dark_ui: false,
+            canvas: [255, 255, 255],
+            surface_elevated: [245, 245, 245],
+            fg: [20, 20, 20],
+            fg_muted: [100, 100, 100],
+            link: [20, 115, 230],
+            border: [220, 220, 220],
+        };
+        let mut surface = BlitzEmailSurface::load_unpainted(
+            "<p>Draggable text</p>",
+            640.0,
+            1.0,
+            1.0,
+            false,
+            false,
+            theme,
+            None,
+        );
+        surface.begin_selection(20.0, 24.0);
+        assert!(surface.is_dragging);
+        pane.blitz = Some(surface);
+        pane.press_origin = Some((20.0, 24.0));
+        pane.last_drag_point = Some((80.0, 24.0));
+
+        // While Left button is still pressed, drag state must remain intact.
+        assert!(!pane.clear_drag_if_unpressed(Some(MouseButton::Left)));
+        assert!(pane.press_origin.is_some());
+        assert!(pane.blitz.as_ref().is_some_and(|b| b.is_dragging));
+
+        // As soon as Left button is released (None or another button), all drag state clears.
+        assert!(pane.clear_drag_if_unpressed(None));
+        assert!(pane.press_origin.is_none());
+        assert!(pane.last_drag_point.is_none());
+        assert!(pane.blitz.as_ref().is_some_and(|b| !b.is_dragging));
+
+        // Idempotent when already cleared.
+        assert!(!pane.clear_drag_if_unpressed(None));
     }
 }
