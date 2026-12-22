@@ -90,7 +90,9 @@ impl ComposeFont {
 
     pub fn css_family(self) -> &'static str {
         match self {
-            ComposeFont::Sans => "-apple-system,BlinkMacSystemFont,'Inter','Segoe UI',Roboto,Helvetica,Arial,sans-serif",
+            ComposeFont::Sans => {
+                "-apple-system,BlinkMacSystemFont,'Inter','Segoe UI',Roboto,Helvetica,Arial,sans-serif"
+            }
             ComposeFont::Serif => "Georgia,'Iowan Old Style','Times New Roman',serif",
             ComposeFont::Mono => "'JetBrains Mono','SFMono-Regular',Menlo,Consolas,monospace",
         }
@@ -435,7 +437,9 @@ impl EmailSignature {
         };
 
         let tagline_html = if !tagline.is_empty() {
-            format!("<div style=\"margin-top:6px;font-size:12px;color:#71717A;font-style:italic;\">{tagline}</div>")
+            format!(
+                "<div style=\"margin-top:6px;font-size:12px;color:#71717A;font-style:italic;\">{tagline}</div>"
+            )
         } else {
             String::new()
         };
@@ -448,7 +452,10 @@ impl EmailSignature {
 
         match self.style {
             SignatureStyle::CustomHtml if !self.raw_html.trim().is_empty() => {
-                format!("<div style=\"margin-top:20px;\">{}</div>", self.raw_html.trim())
+                format!(
+                    "<div style=\"margin-top:20px;\">{}</div>",
+                    self.raw_html.trim()
+                )
             }
             SignatureStyle::CustomHtml | SignatureStyle::Minimal => format!(
                 "<div style=\"margin-top:20px;padding-top:12px;border-top:1px solid #E4E4E7;font-family:-apple-system,BlinkMacSystemFont,'Inter',sans-serif;font-size:13.5px;line-height:1.45;color:#18181B;\">\
@@ -533,8 +540,7 @@ impl SignatureStore {
             || matches!(
                 primary_domain,
                 "gmail.com" | "outlook.com" | "icloud.com" | "yahoo.com" | "proton.me"
-            )
-        {
+            ) {
             String::new()
         } else {
             primary_domain.to_owned()
@@ -653,7 +659,10 @@ pub fn compose_rich_to_html(
     signature: Option<&EmailSignature>,
 ) -> String {
     let trimmed_body = body.trim();
-    let lower_start = trimmed_body.get(..16).unwrap_or(trimmed_body).to_ascii_lowercase();
+    let lower_start = trimmed_body
+        .get(..16)
+        .unwrap_or(trimmed_body)
+        .to_ascii_lowercase();
     let is_raw_html_doc = lower_start.starts_with("<!doctype")
         || lower_start.starts_with("<html")
         || lower_start.starts_with("<table")
@@ -734,7 +743,10 @@ pub fn compose_rich_to_html(
         }
         if let Some(dir) = trimmed.strip_prefix(":::") {
             let dir_l = dir.trim().to_ascii_lowercase();
-            if matches!(dir_l.as_str(), "center" | "right" | "left" | "justify" | "card") {
+            if matches!(
+                dir_l.as_str(),
+                "center" | "right" | "left" | "justify" | "card"
+            ) {
                 flush_para(&mut para_buf, &mut html, align_css);
                 close_lists(&mut html, &mut in_ul, &mut in_ol);
                 if in_quote {
@@ -849,7 +861,10 @@ pub fn compose_rich_to_html(
             ));
             continue;
         }
-        if let Some(rest) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
+        if let Some(rest) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+        {
             flush_para(&mut para_buf, &mut html, align_css);
             if in_ol {
                 html.push_str("</ol>");
@@ -860,7 +875,9 @@ pub fn compose_rich_to_html(
                 in_quote = false;
             }
             if !in_ul {
-                html.push_str("<ul style=\"margin:0 0 10px 0;padding-left:22px;text-align:left;\">");
+                html.push_str(
+                    "<ul style=\"margin:0 0 10px 0;padding-left:22px;text-align:left;\">",
+                );
                 in_ul = true;
             }
             html.push_str(&format!("<li>{}</li>", render_inline_md(rest)));
@@ -877,7 +894,9 @@ pub fn compose_rich_to_html(
                 in_quote = false;
             }
             if !in_ol {
-                html.push_str("<ol style=\"margin:0 0 10px 0;padding-left:22px;text-align:left;\">");
+                html.push_str(
+                    "<ol style=\"margin:0 0 10px 0;padding-left:22px;text-align:left;\">",
+                );
                 in_ol = true;
             }
             html.push_str(&format!("<li>{}</li>", render_inline_md(rest)));
@@ -932,8 +951,8 @@ fn is_inline_html_line(trimmed: &str) -> bool {
     }
     let low = trimmed.get(..12).unwrap_or(trimmed).to_ascii_lowercase();
     [
-        "<div", "</div", "<table", "</table", "<tr", "</tr", "<td", "</td", "<p ", "</p>",
-        "<hr", "<img", "<span", "<center", "</center", "<br", "<style", "</style",
+        "<div", "</div", "<table", "</table", "<tr", "</tr", "<td", "</td", "<p ", "</p>", "<hr",
+        "<img", "<span", "<center", "</center", "<br", "<style", "</style",
     ]
     .iter()
     .any(|p| low.starts_with(p))
@@ -1023,7 +1042,12 @@ pub fn compose_body_to_plain(body: &str, signature: Option<&EmailSignature>) -> 
 fn render_inline_md(raw: &str) -> String {
     let escaped = escape_html(raw);
     let with_links = replace_md_links(&escaped);
-    let with_code = replace_delimited(&with_links, "`", "<code style=\"padding:1px 4px;border-radius:4px;background-color:#F4F4F5;font-family:monospace;font-size:13px;\">", "</code>");
+    let with_code = replace_delimited(
+        &with_links,
+        "`",
+        "<code style=\"padding:1px 4px;border-radius:4px;background-color:#F4F4F5;font-family:monospace;font-size:13px;\">",
+        "</code>",
+    );
     let with_bold = replace_delimited(&with_code, "**", "<strong>", "</strong>");
     let with_underline = replace_delimited(&with_bold, "__", "<u>", "</u>");
     let with_strike = replace_delimited(&with_underline, "~~", "<s>", "</s>");
@@ -1209,8 +1233,13 @@ mod tests {
             align: TextAlign::Center,
             ..QuickSnippet::default()
         });
-        snippets.default_for_account.insert("12".into(), "tpl-1".into());
-        assert_eq!(snippets.default_for("12").map(|s| s.name.as_str()), Some("Standard Outreach"));
+        snippets
+            .default_for_account
+            .insert("12".into(), "tpl-1".into());
+        assert_eq!(
+            snippets.default_for("12").map(|s| s.name.as_str()),
+            Some("Standard Outreach")
+        );
         assert!(snippets.default_for("99").is_none());
     }
 }

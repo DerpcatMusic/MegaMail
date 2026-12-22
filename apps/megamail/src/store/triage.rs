@@ -499,7 +499,10 @@ pub fn parse_natural_datetime(input: &str, now_ts: i64) -> Option<(i64, String)>
     let now = Local.timestamp_opt(now_ts, 0).single()?;
     let make_ts = |day: chrono::NaiveDate, hour: u32, min: u32| -> Option<i64> {
         let dt = day.and_hms_opt(hour.min(23), min.min(59), 0)?;
-        Local.from_local_datetime(&dt).earliest().map(|t| t.timestamp())
+        Local
+            .from_local_datetime(&dt)
+            .earliest()
+            .map(|t| t.timestamp())
     };
     let fmt = |ts: i64| -> (i64, String) { (ts, megamail_core::datefmt::date_time(ts)) };
 
@@ -1165,7 +1168,13 @@ fn is_zero_width_only(line: &str) -> bool {
         c.is_whitespace()
             || matches!(
                 c,
-                '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{200e}' | '\u{200f}' | '\u{feff}' | '\u{034f}'
+                '\u{200b}'
+                    | '\u{200c}'
+                    | '\u{200d}'
+                    | '\u{200e}'
+                    | '\u{200f}'
+                    | '\u{feff}'
+                    | '\u{034f}'
             )
     })
 }

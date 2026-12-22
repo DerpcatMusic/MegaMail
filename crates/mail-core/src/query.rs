@@ -10,7 +10,7 @@ use std::io;
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::thread;
 
-use crate::cache::{Cache, MESSAGE_PAGE_LIMIT_MAX, MessageCursor};
+use crate::cache::{Cache, MessageCursor, MESSAGE_PAGE_LIMIT_MAX};
 use crate::models::Message;
 
 const REQUEST_QUEUE_CAPACITY: usize = 32;
@@ -382,10 +382,9 @@ mod tests {
         );
 
         assert_eq!(kept.len(), 4);
-        assert!(
-            kept.iter()
-                .any(|item| item.request.folder_path == "Archive")
-        );
+        assert!(kept
+            .iter()
+            .any(|item| item.request.folder_path == "Archive"));
         assert!(kept.iter().any(|item| {
             item.request.folder_path == "INBOX"
                 && item.request.generation == 2
@@ -396,10 +395,9 @@ mod tests {
                 && item.request.generation == 2
                 && item.request.cursor.is_some()
         }));
-        assert!(
-            kept.iter()
-                .any(|item| { item.request.account_id == 2 && item.request.cursor.is_some() })
-        );
+        assert!(kept
+            .iter()
+            .any(|item| { item.request.account_id == 2 && item.request.cursor.is_some() }));
 
         let late = coalesce(
             vec![pending(
@@ -415,11 +413,9 @@ mod tests {
 
         let completed: Vec<_> = completed_rx.try_iter().collect();
         assert_eq!(completed.len(), 3);
-        assert!(
-            completed
-                .iter()
-                .all(|(_, status)| status == &PageStatus::Superseded)
-        );
+        assert!(completed
+            .iter()
+            .all(|(_, status)| status == &PageStatus::Superseded));
         for expected in ["first query", "late old page", "old page"] {
             assert!(completed.iter().any(|(tag, _)| *tag == expected));
         }
@@ -626,32 +622,24 @@ mod tests {
         assert_eq!(second.rows.iter().map(|m| m.uid).collect::<Vec<_>>(), [40]);
         assert!(second.next_cursor.is_none());
         assert_eq!(lookup("body:needle", None, 100, &mut epochs).rows.len(), 1);
-        assert!(
-            lookup("-body:needle", None, 100, &mut epochs)
-                .rows
-                .is_empty()
-        );
-        assert!(
-            lookup(r#"subject:"' OR 1=1 --""#, None, 100, &mut epochs)
-                .rows
-                .is_empty()
-        );
+        assert!(lookup("-body:needle", None, 100, &mut epochs)
+            .rows
+            .is_empty());
+        assert!(lookup(r#"subject:"' OR 1=1 --""#, None, 100, &mut epochs)
+            .rows
+            .is_empty());
         assert!(matches!(
             lookup("unknown:value", None, 100, &mut epochs).status,
             PageStatus::Failed(_)
         ));
         let raw = rusqlite::Connection::open(&path).unwrap();
         raw.execute("INSERT INTO sender_checks(account_id,folder_path,uid,trust,summary,findings,pgp) VALUES(7,'INBOX',41,'','','','encrypted')", []).unwrap();
-        assert!(
-            lookup("body:needle", None, 100, &mut epochs)
-                .rows
-                .is_empty()
-        );
-        assert!(
-            lookup("-body:needle", None, 100, &mut epochs)
-                .rows
-                .is_empty()
-        );
+        assert!(lookup("body:needle", None, 100, &mut epochs)
+            .rows
+            .is_empty());
+        assert!(lookup("-body:needle", None, 100, &mut epochs)
+            .rows
+            .is_empty());
         drop(raw);
         drop(reader);
         drop(writer);
@@ -685,7 +673,11 @@ mod tests {
             r.limit = 100;
             read_page(
                 &reader,
-                &PendingPage { request: r, expected_epoch: None, complete: Box::new(|_| {}) },
+                &PendingPage {
+                    request: r,
+                    expected_epoch: None,
+                    complete: Box::new(|_| {}),
+                },
                 &mut epochs,
             )
             .rows
@@ -1065,12 +1057,10 @@ mod tests {
         assert_eq!(frequent.rows.len(), 500);
         assert_eq!(frequent.rows[0].uid, MAIN_ROWS);
         assert_eq!(frequent.rows[1].account_id, 1);
-        assert!(
-            frequent
-                .rows
-                .iter()
-                .all(|row| row.subject.contains("Frequent campaign"))
-        );
+        assert!(frequent
+            .rows
+            .iter()
+            .all(|row| row.subject.contains("Frequent campaign")));
         assert!(frequent.next_cursor.is_some());
 
         let at = Instant::now();

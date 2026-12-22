@@ -1254,12 +1254,10 @@ mod tests {
         }
         for duration in ["P", "P1", "PT", "P1DT", "PT1H1H", "P1W1D", "P1H", "PT1M1H"] {
             assert!(duration_seconds(duration).is_none());
-            assert!(
-                parse(&bounded_event(&format!(
-                    "DTSTART:20261102T080000Z\r\nDURATION:{duration}"
-                )))
-                .is_none()
-            );
+            assert!(parse(&bounded_event(&format!(
+                "DTSTART:20261102T080000Z\r\nDURATION:{duration}"
+            )))
+            .is_none());
         }
     }
 
@@ -1277,13 +1275,11 @@ mod tests {
             let oversized = raw.replace("Résumé 会議", &"x".repeat(MAX_ICS + 1));
             assert!(detect_raw(oversized.as_bytes()).is_none());
         }
-        assert!(
-            parse(&bounded_event(&format!(
-                "SUMMARY:{}",
-                "x".repeat(MAX_ICS + 1)
-            )))
-            .is_none()
-        );
+        assert!(parse(&bounded_event(&format!(
+            "SUMMARY:{}",
+            "x".repeat(MAX_ICS + 1)
+        )))
+        .is_none());
     }
 
     #[test]

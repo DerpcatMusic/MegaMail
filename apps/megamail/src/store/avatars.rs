@@ -348,10 +348,7 @@ mod tests {
         let g1 = gravatar_cache_path("  Alice@Example.COM ").expect("data base");
         let g2 = gravatar_cache_path("alice@example.com").expect("data base");
         assert_eq!(g1, g2);
-        assert!(
-            g1.to_string_lossy()
-                .contains("avatars.v2/gravatar/")
-        );
+        assert!(g1.to_string_lossy().contains("avatars.v2/gravatar/"));
         assert!(g1.to_string_lossy().ends_with(".png"));
     }
 

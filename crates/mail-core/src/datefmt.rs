@@ -52,7 +52,10 @@ fn local(ts: i64) -> Option<glib::DateTime> {
 }
 
 fn fmt(dt: &glib::DateTime, pattern: &str) -> String {
-    let text = dt.format(pattern).map(|s| s.to_string()).unwrap_or_default();
+    let text = dt
+        .format(pattern)
+        .map(|s| s.to_string())
+        .unwrap_or_default();
     // Some locales pad a field ("%b" is " 8月" in Japanese), which doubles up
     // against the space this pattern already puts there.
     text.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -254,7 +257,10 @@ pub fn date_time(ts: i64) -> String {
     if local(ts).is_none() {
         return String::new();
     }
-    crate::i18n::i18n_f("{date} at {time}", &[("date", &day_month_year(ts)), ("time", &time(ts))])
+    crate::i18n::i18n_f(
+        "{date} at {time}",
+        &[("date", &day_month_year(ts)), ("time", &time(ts))],
+    )
 }
 
 /// The day an event falls on, with its weekday: "Monday, 2 Nov 2026".
@@ -318,7 +324,9 @@ pub fn day_key(ts: i64) -> (i32, i32) {
 
 /// Now, as a timestamp.
 pub fn now() -> i64 {
-    glib::DateTime::now_local().map(|d| d.to_unix()).unwrap_or_default()
+    glib::DateTime::now_local()
+        .map(|d| d.to_unix())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -356,7 +364,10 @@ mod tests {
         // All day: the date alone, even though the event runs to midnight.
         let day = event_span(start, start + 86_400, true);
         assert!(!day.contains('–'), "{day}");
-        assert!(!day.contains('·'), "no time of day on an all-day event: {day}");
+        assert!(
+            !day.contains('·'),
+            "no time of day on an all-day event: {day}"
+        );
 
         // Two days: both dates.
         let two = event_span(start, start + 2 * 86_400, true);
@@ -384,15 +395,31 @@ mod tests {
         // each choice has to hold regardless of that.
         let ts = 1787478020; // 2026-08-23, 09:40 UTC
         set_style(DateStyle::DayFirst, ClockStyle::Twelve);
-        assert!(day_month_year(ts).starts_with("23"), "{}", day_month_year(ts));
+        assert!(
+            day_month_year(ts).starts_with("23"),
+            "{}",
+            day_month_year(ts)
+        );
         assert!(time(ts).contains(':') && time(ts).len() > 5, "{}", time(ts));
 
         set_style(DateStyle::YearFirst, ClockStyle::TwentyFour);
-        assert!(day_month_year(ts).starts_with("2026"), "{}", day_month_year(ts));
-        assert!(!time(ts).contains("AM") && !time(ts).contains("PM"), "{}", time(ts));
+        assert!(
+            day_month_year(ts).starts_with("2026"),
+            "{}",
+            day_month_year(ts)
+        );
+        assert!(
+            !time(ts).contains("AM") && !time(ts).contains("PM"),
+            "{}",
+            time(ts)
+        );
 
         set_style(DateStyle::MonthFirst, ClockStyle::System);
-        assert!(day_month_year(ts).starts_with("Aug"), "{}", day_month_year(ts));
+        assert!(
+            day_month_year(ts).starts_with("Aug"),
+            "{}",
+            day_month_year(ts)
+        );
 
         // Back to following the locale, so the other tests see it as they found it.
         set_style(DateStyle::System, ClockStyle::System);
@@ -431,25 +458,40 @@ mod tests {
 /// Parse an explicit numeric-offset schedule; blank means send immediately.
 pub fn parse_send_time(value: &str, now: i64) -> Result<Option<i64>, &'static str> {
     let value = value.trim();
-    if value.is_empty() { return Ok(None); }
-    if value.len() > 64 { return Err("Enter a date, time and numeric UTC offset."); }
+    if value.is_empty() {
+        return Ok(None);
+    }
+    if value.len() > 64 {
+        return Err("Enter a date, time and numeric UTC offset.");
+    }
     let date = chrono::DateTime::parse_from_str(value, "%Y-%m-%d %H:%M %:z")
         .map_err(|_| "Use YYYY-MM-DD HH:MM +HH:MM, including the numeric UTC offset.")?;
     let at = date.timestamp();
-    if at <= now { return Err("Choose a future time. Clear the schedule to send now."); }
+    if at <= now {
+        return Err("Choose a future time. Clear the schedule to send now.");
+    }
     Ok(Some(at))
 }
 pub fn editable_send_time(at: i64) -> Option<String> {
-    chrono::DateTime::from_timestamp(at, 0).map(|date| date.format("%Y-%m-%d %H:%M %:z").to_string())
+    chrono::DateTime::from_timestamp(at, 0)
+        .map(|date| date.format("%Y-%m-%d %H:%M %:z").to_string())
 }
 #[cfg(test)]
 mod native_schedule_tests {
     use super::*;
     #[test]
     fn schedule_requires_explicit_offset_and_a_future_time() {
-        let first = parse_send_time("2030-01-02 03:04 +03:00", 0).unwrap().unwrap();
-        assert_eq!(parse_send_time("2030-01-02 00:04 +00:00", 0), Ok(Some(first)));
-        assert_eq!(parse_send_time(&editable_send_time(first).unwrap(), 0), Ok(Some(first)));
+        let first = parse_send_time("2030-01-02 03:04 +03:00", 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            parse_send_time("2030-01-02 00:04 +00:00", 0),
+            Ok(Some(first))
+        );
+        assert_eq!(
+            parse_send_time(&editable_send_time(first).unwrap(), 0),
+            Ok(Some(first))
+        );
         assert!(parse_send_time("2030-01-02 03:04", 0).is_err());
         assert!(parse_send_time("2030-02-30 03:04 +03:00", 0).is_err());
         assert!(parse_send_time("2030-01-02 03:04 +03:00", first).is_err());

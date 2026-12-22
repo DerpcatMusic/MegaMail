@@ -429,7 +429,8 @@ impl Server {
             let align = json!({ "type": "string", "enum": ["left", "center", "right", "justify"], "description": "Optional paragraph alignment for the HTML body (default left)." });
             let font = json!({ "type": "string", "enum": ["sans", "serif", "mono"], "description": "Optional typography family (default sans)." });
             let font_size_px = json!({ "type": "integer", "description": "Optional font size in px (11..24, default 15)." });
-            let signature_id = s("Optional signature ID from list_signatures (pass 'none' for no signature).");
+            let signature_id =
+                s("Optional signature ID from list_signatures (pass 'none' for no signature).");
             let compose = json!({
                 "account": account,
                 "to": s("Comma-separated recipients."),
@@ -582,7 +583,11 @@ impl Server {
                         .unwrap_or_default()
                 };
                 let sig_store = load_signatures_for_accounts(&self.accounts);
-                let sig = resolve_signature(&sig_store, args.get("signature_id").and_then(Value::as_str), &account_email);
+                let sig = resolve_signature(
+                    &sig_store,
+                    args.get("signature_id").and_then(Value::as_str),
+                    &account_email,
+                );
                 let signature_id = sig.map(|s| s.id.clone());
 
                 let draft = AgentDraft {

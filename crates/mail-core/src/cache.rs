@@ -10,7 +10,7 @@
 
 use std::time::Duration;
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::models::{
     Attachment, Folder, FolderKind, GallerySort, Message, ThreadLatest, ThreadSummary,
@@ -225,7 +225,8 @@ const RENDER_VERSION: i64 = 23;
 /// locally for the same Message-ID (POP3, or an IMAP server that refuses
 /// custom keywords). `local_tags` is small and keyed for this lookup, so the
 /// correlated subquery is an index seek per row.
-const KEYWORDS_COL: &str = "messages.keywords || ' ' || COALESCE((SELECT group_concat(lt.keyword, ' ') \
+const KEYWORDS_COL: &str =
+    "messages.keywords || ' ' || COALESCE((SELECT group_concat(lt.keyword, ' ') \
     FROM local_tags lt WHERE lt.account_id = messages.account_id \
     AND messages.message_id <> '' AND lt.message_id = messages.message_id), '')";
 
@@ -335,11 +336,24 @@ pub struct MessageCursor {
 
 /// Trusted cache ordering; user text never becomes an SQL identifier.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum SortKey { #[default] Uid, Date, Sender, Subject, Unread }
+pub enum SortKey {
+    #[default]
+    Uid,
+    Date,
+    Sender,
+    Subject,
+    Unread,
+}
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct PageOrder { pub key: SortKey, pub reverse: bool }
+pub struct PageOrder {
+    pub key: SortKey,
+    pub reverse: bool,
+}
 #[derive(Debug, Clone, PartialEq)]
-pub struct SortCursor { pub value: rusqlite::types::Value, pub uid: u32 }
+pub struct SortCursor {
+    pub value: rusqlite::types::Value,
+    pub uid: u32,
+}
 
 /// One bounded page of cached message summaries.
 #[derive(Debug, Clone, PartialEq)]
@@ -1133,26 +1147,58 @@ impl Cache {
         cursor: Option<MessageCursor>,
         limit: usize,
     ) -> rusqlite::Result<MessagePage> {
-        self.message_page_ordered(account_id, folder_path, folder_id, predicate, values, cursor, None, PageOrder::default(), limit)
+        self.message_page_ordered(
+            account_id,
+            folder_path,
+            folder_id,
+            predicate,
+            values,
+            cursor,
+            None,
+            PageOrder::default(),
+            limit,
+        )
     }
 
     pub fn message_page_ordered(
-        &self, account_id: u32, folder_path: &str, folder_id: u32,
-        predicate: &str, values: &[rusqlite::types::Value],
-        cursor: Option<MessageCursor>, sorted: Option<&SortCursor>, order: PageOrder,
+        &self,
+        account_id: u32,
+        folder_path: &str,
+        folder_id: u32,
+        predicate: &str,
+        values: &[rusqlite::types::Value],
+        cursor: Option<MessageCursor>,
+        sorted: Option<&SortCursor>,
+        order: PageOrder,
         limit: usize,
     ) -> rusqlite::Result<MessagePage> {
         use rusqlite::types::Value;
         let limit = limit.clamp(1, MESSAGE_PAGE_LIMIT_MAX);
-        let sort_key = match order.key { SortKey::Uid => "m.uid", SortKey::Date => "m.ts", SortKey::Sender => "lower(m.from_addr)", SortKey::Subject => "lower(m.subject)", SortKey::Unread => "m.unread" };
+        let sort_key = match order.key {
+            SortKey::Uid => "m.uid",
+            SortKey::Date => "m.ts",
+            SortKey::Sender => "lower(m.from_addr)",
+            SortKey::Subject => "lower(m.subject)",
+            SortKey::Unread => "m.unread",
+        };
         let ascending = matches!(order.key, SortKey::Sender | SortKey::Subject) != order.reverse;
         let direction = if ascending { "ASC" } else { "DESC" };
         let comparison = if ascending { ">" } else { "<" };
-        let legacy = cursor.filter(|_| order.key == SortKey::Uid && !order.reverse).map(|c| SortCursor { value: Value::Integer(c.before_uid.into()), uid: c.before_uid });
+        let legacy = cursor
+            .filter(|_| order.key == SortKey::Uid && !order.reverse)
+            .map(|c| SortCursor {
+                value: Value::Integer(c.before_uid.into()),
+                uid: c.before_uid,
+            });
         let after = sorted.or(legacy.as_ref());
         let mut bindings = vec![
-            Value::Integer(account_id.into()), Value::Text(folder_path.into()),
-            if after.is_some() { Value::Integer(1) } else { Value::Null },
+            Value::Integer(account_id.into()),
+            Value::Text(folder_path.into()),
+            if after.is_some() {
+                Value::Integer(1)
+            } else {
+                Value::Null
+            },
             after.map_or(Value::Null, |c| c.value.clone()),
             after.map_or(Value::Null, |c| Value::Integer(c.uid.into())),
         ];
@@ -1215,9 +1261,19 @@ impl Cache {
         let next_cursor = has_more.then(|| MessageCursor {
             before_uid: rows.last().unwrap().0.uid,
         });
-        let next_sorted = has_more.then(|| { let (message, value) = rows.last().unwrap(); SortCursor { value: value.clone(), uid: message.uid } });
+        let next_sorted = has_more.then(|| {
+            let (message, value) = rows.last().unwrap();
+            SortCursor {
+                value: value.clone(),
+                uid: message.uid,
+            }
+        });
         let rows = rows.into_iter().map(|(message, _)| message).collect();
-        Ok(MessagePage { rows, next_cursor, next_sorted })
+        Ok(MessagePage {
+            rows,
+            next_cursor,
+            next_sorted,
+        })
     }
 
     /// UIDs whose attachments have been fetched (`attachments_checked`) but which
@@ -2548,8 +2604,17 @@ impl Cache {
     }
 
     /// Cancel only the exact ready intent while it is still unclaimed.
-    pub fn cancel_queued_outbox(&self, account: u32, id: u32, at: Option<i64>, now: i64) -> rusqlite::Result<bool> {
-        let tx = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?;
+    pub fn cancel_queued_outbox(
+        &self,
+        account: u32,
+        id: u32,
+        at: Option<i64>,
+        now: i64,
+    ) -> rusqlite::Result<bool> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
         let canceled = tx.execute("DELETE FROM outbox WHERE account_id = ?1 AND id = ?2 AND ((?3 IS NULL AND send_at IS NULL) OR (send_at = ?3 AND send_at > ?4)) AND EXISTS (SELECT 1 FROM outbox_delivery d WHERE d.account_id = outbox.account_id AND d.outbox_id = outbox.id AND d.state = 'ready')",
             params![account, id, at, now])? == 1;
         tx.commit()?;
@@ -3082,9 +3147,8 @@ impl Cache {
         let del_msgs = tx.prepare(
             "DELETE FROM messages WHERE account_id = ?1 AND folder_path = ?2 AND uid = ?3",
         );
-        let del_bodies = tx.prepare(
-            "DELETE FROM bodies WHERE account_id = ?1 AND folder_path = ?2 AND uid = ?3",
-        );
+        let del_bodies = tx
+            .prepare("DELETE FROM bodies WHERE account_id = ?1 AND folder_path = ?2 AND uid = ?3");
         let del_att = tx.prepare(
             "DELETE FROM attachments WHERE account_id = ?1 AND folder_path = ?2 AND uid = ?3",
         );
@@ -3359,16 +3423,13 @@ mod integrity_tests {
         let c = fixture.open();
         assert_eq!(c.mailbox_epoch(1, "INBOX").unwrap().generation, 1);
         assert!(c.outbox_ready_items(1).unwrap().is_empty());
-        assert!(
-            c.outbox_items(1)[0]
-                .last_error
-                .contains("Delivery uncertain")
-        );
+        assert!(c.outbox_items(1)[0]
+            .last_error
+            .contains("Delivery uncertain"));
         assert_eq!(c.outbox_ready_items(2).unwrap()[0].id, sibling);
-        assert!(
-            c.mark_outbox_uncertain(1, id, "acknowledgment lost")
-                .unwrap()
-        );
+        assert!(c
+            .mark_outbox_uncertain(1, id, "acknowledgment lost")
+            .unwrap());
         assert!(!c.mark_outbox_retryable(1, id, "ordinary retry").unwrap());
         assert!(!c.retry_outbox_after_review(2, id).unwrap());
         assert!(c.retry_outbox_after_review(1, id).unwrap());
@@ -3407,11 +3468,9 @@ mod integrity_tests {
             first.outbox_delivery_state(1, id).unwrap().as_deref(),
             Some("in_flight")
         );
-        assert!(
-            first
-                .mark_outbox_uncertain(1, id, "transport ended without acknowledgment")
-                .unwrap()
-        );
+        assert!(first
+            .mark_outbox_uncertain(1, id, "transport ended without acknowledgment")
+            .unwrap());
         assert!(second.delete_outbox_scoped(1, id).unwrap());
         assert!(first.outbox_items(1).is_empty());
         assert_eq!(first.outbox_delivery_state(1, id).unwrap(), None);
@@ -3440,11 +3499,9 @@ mod integrity_tests {
         );
         assert!(c.outbox_ready_items(1).unwrap().is_empty());
         assert_eq!(c.outbox_items(1)[0].raw, b"synthetic raw");
-        assert!(
-            c.outbox_items(1)[0]
-                .last_error
-                .contains("Delivery uncertain")
-        );
+        assert!(c.outbox_items(1)[0]
+            .last_error
+            .contains("Delivery uncertain"));
     }
 
     #[test]
@@ -3452,10 +3509,9 @@ mod integrity_tests {
         let c = Cache::in_memory().unwrap();
         let id = queued(&c, 1);
         c.mark_outbox_before_transmission(1, id).unwrap();
-        assert!(
-            c.mark_outbox_retryable(1, id, "explicit pre-acceptance 4xx")
-                .unwrap()
-        );
+        assert!(c
+            .mark_outbox_retryable(1, id, "explicit pre-acceptance 4xx")
+            .unwrap());
         assert_eq!(c.outbox_ready_items(1).unwrap().len(), 1);
         c.mark_outbox_before_transmission(1, id).unwrap();
         assert!(c.mark_outbox_refused(1, id, "explicit 5xx").unwrap());
@@ -3531,8 +3587,8 @@ mod integrity_tests {
             .query_row("PRAGMA page_count", [], |r| r.get(0))
             .unwrap();
         c.conn.pragma_update(None, "max_page_count", pages).unwrap();
-        assert!(
-            c.queue_outbox(
+        assert!(c
+            .queue_outbox(
                 1,
                 "sender@example.test",
                 &["recipient@example.test".into()],
@@ -3544,10 +3600,9 @@ mod integrity_tests {
                 "",
                 None
             )
-            .is_none()
-        );
-        assert!(
-            c.queue_outbox_replacing(
+            .is_none());
+        assert!(c
+            .queue_outbox_replacing(
                 1,
                 "sender@example.test",
                 &["recipient@example.test".into()],
@@ -3560,8 +3615,7 @@ mod integrity_tests {
                 None,
                 Some(existing)
             )
-            .is_none()
-        );
+            .is_none());
         assert_eq!(c.outbox_items(1).len(), 1);
         assert_eq!(c.outbox_ready_items(1).unwrap()[0].id, existing);
         assert_eq!(c.outbox_items(1)[0].raw, b"synthetic raw");
@@ -3597,11 +3651,9 @@ mod integrity_tests {
         assert_eq!(c.mailbox_epoch(1, "INBOX").unwrap().generation, 0);
         assert!(c.outbox_ready_items(1).unwrap().is_empty());
         assert_eq!(c.outbox_items(1)[0].id, id);
-        assert!(
-            c.outbox_items(1)[0]
-                .last_error
-                .contains("Delivery uncertain")
-        );
+        assert!(c.outbox_items(1)[0]
+            .last_error
+            .contains("Delivery uncertain"));
     }
 
     #[test]
@@ -3668,11 +3720,9 @@ mod integrity_tests {
         Cache::initialize(&conn).unwrap();
         let c = Cache { conn };
         assert!(c.outbox_ready_items(1).unwrap().is_empty());
-        assert!(
-            c.outbox_items(1)[0]
-                .last_error
-                .contains("Delivery uncertain")
-        );
+        assert!(c.outbox_items(1)[0]
+            .last_error
+            .contains("Delivery uncertain"));
     }
 
     #[test]
@@ -4000,7 +4050,7 @@ mod tests {
         let c = Cache::in_memory().unwrap();
         note_msgid_case("vireo-12tPxIJKt7PhQVbIiO@gmail.com");
         note_msgid_case("plain@example.com"); // all lowercase: nothing to note
-        // Known before it is on disk (noted, not yet carried by a batch).
+                                              // Known before it is on disk (noted, not yet carried by a batch).
         assert_eq!(
             c.exact_msgids("vireo-12tpxijkt7phqvbiio@gmail.com plain@example.com"),
             "vireo-12tPxIJKt7PhQVbIiO@gmail.com plain@example.com"
@@ -4072,9 +4122,26 @@ mod tests {
     #[test]
     fn scheduled_cancel_requires_exact_account_time_and_unclaimed_future_intent() {
         let c = Cache::in_memory().unwrap();
-        let queued = || c.queue_outbox(7, "owner@example.test", &["recipient@example.test".into()], "recipient", "Fixture", "", b"private raw", None, "", Some(2000)).unwrap();
+        let queued = || {
+            c.queue_outbox(
+                7,
+                "owner@example.test",
+                &["recipient@example.test".into()],
+                "recipient",
+                "Fixture",
+                "",
+                b"private raw",
+                None,
+                "",
+                Some(2000),
+            )
+            .unwrap()
+        };
         let id = queued();
-        assert_eq!(c.outbox_items(7)[0].phase, crate::models::OutboxPhase::Ready);
+        assert_eq!(
+            c.outbox_items(7)[0].phase,
+            crate::models::OutboxPhase::Ready
+        );
         assert!(!c.cancel_queued_outbox(8, id, Some(2000), 1000).unwrap());
         assert!(!c.cancel_queued_outbox(7, id, Some(2001), 1000).unwrap());
         assert!(!c.cancel_queued_outbox(7, id, Some(2000), 2000).unwrap());
@@ -4086,7 +4153,10 @@ mod tests {
         let next = queued();
         assert!(next > id);
         assert!(c.mark_outbox_before_transmission(7, next).unwrap());
-        assert_eq!(c.outbox_items(7)[0].phase, crate::models::OutboxPhase::InFlight);
+        assert_eq!(
+            c.outbox_items(7)[0].phase,
+            crate::models::OutboxPhase::InFlight
+        );
         assert!(!c.cancel_queued_outbox(7, next, Some(2000), 1000).unwrap());
         assert!(c.mark_outbox_accepted(7, next).unwrap());
         assert!(!c.cancel_queued_outbox(7, next, Some(2000), 1000).unwrap());
@@ -4801,10 +4871,9 @@ mod tests {
         let left = c.locate_by_message_id("root@x");
         assert_eq!(left.len(), 2);
         assert!(left.iter().any(|(_, p, u)| p == "INBOX" && *u == 1));
-        assert!(
-            left.iter()
-                .any(|(_, p, u)| p == "[Gmail]/Trash" && *u == 30)
-        );
+        assert!(left
+            .iter()
+            .any(|(_, p, u)| p == "[Gmail]/Trash" && *u == 30));
         assert_eq!(c.locate_by_message_id("other@x").len(), 2);
     }
 
@@ -5163,8 +5232,13 @@ mod tests {
         // Insert 620 messages to exercise >500 chunk boundary.
         let mut msgs = Vec::with_capacity(620);
         for uid in 1..=620u32 {
-            let mut m =
-                make_header_msg(uid, 1, "sender@example.com", &format!("M{uid}"), i64::from(uid) * 10);
+            let mut m = make_header_msg(
+                uid,
+                1,
+                "sender@example.com",
+                &format!("M{uid}"),
+                i64::from(uid) * 10,
+            );
             m.message_id = format!("m-{uid}@example.com");
             msgs.push(m);
         }

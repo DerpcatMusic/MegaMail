@@ -77,7 +77,8 @@ impl AutoRule {
         if !self.enabled {
             return false;
         }
-        let sender_blob = format!("{} <{}>", from_name.trim(), from_addr.trim()).to_ascii_lowercase();
+        let sender_blob =
+            format!("{} <{}>", from_name.trim(), from_addr.trim()).to_ascii_lowercase();
         let subj_low = subject.to_ascii_lowercase();
 
         if self.exclude_patterns.iter().any(|ex| {
@@ -422,9 +423,18 @@ mod tests {
 
     #[test]
     fn noisy_bot_and_priority_alert_helpers() {
-        assert!(is_noisy_ci_bot("notifications@github.com", "coderabbitai[bot]"));
+        assert!(is_noisy_ci_bot(
+            "notifications@github.com",
+            "coderabbitai[bot]"
+        ));
         assert!(!is_noisy_ci_bot("noreply@github.com", "GitHub"));
-        assert!(is_high_priority_alert("noreply@github.com", "security alert: new passkey"));
-        assert!(is_high_priority_alert("failed-payments@mail.anthropic.com", "invoice"));
+        assert!(is_high_priority_alert(
+            "noreply@github.com",
+            "security alert: new passkey"
+        ));
+        assert!(is_high_priority_alert(
+            "failed-payments@mail.anthropic.com",
+            "invoice"
+        ));
     }
 }

@@ -209,11 +209,7 @@ pub enum Density {
 
 impl Density {
     #[allow(dead_code)]
-    pub const ALL: [Density; 3] = [
-        Density::Compact,
-        Density::Comfortable,
-        Density::Spacious,
-    ];
+    pub const ALL: [Density; 3] = [Density::Compact, Density::Comfortable, Density::Spacious];
 
     #[allow(dead_code)]
     pub fn label(self) -> &'static str {

@@ -692,14 +692,8 @@ fn render_signature_preview(
                 ),
         );
 
-    let live_surface = render_live_signature_surface(
-        sig,
-        tokens,
-        preview_width,
-        scale,
-        dark_preview,
-        190.0,
-    );
+    let live_surface =
+        render_live_signature_surface(sig, tokens, preview_width, scale, dark_preview, 190.0);
 
     div()
         .w_full()

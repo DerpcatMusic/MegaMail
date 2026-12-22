@@ -1097,8 +1097,7 @@ impl MailStore {
                                 .find(|m| m.id == message_id)
                                 .map(|m| m.uid);
                             if let Some(uid) = uid {
-                                self.pending_body_requests
-                                    .remove(&(id, path.clone(), uid));
+                                self.pending_body_requests.remove(&(id, path.clone(), uid));
                                 w.bodies.insert((path.clone(), uid), body);
                                 dirty_body_keys.push((id, path, uid));
                             }
@@ -1110,8 +1109,7 @@ impl MailStore {
                             check,
                             ..
                         } => {
-                            self.pending_body_requests
-                                .remove(&(id, path.clone(), uid));
+                            self.pending_body_requests.remove(&(id, path.clone(), uid));
                             w.bodies.insert((path.clone(), uid), body);
                             if let Some(check) = check {
                                 let dmarc = map_trust(Some(check.trust));
@@ -1207,10 +1205,7 @@ impl MailStore {
                     if t.account_num == *acc_id
                         && t.members.iter().any(|(_, p, u)| p == path && *u == *uid)
                     {
-                        if t.folder_path == *path
-                            && t.row.uid == *uid
-                            && t.row.dmarc != *dmarc
-                        {
+                        if t.folder_path == *path && t.row.uid == *uid && t.row.dmarc != *dmarc {
                             Arc::make_mut(&mut t.row).dmarc = *dmarc;
                             view_dirty = true;
                         }
@@ -1347,7 +1342,10 @@ impl MailStore {
                     .map(|f| {
                         (
                             f.id,
-                            (map_core_folder_kind(f.kind, &f.name, &f.path), f.path.as_str()),
+                            (
+                                map_core_folder_kind(f.kind, &f.name, &f.path),
+                                f.path.as_str(),
+                            ),
                         )
                     })
                     .collect();
@@ -1381,8 +1379,7 @@ impl MailStore {
                             None
                         };
                         let latest_dmarc = map_trust(latest_check.map(|c| c.trust));
-                        let has_list_hint =
-                            latest_check.is_some_and(|c| c.unsubscribe.is_some());
+                        let has_list_hint = latest_check.is_some_and(|c| c.unsubscribe.is_some());
                         let latest_path = fpath.to_owned();
                         let members = vec![(fid, latest_path.clone(), latest.uid)];
                         built.push((
@@ -1428,12 +1425,8 @@ impl MailStore {
                         u32,
                     )> = Vec::with_capacity(msgs.len());
                     for (fid, fkind, fpath, m) in msgs {
-                        let dkey = message_dedup_key(
-                            &m.message_id,
-                            &m.from_addr,
-                            &m.subject,
-                            m.timestamp,
-                        );
+                        let dkey =
+                            message_dedup_key(&m.message_id, &m.from_addr, &m.subject, m.timestamp);
                         let has_body = !m.body.trim().is_empty()
                             || (has_any_bodies && {
                                 lookup_key.0.clear();
@@ -1575,12 +1568,8 @@ impl MailStore {
             {
                 let is_junk = latest_kind == FolderKind::Spam;
                 let norm_email = normalize_email(&from_addr);
-                let split = self.classify_split_cached(
-                    &norm_email,
-                    &from_addr,
-                    &from_name,
-                    has_list_hint,
-                );
+                let split =
+                    self.classify_split_cached(&norm_email, &from_addr, &from_name, has_list_hint);
                 let avatar_path = self.avatar_path_for(&from_addr);
                 if latest_dmarc == DmarcStatus::Pass && avatar_path.is_none() {
                     logo_candidates.push(from_addr.clone());
@@ -2114,16 +2103,16 @@ impl MailStore {
 
         // Precompute once which live workers own a dedicated All Mail IMAP folder
         // instead of scanning `w.folders` + `to_ascii_lowercase()` per thread.
-        let all_mail_workers: HashSet<u32> = if !self.demo && self.active_folder == FolderKind::AllMail
-        {
-            self.workers
-                .iter()
-                .filter(|(_, w)| w.folders.iter().any(is_all_mail_folder))
-                .map(|(id, _)| *id)
-                .collect()
-        } else {
-            HashSet::new()
-        };
+        let all_mail_workers: HashSet<u32> =
+            if !self.demo && self.active_folder == FolderKind::AllMail {
+                self.workers
+                    .iter()
+                    .filter(|(_, w)| w.folders.iter().any(is_all_mail_folder))
+                    .map(|(id, _)| *id)
+                    .collect()
+            } else {
+                HashSet::new()
+            };
 
         // Drop old Arc references first (preserving Vec capacity) so any rare `date_group`
         // update via `Arc::make_mut` mutates in-place with refcount == 1 (zero cloning).
@@ -2368,8 +2357,7 @@ impl MailStore {
         // Deduplicate rendered cards by canonical message_id (or sender/subject/ts fallback),
         // always preferring copies with a loaded body and Inbox/Sent over All Mail/Important.
         let mut dedup_slots: HashMap<String, usize> = HashMap::new();
-        let mut raw_items: Vec<(MessageItem, String, bool, u8)> =
-            Vec::with_capacity(members.len());
+        let mut raw_items: Vec<(MessageItem, String, bool, u8)> = Vec::with_capacity(members.len());
 
         for (fid, path, uid) in members.iter() {
             let (msg_opt, cached_body, check, atts) = {
@@ -2427,10 +2415,7 @@ impl MailStore {
                 (None, m.preview.clone(), m.preview.clone())
             };
             let dkey = message_dedup_key(&m.message_id, &m.from_addr, &m.subject, m.timestamp);
-            let prio = folder_kinds
-                .get(fid)
-                .map(folder_copy_priority)
-                .unwrap_or(0);
+            let prio = folder_kinds.get(fid).map(folder_copy_priority).unwrap_or(0);
             let msg_sender = m.from_addr.clone();
             let item = MessageItem {
                 uid: m.uid,
@@ -2451,8 +2436,7 @@ impl MailStore {
                 dmarc: map_trust(check.as_ref().map(|c| c.trust)),
                 is_junk,
                 attachments: atts,
-                unsubscribe_url: unsub
-                    .and_then(|u| u.one_click.clone().or_else(|| u.web.clone())),
+                unsubscribe_url: unsub.and_then(|u| u.one_click.clone().or_else(|| u.web.clone())),
                 unsubscribe_mailto: unsub.and_then(|u| u.mailto.clone()),
                 one_click_unsubscribe: unsub.is_some_and(|u| u.one_click.is_some()),
                 collapsed: false,
@@ -2462,12 +2446,10 @@ impl MailStore {
             };
             if let Some(&slot) = dedup_slots.get(&dkey) {
                 let cur = &raw_items[slot];
-                let item_has_content = has_loaded_body
-                    || item.html.is_some()
-                    || !item.text.trim().is_empty();
-                let cur_has_content = cur.2
-                    || cur.0.html.is_some()
-                    || !cur.0.text.trim().is_empty();
+                let item_has_content =
+                    has_loaded_body || item.html.is_some() || !item.text.trim().is_empty();
+                let cur_has_content =
+                    cur.2 || cur.0.html.is_some() || !cur.0.text.trim().is_empty();
                 if (has_loaded_body, item_has_content, prio) > (cur.2, cur_has_content, cur.3) {
                     raw_items[slot] = (item, msg_sender, has_loaded_body, prio);
                 }
@@ -2545,11 +2527,8 @@ impl MailStore {
         let Some(w) = self.workers.get(&account_id) else {
             return;
         };
-        let folder_ids: HashMap<&str, u32> = w
-            .folders
-            .iter()
-            .map(|f| (f.path.as_str(), f.id))
-            .collect();
+        let folder_ids: HashMap<&str, u32> =
+            w.folders.iter().map(|f| (f.path.as_str(), f.id)).collect();
         let mut by_folder: HashMap<String, Vec<(u32, u32)>> = HashMap::new();
         for (path, uid) in missing {
             let msg_id = folder_ids
@@ -2663,7 +2642,10 @@ impl MailStore {
                 .map(|f| {
                     (
                         f.id,
-                        (map_core_folder_kind(f.kind, &f.name, &f.path), f.path.clone()),
+                        (
+                            map_core_folder_kind(f.kind, &f.name, &f.path),
+                            f.path.clone(),
+                        ),
                     )
                 })
                 .collect();
@@ -3054,9 +3036,7 @@ impl MailStore {
             .collect();
         for (acc_id, fid, path, has_cached) in targets {
             // Hydrate cached SQLite rows on the dedicated reader worker if not loaded yet.
-            if !has_cached
-                && let Some(req_tx) = &self.cache_req_tx
-            {
+            if !has_cached && let Some(req_tx) = &self.cache_req_tx {
                 let _ = req_tx.send(CacheRequest::LoadFolder {
                     account_id: acc_id,
                     folder_id: fid,
@@ -3217,7 +3197,11 @@ impl MailStore {
                     .workers
                     .get(&acc_num)
                     .is_some_and(|w| w.bodies.contains_key(&(path.clone(), uid)));
-                if !in_mem && self.pending_body_requests.insert((acc_num, path.clone(), uid)) {
+                if !in_mem
+                    && self
+                        .pending_body_requests
+                        .insert((acc_num, path.clone(), uid))
+                {
                     to_load.push((path, uid));
                 }
             }
@@ -3287,8 +3271,7 @@ impl MailStore {
                 dec_indices,
             )
         };
-        if is_demo_inbox_unread
-            && let Some(acc) = self.accounts.iter_mut().find(|a| a.id == acc_id)
+        if is_demo_inbox_unread && let Some(acc) = self.accounts.iter_mut().find(|a| a.id == acc_id)
         {
             acc.unread = acc.unread.saturating_sub(1);
         }
@@ -3467,12 +3450,9 @@ impl MailStore {
                 Some("Marked as Spam"),
                 from_checked,
             ),
-            MailAction::MoveTo(dest) => self.move_targets_to_folder(
-                &targets,
-                parse_folder_kind(&dest),
-                None,
-                from_checked,
-            ),
+            MailAction::MoveTo(dest) => {
+                self.move_targets_to_folder(&targets, parse_folder_kind(&dest), None, from_checked)
+            }
             MailAction::ToggleStar => {
                 self.apply_flag(&targets, ThreadFlag::Starred, FlagOp::Toggle, from_checked)
             }
@@ -3502,12 +3482,8 @@ impl MailStore {
                 }
                 ok
             }
-            MailAction::ApproveSender => {
-                self.apply_screener_targets(&targets, true, from_checked)
-            }
-            MailAction::BlockSender => {
-                self.apply_screener_targets(&targets, false, from_checked)
-            }
+            MailAction::ApproveSender => self.apply_screener_targets(&targets, true, from_checked),
+            MailAction::BlockSender => self.apply_screener_targets(&targets, false, from_checked),
             MailAction::ToggleVip => self.toggle_vip_targets(&targets, from_checked),
         }
     }
@@ -3778,7 +3754,11 @@ impl MailStore {
             format!("Moved {moved_count} thread(s) to {}", dest_kind.label())
         };
         self.set_status(label.clone());
-        self.set_undo(label, UNDO_ACTION_SECS, PendingUndo::Move { items: undo_items });
+        self.set_undo(
+            label,
+            UNDO_ACTION_SECS,
+            PendingUndo::Move { items: undo_items },
+        );
         self.recompute_views();
 
         // Only advance selection when the currently open thread itself moved away;
@@ -5877,7 +5857,8 @@ fn run_cache_reader_loop(
                     uids_by_folder.entry(path.as_str()).or_default().push(*uid);
                 }
                 for (folder_path, uids) in uids_by_folder {
-                    for (uid, check) in cache.get_sender_checks_batch(account_id, folder_path, &uids)
+                    for (uid, check) in
+                        cache.get_sender_checks_batch(account_id, folder_path, &uids)
                     {
                         checks.push((folder_path.to_owned(), uid, check));
                     }
@@ -6153,8 +6134,18 @@ mod tests {
         );
 
         let mut store = MailStore::new(true);
-        assert!(store.folders().iter().any(|f| f.kind == FolderKind::Important));
-        assert!(store.folders().iter().any(|f| f.kind == FolderKind::AllMail));
+        assert!(
+            store
+                .folders()
+                .iter()
+                .any(|f| f.kind == FolderKind::Important)
+        );
+        assert!(
+            store
+                .folders()
+                .iter()
+                .any(|f| f.kind == FolderKind::AllMail)
+        );
 
         // Multi-select + bulk relabel to Important + undo
         store.toggle_check_thread("demo-1");
@@ -6165,7 +6156,12 @@ mod tests {
             ActionTarget::Selection,
         );
         assert_eq!(store.checked_count(), 0);
-        assert!(store.visible_threads().iter().all(|t| t.id != "demo-1" && t.id != "demo-2"));
+        assert!(
+            store
+                .visible_threads()
+                .iter()
+                .all(|t| t.id != "demo-1" && t.id != "demo-2")
+        );
 
         store.select_folder(FolderKind::Important);
         assert_eq!(store.visible_threads().len(), 2);
@@ -6248,15 +6244,31 @@ mod tests {
             assert!(ts > now, "{expr} -> {ts} ({nice}) should be in the future");
         }
 
-        assert!(is_paper_trail_email("receipts@stripe.com", "Your receipt", ""));
-        assert!(is_paper_trail_email("no-reply@shop.io", "Order #4912 has shipped", ""));
-        assert!(!is_paper_trail_email("alice@studio.io", "Lunch tomorrow?", "See you at noon"));
+        assert!(is_paper_trail_email(
+            "receipts@stripe.com",
+            "Your receipt",
+            ""
+        ));
+        assert!(is_paper_trail_email(
+            "no-reply@shop.io",
+            "Order #4912 has shipped",
+            ""
+        ));
+        assert!(!is_paper_trail_email(
+            "alice@studio.io",
+            "Lunch tomorrow?",
+            "See you at noon"
+        ));
 
         let mut store = MailStore::new(true);
 
         // Attachment gallery aggregates demo attachments.
         let files = store.attachment_gallery();
-        assert!(files.len() >= 4, "expected >= 4 demo attachments, got {}", files.len());
+        assert!(
+            files.len() >= 4,
+            "expected >= 4 demo attachments, got {}",
+            files.len()
+        );
         assert!(files.iter().any(|f| f.category == FileCategory::Pdf));
         assert!(files.iter().any(|f| f.category == FileCategory::Image));
 
@@ -6271,10 +6283,12 @@ mod tests {
 
         // Group by sender sort mode groups by sender header.
         store.set_sort_mode(SortMode::GroupBySender);
-        assert!(store
-            .visible_threads()
-            .iter()
-            .any(|t| t.date_group.contains('@')));
+        assert!(
+            store
+                .visible_threads()
+                .iter()
+                .any(|t| t.date_group.contains('@'))
+        );
 
         // Bulk Sender Sweep + Undo.
         let target_sender = store.visible_threads()[0].sender_email.clone();
@@ -6325,10 +6339,7 @@ mod tests {
         let warm_recompute_ms = t0_warm.elapsed().as_secs_f64() * 1000.0;
 
         let t_splits = Instant::now();
-        let split_total: usize = SplitKind::ALL
-            .iter()
-            .map(|&s| store.split_count(s))
-            .sum();
+        let split_total: usize = SplitKind::ALL.iter().map(|&s| store.split_count(s)).sum();
         let five_split_counts_us = t_splits.elapsed().as_secs_f64() * 1_000_000.0;
 
         let t_sender = Instant::now();
@@ -6395,7 +6406,10 @@ mod tests {
         let sel_ver_before = store.selection_version();
 
         // SetRead(true) on explicit Thread(other_id) must mark it read WITHOUT mutating selection or hydrating detail.
-        assert!(store.execute_action(MailAction::SetRead(true), ActionTarget::Thread(other_id.clone())));
+        assert!(store.execute_action(
+            MailAction::SetRead(true),
+            ActionTarget::Thread(other_id.clone())
+        ));
         assert_eq!(store.selected_thread_id(), sel_before.as_deref());
         assert_eq!(store.detail_version(), detail_ver_before);
         assert_eq!(store.selection_version(), sel_ver_before);
@@ -6405,21 +6419,33 @@ mod tests {
         );
 
         // ToggleRead flips read -> unread -> read cleanly with ZERO double-toggle.
-        assert!(store.execute_action(MailAction::ToggleRead, ActionTarget::Thread(other_id.clone())));
+        assert!(store.execute_action(
+            MailAction::ToggleRead,
+            ActionTarget::Thread(other_id.clone())
+        ));
         assert!(store.all_threads[store.thread_index[&other_id]].row.unread);
-        assert!(store.execute_action(MailAction::ToggleRead, ActionTarget::Thread(other_id.clone())));
+        assert!(store.execute_action(
+            MailAction::ToggleRead,
+            ActionTarget::Thread(other_id.clone())
+        ));
         assert!(!store.all_threads[store.thread_index[&other_id]].row.unread);
         assert_eq!(store.selected_thread_id(), sel_before.as_deref());
         assert_eq!(store.detail_version(), detail_ver_before);
 
         // Hover Star / Pin / Archive / MoveTo on non-selected thread never change active selection.
         let was_starred = store.all_threads[store.thread_index[&other_id]].row.starred;
-        assert!(store.execute_action(MailAction::ToggleStar, ActionTarget::Thread(other_id.clone())));
+        assert!(store.execute_action(
+            MailAction::ToggleStar,
+            ActionTarget::Thread(other_id.clone())
+        ));
         assert_ne!(
             store.all_threads[store.thread_index[&other_id]].row.starred,
             was_starred
         );
-        assert!(store.execute_action(MailAction::TogglePin, ActionTarget::Thread(other_id.clone())));
+        assert!(store.execute_action(
+            MailAction::TogglePin,
+            ActionTarget::Thread(other_id.clone())
+        ));
         assert!(store.is_pinned(&other_id));
         assert!(store.execute_action(MailAction::Archive, ActionTarget::Thread(other_id.clone())));
         assert_eq!(
@@ -6450,7 +6476,10 @@ mod tests {
             .sender_email
             .clone();
         assert!(!store.is_vip(&other_email));
-        assert!(store.execute_action(MailAction::ToggleVip, ActionTarget::Thread(other_id.clone())));
+        assert!(store.execute_action(
+            MailAction::ToggleVip,
+            ActionTarget::Thread(other_id.clone())
+        ));
         assert!(store.is_vip(&other_email));
         assert_eq!(store.selected_thread_id(), sel_before.as_deref());
 
@@ -6747,7 +6776,10 @@ mod tests {
 
         // Select the thread then mark it unread again so we test Done on an unread active thread.
         store.select_thread(Some(target_id.clone()));
-        store.execute_action(MailAction::SetRead(false), ActionTarget::Thread(target_id.clone()));
+        store.execute_action(
+            MailAction::SetRead(false),
+            ActionTarget::Thread(target_id.clone()),
+        );
         assert!(store.all_threads[store.thread_index[&target_id]].row.unread);
 
         // Execute Spark Done (`MailAction::Archive` on Selection).
@@ -6880,7 +6912,10 @@ mod tests {
 
     #[test]
     fn incremental_worker_rebuild_preserves_clean_workers_and_tiered_cache_limits() {
-        assert_eq!(cache_limit_for_folder(&FolderKind::Inbox), INBOX_CACHE_LIMIT);
+        assert_eq!(
+            cache_limit_for_folder(&FolderKind::Inbox),
+            INBOX_CACHE_LIMIT
+        );
         assert_eq!(
             cache_limit_for_folder(&FolderKind::Important),
             INBOX_CACHE_LIMIT
@@ -6969,7 +7004,9 @@ mod tests {
         };
 
         let now = unix_now();
-        store.workers.insert(1, make_worker(1, 10, "Worker 1 mail", now));
+        store
+            .workers
+            .insert(1, make_worker(1, 10, "Worker 1 mail", now));
         store
             .workers
             .insert(2, make_worker(2, 20, "Worker 2 mail", now - 60));

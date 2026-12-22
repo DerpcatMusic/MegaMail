@@ -1,8 +1,8 @@
 //! Cross-mailbox `Files` Attachment Gallery (`Layer2`) with live search, file-type
 //! category filter pills (PDFs / Images / Docs / Audio / Other), and 1-click thread jump.
 
-use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::Selectable as _;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
@@ -40,12 +40,16 @@ impl FilesView {
         let search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Filter files by name, sender, or subject…")
         });
-        let sub_in = cx.subscribe_in(&search_input, window, |this, input, ev: &InputEvent, _, cx| {
-            if matches!(ev, InputEvent::Change) {
-                this.query = input.read(cx).value().to_string();
-                cx.notify();
-            }
-        });
+        let sub_in = cx.subscribe_in(
+            &search_input,
+            window,
+            |this, input, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    this.query = input.read(cx).value().to_string();
+                    cx.notify();
+                }
+            },
+        );
         let sub_store = cx.observe(&store, |_, _, cx| cx.notify());
         Self {
             store,
