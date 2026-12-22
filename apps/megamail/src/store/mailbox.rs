@@ -581,6 +581,33 @@ impl MailStore {
         }
     }
 
+    pub fn default_snippet_for(&self, account_id: &str) -> Option<&QuickSnippet> {
+        self.snippets.default_for(account_id)
+    }
+
+    pub fn save_snippet(&mut self, snippet: QuickSnippet) {
+        self.snippets.upsert(snippet);
+        if !self.demo && !cfg!(test) {
+            let _ = self.snippets.save();
+        }
+    }
+
+    pub fn delete_snippet(&mut self, id: &str) {
+        self.snippets.delete(id);
+        if !self.demo && !cfg!(test) {
+            let _ = self.snippets.save();
+        }
+    }
+
+    pub fn set_default_snippet(&mut self, account_id: &str, snippet_id: Option<String>) {
+        self.snippets
+            .default_for_account
+            .insert(account_id.to_owned(), snippet_id.unwrap_or_default());
+        if !self.demo && !cfg!(test) {
+            let _ = self.snippets.save();
+        }
+    }
+
     pub fn poll_events(&mut self) -> bool {
         if self.demo {
             let woke = self.triage.expire_due_snoozes(unix_now());
@@ -3477,20 +3504,43 @@ impl MailStore {
             .map(|s| s.id.clone());
 
         let Some(orig) = reply_to else {
+            let default_tpl = self.snippets.default_for(&account_id).cloned();
+            let (subject, body, align, font, font_size_px, text_color_hex) = match default_tpl {
+                Some(tpl) => (
+                    tpl.subject,
+                    tpl.body,
+                    tpl.align,
+                    tpl.font,
+                    if tpl.font_size_px == 0 {
+                        15
+                    } else {
+                        tpl.font_size_px
+                    },
+                    tpl.text_color_hex,
+                ),
+                None => (
+                    String::new(),
+                    String::new(),
+                    TextAlign::Left,
+                    ComposeFont::Sans,
+                    15,
+                    None,
+                ),
+            };
             return ComposeDraft {
                 id: draft_id,
                 account_id,
                 to: String::new(),
                 cc: String::new(),
                 bcc: String::new(),
-                subject: String::new(),
-                body: String::new(),
+                subject,
+                body,
                 html_body: String::new(),
                 signature_id: default_sig,
-                align: TextAlign::Left,
-                font: ComposeFont::Sans,
-                font_size_px: 15,
-                text_color_hex: None,
+                align,
+                font,
+                font_size_px,
+                text_color_hex,
                 mass_recipients: Vec::new(),
                 agent_draft_id: None,
                 archive_after_send: false,

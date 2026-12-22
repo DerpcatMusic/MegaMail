@@ -13,7 +13,8 @@ pub mod types;
 pub use mailbox::MailStore;
 pub use mcp::run_mcp_stdio;
 pub use signatures::{
-    ComposeFont, EmailSignature, MassRecipient, RichComposeOptions, SignatureStyle, TextAlign,
-    apply_merge_vars, compose_body_to_plain, compose_rich_to_html, parse_mass_recipients,
+    ComposeFont, EmailSignature, MassRecipient, QuickSnippet, RichComposeOptions, SignatureStyle,
+    TextAlign, apply_merge_vars, compose_body_to_plain, compose_rich_to_html,
+    parse_mass_recipients,
 };
 pub use types::*;

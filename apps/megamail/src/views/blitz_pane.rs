@@ -272,24 +272,39 @@ pub fn render_blitz_snapshot(
         return hit;
     }
     let width_bucket = ((css_width.clamp(280.0, 2400.0) / 16.0).round() * 16.0).clamp(280.0, 2400.0);
-    let surface = BlitzEmailSurface::load(
-        raw_html,
-        width_bucket,
-        scale,
-        zoom,
-        images_allowed,
-        dark_adapt,
-        theme,
-        wakeup_tx,
-    );
-    let snapshot = BlitzSnapshot {
-        links: surface.extract_link_hitboxes(),
-        css_height: surface.css_height,
-        tiles: surface.tiles,
+    let rendered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let surface = BlitzEmailSurface::load(
+            raw_html,
+            width_bucket,
+            scale,
+            zoom,
+            images_allowed,
+            dark_adapt,
+            theme,
+            wakeup_tx,
+        );
+        BlitzSnapshot {
+            links: surface.extract_link_hitboxes(),
+            css_height: surface.css_height,
+            tiles: surface.tiles,
+        }
+    }));
+    let snapshot = match rendered {
+        Ok(snapshot) => {
+            if let Ok(mut lru) = snapshot_lru().lock() {
+                lru.put(key, snapshot.clone());
+            }
+            snapshot
+        }
+        Err(_) => {
+            tracing::warn!("Blitz snapshot render panicked on HTML document; returning empty fallback");
+            BlitzSnapshot {
+                tiles: Vec::new(),
+                css_height: 48.0,
+                links: Vec::new(),
+            }
+        }
     };
-    if let Ok(mut lru) = snapshot_lru().lock() {
-        lru.put(key, snapshot.clone());
-    }
     snapshot
 }
 
@@ -544,9 +559,9 @@ impl BlitzEmailSurface {
         let content_h = self
             .doc
             .root_element()
-            .final_layout()
-            .size
-            .height
+            .try_layout_data()
+            .map(|d| d.final_layout.size.height)
+            .unwrap_or(48.0)
             .clamp(48.0, MAX_DOC_HEIGHT_CSS);
         self.css_height = content_h;
 
@@ -649,17 +664,15 @@ impl BlitzEmailSurface {
     }
 
     /// Extract all `<a href>` bounding boxes in CSS coordinates for instant snapshot hit-testing.
+    /// Uses `node_client_rects()` so both block CTA buttons and inline/wrapped `<a>` text runs
+    /// resolve accurately without ever calling `final_layout()` on Text/Comment nodes.
     pub fn extract_link_hitboxes(&self) -> Vec<LinkHitBox> {
         let mut out = Vec::new();
-        let mut stack = vec![(self.doc.root_node().id, 0.0_f32, 0.0_f32, None::<String>)];
-        while let Some((id, parent_x, parent_y, inherited_href)) = stack.pop() {
+        let mut stack = vec![self.doc.root_node().id];
+        while let Some(id) = stack.pop() {
             let Some(node) = self.doc.get_node(id) else {
                 continue;
             };
-            let layout = node.final_layout();
-            let abs_x = parent_x + layout.location.x;
-            let abs_y = parent_y + layout.location.y;
-            let mut active_href = inherited_href;
             if let Some(el) = node.element_data()
                 && el.name.local == local_name!("a")
                 && let Some(href) = el.attr(local_name!("href"))
@@ -670,20 +683,21 @@ impl BlitzEmailSurface {
                     || trimmed.starts_with("mailto:")
                 {
                     let href_owned = trimmed.to_owned();
-                    if layout.size.width > 1.0 && layout.size.height > 1.0 {
-                        out.push(LinkHitBox {
-                            x: abs_x,
-                            y: abs_y,
-                            w: layout.size.width,
-                            h: layout.size.height,
-                            href: href_owned.clone(),
-                        });
+                    for rect in self.doc.node_client_rects(id) {
+                        if rect.width > 1.0 && rect.height > 1.0 {
+                            out.push(LinkHitBox {
+                                x: rect.x as f32,
+                                y: rect.y as f32,
+                                w: rect.width as f32,
+                                h: rect.height as f32,
+                                href: href_owned.clone(),
+                            });
+                        }
                     }
-                    active_href = Some(href_owned);
                 }
             }
             for &child in node.children.iter().rev() {
-                stack.push((child, abs_x, abs_y, active_href.clone()));
+                stack.push(child);
             }
         }
         out
@@ -1136,5 +1150,36 @@ mod tests {
         // Toggle back to Original Light cleanly (lossless reversible presentation layer)
         surface.update_presentation(680.0, 1.0, 1.0, false, theme);
         assert!(!surface.tiles.is_empty());
+    }
+
+    #[test]
+    fn render_blitz_snapshot_handles_text_comments_and_extracts_links() {
+        let html = r#"
+        <!-- preheader comment that previously panicked final_layout() -->
+        <html><body>
+          <div>
+            Plain text node directly inside div
+            <!-- nested comment -->
+            <p>Click <a href="https://example.com/pay?id=9&utm_source=test">Pay Now</a> today.</p>
+          </div>
+        </body></html>"#;
+
+        let theme = BlitzThemeColors {
+            dark_ui: true,
+            canvas: [22, 24, 30],
+            surface_elevated: [34, 37, 46],
+            fg: [232, 235, 242],
+            fg_muted: [160, 166, 180],
+            link: [96, 165, 250],
+            border: [58, 62, 74],
+        };
+
+        let snap = render_blitz_snapshot(html, 680.0, 1.0, 1.0, false, true, theme, None);
+        assert!(!snap.tiles.is_empty(), "snapshot should render tiles without panicking on text/comment nodes");
+        assert!(
+            snap.links.iter().any(|l| l.href.starts_with("https://example.com/pay")),
+            "expected extracted link hitbox, got {:?}",
+            snap.links
+        );
     }
 }
