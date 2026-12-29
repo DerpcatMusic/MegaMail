@@ -58,7 +58,7 @@ fn unread_slot(tokens: &S2Tokens, unread: bool) -> Div {
         .when(unread, |el| el.child(status_dot(tokens)))
 }
 
-fn row_shell(id: impl Into<ElementId>, tokens: &S2Tokens) -> Stateful<Div> {
+fn row_shell(id: impl Into<ElementId>, tokens: &S2Tokens, selected: bool) -> Stateful<Div> {
     let hover_bg = tokens.hover_bg;
     div()
         .id(id)
@@ -67,22 +67,34 @@ fn row_shell(id: impl Into<ElementId>, tokens: &S2Tokens) -> Stateful<Div> {
         .py(px(SP_12))
         .border_b_1()
         .border_color(tokens.border)
+        .when(selected, |el| {
+            el.bg(tokens.selected_bg)
+                .border_l_2()
+                .border_color(tokens.accent)
+        })
         .flex()
         .flex_row()
         .items_center()
         .gap(px(SP_12))
-        .hover(move |s| s.bg(hover_bg))
+        .when(!selected, |el| el.hover(move |s| s.bg(hover_bg)))
 }
 
 impl CatchUpView {
     pub fn new(store: Entity<MailStore>, cx: &mut Context<Self>) -> Self {
-        let revision = |s: &MailStore| (s.list_version(), s.nav_version(), s.detail_version());
-        let mut previous = revision(store.read(cx));
+        let data_rev = |s: &MailStore| (s.list_version(), s.nav_version());
+        let mut prev_data = data_rev(store.read(cx));
+        let mut prev_sel = store.read(cx).selection_version();
         let obs = cx.observe(&store, move |this, store, cx| {
-            let next = revision(store.read(cx));
-            if previous != next {
-                previous = next;
+            let s = store.read(cx);
+            let next_data = data_rev(s);
+            let next_sel = s.selection_version();
+            if prev_data != next_data {
+                prev_data = next_data;
+                prev_sel = next_sel;
                 this.refresh(cx);
+            } else if prev_sel != next_sel {
+                prev_sel = next_sel;
+                cx.notify();
             }
         });
         let mut view = Self {
@@ -101,7 +113,6 @@ impl CatchUpView {
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
         let compute = self.store.read(cx).prepare_catch_up();
-        self.snapshot = None;
         self.refresh = Some(cx.spawn(async move |weak, cx| {
             let snapshot = cx
                 .background_executor()
@@ -191,8 +202,8 @@ impl CatchUpView {
                     )
                     .child(
                         div()
+                            .font_family(tokens.font_brand())
                             .text_size(px(TYPE_TITLE_M))
-                            .font_weight(WEIGHT_BOLD)
                             .text_color(fg)
                             .child(count.to_string()),
                     )
@@ -208,11 +219,13 @@ impl CatchUpView {
         strip
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_task_row(
         &self,
         id_prefix: &'static str,
         idx: usize,
         item: &CatchUpItem,
+        selected: bool,
         tokens: &S2Tokens,
         owner_default: &str,
         view: &Entity<Self>,
@@ -326,7 +339,7 @@ impl CatchUpView {
             )
             .child(pill_tag(tokens, reason_bg, reason_fg, item.reason.clone()));
 
-        row_shell((id_prefix, idx * 3 + 1), tokens)
+        row_shell((id_prefix, idx * 3 + 1), tokens, selected)
             .child(main_jump)
             .child(
                 row_bond(tokens)
@@ -435,6 +448,7 @@ impl CatchUpView {
         &self,
         idx: usize,
         rec: &PaperTrailRecord,
+        selected: bool,
         tokens: &S2Tokens,
         view: &Entity<Self>,
     ) -> Stateful<Div> {
@@ -553,40 +567,42 @@ impl CatchUpView {
                 )
             });
 
-        row_shell(("catchup-fin", idx), tokens).child(jump).child(
-            row_bond(tokens)
-                .flex_shrink_0()
-                .child(action_btn(
-                    ("fin-rev", idx),
-                    tokens,
-                    ButtonTone::Quiet,
-                    Some(IconName::Check),
-                    Some(if rec.reviewed { "Reviewed" } else { "Review" }),
-                    None,
-                    rec.reviewed,
-                    move |_, cx| {
-                        sh_rev.update(cx, |s, cx| {
-                            s.toggle_paper_trail_reviewed(&key_rev);
-                            cx.notify();
-                        });
-                    },
-                ))
-                .child(action_btn(
-                    ("fin-paid", idx),
-                    tokens,
-                    ButtonTone::Quiet,
-                    Some(IconName::ShieldCheck),
-                    Some(if rec.paid { "Paid" } else { "Mark paid" }),
-                    None,
-                    rec.paid,
-                    move |_, cx| {
-                        sh_paid.update(cx, |s, cx| {
-                            s.toggle_paper_trail_paid(&key_paid);
-                            cx.notify();
-                        });
-                    },
-                )),
-        )
+        row_shell(("catchup-fin", idx), tokens, selected)
+            .child(jump)
+            .child(
+                row_bond(tokens)
+                    .flex_shrink_0()
+                    .child(action_btn(
+                        ("fin-rev", idx),
+                        tokens,
+                        ButtonTone::Quiet,
+                        Some(IconName::Check),
+                        Some(if rec.reviewed { "Reviewed" } else { "Review" }),
+                        None,
+                        rec.reviewed,
+                        move |_, cx| {
+                            sh_rev.update(cx, |s, cx| {
+                                s.toggle_paper_trail_reviewed(&key_rev);
+                                cx.notify();
+                            });
+                        },
+                    ))
+                    .child(action_btn(
+                        ("fin-paid", idx),
+                        tokens,
+                        ButtonTone::Quiet,
+                        Some(IconName::ShieldCheck),
+                        Some(if rec.paid { "Paid" } else { "Mark paid" }),
+                        None,
+                        rec.paid,
+                        move |_, cx| {
+                            sh_paid.update(cx, |s, cx| {
+                                s.toggle_paper_trail_paid(&key_paid);
+                                cx.notify();
+                            });
+                        },
+                    )),
+            )
     }
 }
 
@@ -617,11 +633,12 @@ impl Render for CatchUpView {
             .map(|a| a.label.clone())
             .unwrap_or_else(|| "Owner".to_owned());
 
+        let selected_tid = store.selected_thread_id().map(str::to_owned);
         let view = cx.entity();
         let header = div()
             .w_full()
-            .px(px(SP_24))
-            .py(px(SP_16))
+            .px(px(SP_16))
+            .py(px(SP_12))
             .flex()
             .flex_row()
             .items_center()
@@ -640,10 +657,10 @@ impl Render for CatchUpView {
                     )
                     .child(
                         div()
-                            .text_size(px(TYPE_HEADING))
-                            .font_weight(WEIGHT_BOLD)
+                            .font_family(tokens.font_brand())
+                            .text_size(px(TYPE_HEADING - 2.0))
                             .text_color(tokens.text_primary)
-                            .child("Catch-up"),
+                            .child("CATCH-UP"),
                     ),
             )
             .child(
@@ -687,25 +704,12 @@ impl Render for CatchUpView {
 
         let mut page = div()
             .w_full()
-            .max_w(px(940.0))
-            .mx_auto()
-            .px(px(SP_24))
+            .px(px(SP_12))
             .pb(px(SP_24))
             .flex()
             .flex_col()
             .gap(px(SP_8))
-            .child(self.render_kpi_strip(&tokens, snap, &view))
-            .child(
-                row_bond(&tokens)
-                    .pb(px(SP_6))
-                    .child(icons::icon(IconName::EyeOff, 13.0, tokens.text_muted))
-                    .child(
-                        div()
-                            .text_size(px(TYPE_DETAIL))
-                            .text_color(tokens.text_muted)
-                            .child("Reviewing Catch-up leaves unread messages untouched until you open them."),
-                    ),
-            );
+            .child(self.render_kpi_strip(&tokens, snap, &view));
 
         let mut any_rendered = false;
         let mut shown = std::collections::HashSet::new();
@@ -753,10 +757,12 @@ impl Render for CatchUpView {
                         .child(div().pt(px(SP_8)).child(section_header(&tokens, title)))
                         .child(hairline_h(&tokens));
                 }
+                let is_sel = selected_tid.as_deref() == Some(item.thread_id.as_str());
                 page = page.child(self.render_task_row(
                     prefix,
                     idx,
                     item,
+                    is_sel,
                     &tokens,
                     &owner_default,
                     &view,
@@ -868,7 +874,9 @@ impl Render for CatchUpView {
                             has_more = true;
                             break;
                         }
-                        page = page.child(self.render_finance_row(row_idx, rec, &tokens, &view));
+                        let is_sel = selected_tid.as_deref() == Some(rec.thread_id.as_str());
+                        page = page
+                            .child(self.render_finance_row(row_idx, rec, is_sel, &tokens, &view));
                         row_idx += 1;
                     }
                 }
@@ -876,7 +884,8 @@ impl Render for CatchUpView {
                 let limit = self.page_size;
                 has_more |= snap.finance_records.len() > limit;
                 for (idx, rec) in snap.finance_records.iter().take(limit).enumerate() {
-                    page = page.child(self.render_finance_row(idx, rec, &tokens, &view));
+                    let is_sel = selected_tid.as_deref() == Some(rec.thread_id.as_str());
+                    page = page.child(self.render_finance_row(idx, rec, is_sel, &tokens, &view));
                 }
             }
 
@@ -941,7 +950,7 @@ impl Render for CatchUpView {
                     format!("Draft to {}", ad.to.trim())
                 };
                 page = page.child(
-                    row_shell(("cu-review", idx), &tokens)
+                    row_shell(("cu-review", idx), &tokens, false)
                         .justify_between()
                         .cursor_pointer()
                         .on_click(move |_, _, cx| {

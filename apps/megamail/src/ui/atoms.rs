@@ -39,6 +39,7 @@ pub enum TrustLevel {
 /// Opaque Spectrum 2 surface container bound to one of the 4 elevation layers.
 pub fn surface(tokens: &S2Tokens, layer: SurfaceLayer) -> Div {
     let base = div()
+        .font_family(tokens.font_ui())
         .bg(tokens.surface(layer))
         .text_color(tokens.text_primary);
     match layer {
@@ -278,8 +279,8 @@ pub fn date_group_header(tokens: &S2Tokens, label: &str, count: usize) -> Div {
         .flex_shrink_0()
         .child(
             div()
-                .text_size(px(tokens.text(TYPE_DETAIL)))
-                .font_weight(WEIGHT_BOLD)
+                .font_family(tokens.font_brand())
+                .text_size(px(10.0))
                 .text_color(tokens.text_muted)
                 .child(label.to_uppercase()),
         )
@@ -366,14 +367,14 @@ pub fn kbd_hint(tokens: &S2Tokens, keys: &str) -> Div {
     )
 }
 
-/// Subtle uppercase section label for navigation and settings groups.
+/// Subtle uppercase section eyebrow styled in the extended brand face.
 pub fn section_header(tokens: &S2Tokens, title: &str) -> Div {
     div()
         .px(px(SP_8))
         .pt(px(SP_12))
         .pb(px(SP_4))
-        .text_size(px(TYPE_DETAIL))
-        .font_weight(WEIGHT_BOLD)
+        .font_family(tokens.font_brand())
+        .text_size(px(10.0))
         .text_color(tokens.text_muted)
         .child(title.to_uppercase())
 }

@@ -7,7 +7,7 @@ use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement, ParentElement as _,
-    Render, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
+    Render, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px, svg,
 };
 
 use crate::store::{FolderKind, FolderSummary, MailStore};
@@ -15,9 +15,7 @@ use crate::ui::atoms::{
     hairline_h, kit_btn, nav_item, pill_tag, row_bond, section_header, surface,
 };
 use crate::ui::icons;
-use crate::ui::tokens::{
-    ButtonTone, S2Tokens, SurfaceLayer, TYPE_DETAIL, TYPE_TITLE_M, WEIGHT_BOLD,
-};
+use crate::ui::tokens::{ButtonTone, S2Tokens, SurfaceLayer, TYPE_DETAIL, TYPE_TITLE_M};
 
 /// Events emitted from the navigation rail to [`WorkspaceView`].
 #[derive(Clone, Debug)]
@@ -195,19 +193,23 @@ impl Render for NavRailView {
                         .flex_1()
                         .min_w_0()
                         .overflow_hidden()
-                        .child(div().flex_shrink_0().child(icons::icon(
-                            IconName::Mail,
-                            (16.0 * tokens.scale()).round(),
-                            tokens.text_primary,
-                        )))
+                        .child(
+                            div().flex_shrink_0().child(
+                                svg()
+                                    .path("icons/megamail-mark.svg")
+                                    .w(px((24.0 * tokens.scale()).round()))
+                                    .h(px((14.0 * tokens.scale()).round()))
+                                    .text_color(tokens.text_primary),
+                            ),
+                        )
                         .child(
                             div()
                                 .min_w_0()
                                 .truncate()
-                                .text_size(px(tokens.text(TYPE_TITLE_M)))
-                                .font_weight(WEIGHT_BOLD)
+                                .font_family(tokens.font_brand())
+                                .text_size(px(tokens.text(TYPE_TITLE_M - 1.5)))
                                 .text_color(tokens.text_primary)
-                                .child("MegaMail"),
+                                .child("MEGAMAIL"),
                         )
                         .when(is_demo, |b| {
                             b.child(pill_tag(

@@ -3817,13 +3817,16 @@ impl MailStore {
         let opened = config::config_base()
             .ok_or_else(|| "Private configuration unavailable".to_string())
             .and_then(|dir| {
-                CampaignJournal::open(dir.join("campaign.jsonl"), self.wakeup_tx.clone())
+                CampaignJournal::open_if_present(dir.join("campaign.jsonl"), self.wakeup_tx.clone())
             });
         match opened {
-            Ok((journal, run)) => {
+            Ok(None) => {
+                self.campaign_journal = Ok(None);
+            }
+            Ok(Some((journal, run))) => {
                 self.campaign_journal = Ok(Some(journal));
                 // A crash before the review queue handoff leaves the draft in Review.
-                self.active_campaign = run.filter(|r| {
+                self.active_campaign = Some(run).filter(|r| {
                     !r.draft
                         .agent_draft_id
                         .as_deref()
@@ -3834,8 +3837,34 @@ impl MailStore {
                 });
                 self.campaign_changed();
             }
-            Err(e) => self.campaign_error(e),
+            Err(e) => {
+                // Do not surface a modal/toast on startup when no campaign is active here.
+                tracing::warn!("Campaign recovery skipped: {e}");
+                self.campaign_journal = Err(e);
+            }
         }
+    }
+
+    fn ensure_campaign_journal(&mut self) -> Result<Option<&mut CampaignJournal>, String> {
+        if self.demo || cfg!(test) {
+            return self
+                .campaign_journal
+                .as_mut()
+                .map(|opt| opt.as_mut())
+                .map_err(|e| e.clone());
+        }
+        let needs_open = matches!(self.campaign_journal, Ok(None) | Err(_));
+        if needs_open {
+            let dir = config::config_base()
+                .ok_or_else(|| "Private configuration unavailable".to_string())?;
+            let (journal, _existing) =
+                CampaignJournal::open(dir.join("campaign.jsonl"), self.wakeup_tx.clone())?;
+            self.campaign_journal = Ok(Some(journal));
+        }
+        self.campaign_journal
+            .as_mut()
+            .map(|opt| opt.as_mut())
+            .map_err(|e| e.clone())
     }
 
     fn campaign_error(&mut self, error: String) {
@@ -3863,9 +3892,7 @@ impl MailStore {
 
     pub fn start_mass_campaign(&mut self, draft: ComposeDraft) -> Result<u64, String> {
         if draft.source.is_some() || draft.reply_target.is_some() || draft.in_reply_to.is_some() {
-            return Err(
-                "Use a new message for a campaign. Replies and forwards stay private.".into(),
-            );
+            return Err("Campaigns require a new message; replies stay private.".into());
         }
         if self.active_campaign.as_ref().is_some_and(|r| {
             r.pending()
@@ -3920,8 +3947,9 @@ impl MailStore {
         {
             return Err("Invalid campaign sender domain".into());
         }
-        if let Some(journal) = self.campaign_journal.as_mut().map_err(|e| e.clone())? {
-            journal.begin(&run, self.wakeup_tx.clone())?;
+        let wake = self.wakeup_tx.clone();
+        if let Some(journal) = self.ensure_campaign_journal()? {
+            journal.begin(&run, wake)?;
         }
         if let Some(id) = run.draft.agent_draft_id.as_deref()
             && let Err(e) = self.remove_review_draft(id)
@@ -5784,36 +5812,6 @@ impl MailStore {
         move || build_catch_up_snapshot(&inputs, &self_emails, &triage, summaries, active_subs, now)
     }
 
-    /// Deliberately jump from Catch-up to a source thread and open it (this is the
-    /// ONLY Catch-up interaction that marks an unread thread as seen).
-    pub fn open_thread_from_catch_up(&mut self, thread_id: &str) {
-        let Some(&idx) = self.thread_index.get(thread_id) else {
-            return;
-        };
-        let (acc_id, fkind) = (
-            self.all_threads[idx].row.account_id.clone(),
-            self.all_threads[idx].folder_kind.clone(),
-        );
-        if self
-            .active_account_id
-            .as_deref()
-            .is_some_and(|active| active != acc_id)
-        {
-            self.active_account_id = None;
-        }
-        let now = unix_now();
-        self.active_folder = if self.triage.is_snoozed(thread_id, now) {
-            FolderKind::Snoozed
-        } else {
-            fkind
-        };
-        self.active_split = SplitKind::All;
-        self.filter_mode = FilterMode::All;
-        self.search_query.clear();
-        self.recompute_views();
-        self.select_thread(Some(thread_id.to_owned()));
-    }
-
     /// Resolve or reopen a Catch-up commitment without touching the thread's unread flag.
     pub fn set_catch_up_resolved(&mut self, thread_id: &str, resolved: bool) {
         self.triage.set_commitment_resolved(thread_id, resolved);
@@ -6573,15 +6571,9 @@ impl MailStore {
                     if matches!(orig.dmarc, DmarcStatus::Fail | DmarcStatus::Suspicious)
                         || orig.is_junk
                     {
-                        Some(
-                            "Sender authentication or spam check failed. Verify the reply address."
-                                .into(),
-                        )
+                        Some("Sender failed verification. Check the To address.".into())
                     } else if targets.redirected {
-                        Some(format!(
-                            "Reply-To differs from {}. Verify the recipient.",
-                            orig.sender_email
-                        ))
+                        Some(format!("Replies go to {} instead of sender.", draft.to))
                     } else {
                         None
                     };
@@ -6591,7 +6583,7 @@ impl MailStore {
         if orig.body_loaded && !orig.text.trim().is_empty() {
             draft.body = super::reply::quote(&orig.date, &orig.sender_email, &orig.text);
         } else {
-            draft.reply_warning = Some("Original unavailable. Verify recipient and reply without a quote only if intended.".into());
+            draft.reply_warning = Some("Original not loaded yet; sending without a quote.".into());
         }
         draft.reply_target = self.selected_thread_id.clone();
         draft.in_reply_to = (!orig.message_id.is_empty()).then(|| orig.message_id.clone());

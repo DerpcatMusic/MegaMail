@@ -27,11 +27,11 @@ use megamail_core::worker::{invalid_recipient, parse_recipients};
 
 use crate::store::{
     ActionTarget, Density, DmarcStatus, FolderKind, LayoutMode, MailAction, MailStore, MessageItem,
-    ReaderMode, SnoozePreset, ThemePreset, ThreadDetail, UiScale,
+    ReaderMode, SnoozePreset, ThemePreset, ThreadDetail, ThreadRow, UiScale,
 };
 use crate::ui::atoms::{
     empty_state, hairline_h, hairline_v, kit_btn, pill_tag, row_bond, row_peer, section_header,
-    sender_avatar, surface, toolbar_bar, trust_badge,
+    sender_avatar, status_dot, surface, toolbar_bar, trust_badge,
 };
 use crate::ui::icons;
 use crate::ui::motion;
@@ -40,6 +40,7 @@ use crate::ui::tokens::{
     TYPE_HEADING, TYPE_TITLE_S, WEIGHT_BOLD, WEIGHT_MEDIUM, WEIGHT_REGULAR,
 };
 use crate::views::html_pane::HtmlPane;
+use crate::views::thread_list::ActiveGroupSnapshot;
 use crate::views::workspace::{FULL_LAYOUT_BREAKPOINT_PX, SENDER_INLINE_BREAKPOINT_PX};
 use crate::views::{dmarc_to_trust, format_bytes};
 
@@ -138,19 +139,9 @@ struct ReplyToProvenance {
     malformed: bool,
 }
 
-fn email_domain(addr: &str) -> Option<&str> {
-    let (_, domain) = addr.trim().rsplit_once('@')?;
-    let domain = domain.trim().trim_end_matches('.');
-    if domain.is_empty() {
-        None
-    } else {
-        Some(domain)
-    }
-}
-
-/// Inspect `msg.reply_to` against `msg.sender_email` using the mail address parser.
-/// Returns `Some` only when `Reply-To` routes replies to a different address or is malformed.
 fn different_reply_to_provenance(sender_email: &str, reply_to: &str) -> Option<ReplyToProvenance> {
+    use crate::store::reply::{email_domain, same_org_domain};
+
     let raw = reply_to.trim();
     if raw.is_empty() {
         return None;
@@ -169,7 +160,6 @@ fn different_reply_to_provenance(sender_email: &str, reply_to: &str) -> Option<R
         .map(|(_, addr)| addr)
         .unwrap_or_else(|| sender_email.trim().to_owned())
         .to_ascii_lowercase();
-    let sender_dom = email_domain(&sender_addr);
 
     let mut seen: HashSet<String> = HashSet::new();
     let mut targets: Vec<(String, String)> = Vec::new();
@@ -189,9 +179,10 @@ fn different_reply_to_provenance(sender_email: &str, reply_to: &str) -> Option<R
 
     let external_domain = targets.iter().find_map(|(_, addr)| {
         let dom = email_domain(addr)?;
-        match sender_dom {
-            Some(sdom) if dom.eq_ignore_ascii_case(sdom) => None,
-            _ => Some(dom.to_ascii_lowercase()),
+        if same_org_domain(&sender_addr, addr) {
+            None
+        } else {
+            Some(dom.to_ascii_lowercase())
         }
     });
     let display = targets
@@ -423,6 +414,12 @@ pub struct ThreadReaderView {
     wide_html: bool,
     /// Per-message indices with technical security/routing details expanded.
     expanded_warning_details: HashSet<usize>,
+    /// True when viewing the full-pane ProtonMail-style mega-list for the active group.
+    group_mega_list: bool,
+    /// True when expanded past the initial inline cap in the group stream.
+    group_show_all: bool,
+    /// Last active group key so switching groups resets inline expansion.
+    last_group_key: Option<String>,
     _obs: Subscription,
 }
 
@@ -463,6 +460,9 @@ impl ThreadReaderView {
             last_layout: Rc::new(Cell::new(None)),
             wide_html: false,
             expanded_warning_details: HashSet::new(),
+            group_mega_list: false,
+            group_show_all: false,
+            last_group_key: None,
             _obs: obs,
         }
     }
@@ -515,6 +515,25 @@ impl ThreadReaderView {
         if !self.expanded_warning_details.remove(&idx) {
             self.expanded_warning_details.insert(idx);
         }
+        cx.notify();
+    }
+
+    fn toggle_group_mega_list(&mut self, cx: &mut Context<Self>) {
+        self.group_mega_list = !self.group_mega_list;
+        cx.notify();
+    }
+
+    fn open_group_member(&mut self, thread_id: String, cx: &mut Context<Self>) {
+        self.group_mega_list = false;
+        self.store.update(cx, |s, cx| {
+            s.select_thread(Some(thread_id));
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    fn expand_all_group_rows(&mut self, cx: &mut Context<Self>) {
+        self.group_show_all = true;
         cx.notify();
     }
 
@@ -746,37 +765,48 @@ impl Render for ThreadReaderView {
         let gap_section = tokens.gap_section();
         let msg_count = detail.messages.len();
 
-        let group_controls = [
-            (-1, "group-newer", IconName::ChevronUp, "Newer in group"),
-            (1, "group-older", IconName::ChevronDown, "Older in group"),
-        ]
-        .into_iter()
-        .filter_map(|(delta, id, icon, tip)| {
-            let neighbor = self
-                .list
-                .read(cx)
-                .group_neighbor(self.store.read(cx), delta)?;
-            let store = self.store.clone();
-            Some(
-                kit_btn(id, ButtonTone::Quiet, Some(icon), None, Some(tip)).on_click(
-                    move |_, _, cx| {
-                        store.update(cx, |s, cx| {
-                            s.select_thread(Some(neighbor.clone()));
-                            cx.notify();
-                        });
-                    },
-                ),
+        let active_group = self.list.read(cx).active_group(self.store.read(cx));
+        let group_key_now = active_group.as_ref().map(|g| g.key.clone());
+        if self.last_group_key != group_key_now {
+            self.last_group_key = group_key_now;
+            self.group_show_all = false;
+            if active_group.is_none() {
+                self.group_mega_list = false;
+            }
+        }
+        let show_mega_list = self.group_mega_list && active_group.is_some();
+
+        let group_bar = active_group.as_ref().map(|group| {
+            render_group_bar(
+                group,
+                show_mega_list,
+                tokens,
+                store_handle.clone(),
+                reader_entity.clone(),
             )
-        })
-        .collect::<Vec<_>>();
+        });
+
         let mut column = div()
             .w_full()
-            .when(!use_full_width_html, |el| {
+            .when(!use_full_width_html && !show_mega_list, |el| {
                 el.max_w(px(tokens.reader_max_w())).mx_auto()
             })
             .flex()
-            .flex_col()
-            .child(
+            .flex_col();
+
+        if let Some(bar) = group_bar {
+            column = column.child(bar);
+        }
+
+        if show_mega_list && let Some(group) = active_group.as_ref() {
+            column = column.child(render_group_mega_list(
+                group,
+                None,
+                tokens,
+                reader_entity.clone(),
+            ));
+        } else {
+            column = column.child(
                 div()
                     .w_full()
                     .pb(px(gap_group))
@@ -794,7 +824,6 @@ impl Render for ThreadReaderView {
                             .text_color(tokens.text_primary)
                             .child(detail.subject.clone()),
                     )
-                    .children(group_controls)
                     .when(msg_count > 1, |el| {
                         el.child(
                             div()
@@ -806,35 +835,48 @@ impl Render for ThreadReaderView {
                     }),
             );
 
-        for (idx, msg) in detail.messages.iter().enumerate() {
-            if idx > 0 {
-                column = column.child(hairline_h(tokens));
+            for (idx, msg) in detail.messages.iter().enumerate() {
+                if idx > 0 {
+                    column = column.child(hairline_h(tokens));
+                }
+                let allowed = snap.msg_images_allowed.get(idx).copied().unwrap_or(false);
+                if msg.collapsed {
+                    column = column.child(render_collapsed_message(
+                        idx,
+                        msg,
+                        tokens,
+                        store_handle.clone(),
+                    ));
+                } else {
+                    let details_open = self.expanded_warning_details.contains(&idx);
+                    column = column.child(render_expanded_message(
+                        snap.detail_version,
+                        idx,
+                        msg_count,
+                        &detail.thread_id,
+                        msg,
+                        primary_idx == Some(idx),
+                        allowed,
+                        details_open,
+                        layout.avatar_px as f32,
+                        &self.html_pane,
+                        tokens,
+                        store_handle.clone(),
+                        reader_entity.clone(),
+                    ));
+                }
             }
-            let allowed = snap.msg_images_allowed.get(idx).copied().unwrap_or(false);
-            if msg.collapsed {
-                column = column.child(render_collapsed_message(
-                    idx,
-                    msg,
-                    tokens,
-                    store_handle.clone(),
-                ));
-            } else {
-                let details_open = self.expanded_warning_details.contains(&idx);
-                column = column.child(render_expanded_message(
-                    snap.detail_version,
-                    idx,
-                    msg_count,
-                    &detail.thread_id,
-                    msg,
-                    primary_idx == Some(idx),
-                    allowed,
-                    details_open,
-                    layout.avatar_px as f32,
-                    &self.html_pane,
-                    tokens,
-                    store_handle.clone(),
-                    reader_entity.clone(),
-                ));
+
+            if let Some(group) = active_group.as_ref() {
+                let inline_limit = if self.group_show_all { None } else { Some(40) };
+                column = column
+                    .child(div().pt(px(gap_section)).child(hairline_h(tokens)))
+                    .child(render_group_stream_section(
+                        group,
+                        inline_limit,
+                        tokens,
+                        reader_entity.clone(),
+                    ));
             }
         }
 
@@ -1472,10 +1514,9 @@ fn render_message_warning_strip(
     reader_entity: Entity<ThreadReaderView>,
 ) -> Option<Div> {
     let has_dmarc_warn = matches!(msg.dmarc, DmarcStatus::Fail | DmarcStatus::Suspicious);
-    let has_reply_to_alert =
-        reply_to_prov.is_some_and(|p| p.malformed || p.external_domain.is_some());
+    let has_malformed_reply_to = reply_to_prov.is_some_and(|p| p.malformed);
 
-    if !has_dmarc_warn && !has_reply_to_alert && images_allowed {
+    if !has_dmarc_warn && !has_malformed_reply_to && images_allowed {
         return None;
     }
 
@@ -1492,7 +1533,7 @@ fn render_message_warning_strip(
             tokens.notice,
             IconName::ShieldAlert,
         ),
-        _ if has_reply_to_alert => (
+        _ if has_malformed_reply_to => (
             tokens.notice_soft,
             tokens.notice,
             tokens.notice,
@@ -1506,66 +1547,29 @@ fn render_message_warning_strip(
         ),
     };
 
-    let summary = match (msg.dmarc, reply_to_prov, images_allowed) {
-        (DmarcStatus::Suspicious, Some(prov), false) if prov.malformed => {
-            "DMARC failed and Reply-To header is malformed. Remote images are hidden.".to_owned()
-        }
-        (DmarcStatus::Suspicious, Some(prov), true) if prov.malformed => {
-            "DMARC failed and Reply-To header is malformed. Choose reply recipients manually."
-                .to_owned()
-        }
-        (DmarcStatus::Suspicious, Some(prov), false) => format!(
-            "Suspicious authentication (DMARC failed) · Replies route to {}. Verify before sending. Remote images are hidden.",
-            prov.display
-        ),
-        (DmarcStatus::Suspicious, Some(prov), true) => format!(
-            "Suspicious authentication (DMARC failed) · Replies route to {}. Verify before sending.",
-            prov.display
-        ),
-        (DmarcStatus::Fail, Some(prov), false) if prov.malformed => {
-            "DMARC failed and Reply-To header is malformed. Remote images are hidden.".to_owned()
-        }
-        (DmarcStatus::Fail, Some(prov), true) if prov.malformed => {
-            "DMARC failed and Reply-To header is malformed. Choose reply recipients manually."
-                .to_owned()
-        }
-        (DmarcStatus::Fail, Some(prov), false) => format!(
-            "DMARC failed · Replies route to {}. Verify before sending. Remote images are hidden.",
-            prov.display
-        ),
-        (DmarcStatus::Fail, Some(prov), true) => format!(
-            "DMARC failed · Replies route to {}. Verify before sending.",
-            prov.display
-        ),
-        (DmarcStatus::Suspicious, None, false) => {
-            "Suspicious sender authentication (DMARC failed). Remote images are hidden.".to_owned()
-        }
-        (DmarcStatus::Suspicious, None, true) => {
-            "Suspicious sender authentication (DMARC failed).".to_owned()
-        }
-        (DmarcStatus::Fail, None, false) => {
-            "DMARC verification failed for this sender. Remote images are hidden.".to_owned()
-        }
-        (DmarcStatus::Fail, None, true) => "DMARC verification failed for this sender.".to_owned(),
-        (_, Some(prov), false) if prov.malformed => {
-            "Malformed Reply-To header. Remote images are hidden.".to_owned()
-        }
-        (_, Some(prov), true) if prov.malformed => {
-            "Malformed Reply-To header. Choose reply recipients manually.".to_owned()
-        }
-        (_, Some(prov), false) if prov.external_domain.is_some() => format!(
-            "Replies route to a different domain ({}). Verify before sending. Remote images are hidden.",
-            prov.display
-        ),
-        (_, Some(prov), true) if prov.external_domain.is_some() => format!(
-            "Replies route to a different domain ({}). Verify before sending.",
-            prov.display
-        ),
-        (_, _, false) => "Remote images are hidden for this message.".to_owned(),
-        _ => return None,
-    };
+    let mut parts: Vec<String> = Vec::new();
+    match msg.dmarc {
+        DmarcStatus::Suspicious => parts.push("Sender failed authentication".to_owned()),
+        DmarcStatus::Fail => parts.push("Sender unverified (DMARC failed)".to_owned()),
+        _ => {}
+    }
+    if has_malformed_reply_to {
+        parts.push("Malformed Reply-To header".to_owned());
+    } else if has_dmarc_warn
+        && let Some(prov) = reply_to_prov
+        && prov.external_domain.is_some()
+    {
+        parts.push(format!("Replies go to {}", prov.display));
+    }
+    if !images_allowed {
+        parts.push("Remote images hidden".to_owned());
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let summary = parts.join(" · ");
 
-    let has_technical_details = has_dmarc_warn || has_reply_to_alert;
+    let has_technical_details = has_dmarc_warn || has_malformed_reply_to;
     let sh_once = store.clone();
     let tid_once = thread_id.to_owned();
     let uid = msg.uid;
@@ -1574,13 +1578,9 @@ fn render_message_warning_strip(
 
     let dmarc_detail = match msg.dmarc {
         DmarcStatus::Pass => "DMARC: Pass",
-        DmarcStatus::Fail => {
-            "DMARC: Failed (sender domain did not authenticate; logos do not verify identity)"
-        }
-        DmarcStatus::Suspicious => {
-            "DMARC: Suspicious (authentication failed with spoof indicators; logos do not verify identity)"
-        }
-        DmarcStatus::Neutral => "DMARC: None reported",
+        DmarcStatus::Fail => "DMARC: Failed",
+        DmarcStatus::Suspicious => "DMARC: Suspicious",
+        DmarcStatus::Neutral => "DMARC: None",
     };
 
     Some(
@@ -1701,18 +1701,18 @@ fn render_message_warning_strip(
                     .child(format!("From: {}", msg.sender_email));
                 if let Some(prov) = reply_to_prov {
                     let dom_note = if prov.malformed {
-                        " (malformed header)"
+                        " (malformed)"
                     } else if prov.external_domain.is_some() {
-                        " (different domain — routing header only, not verified identity)"
+                        " (external domain)"
                     } else {
-                        " (different address on same domain)"
+                        ""
                     };
                     details = details.child(format!("Reply-To: {}{dom_note}", prov.display));
                 }
                 details = details.child(if images_allowed {
                     "Remote images: Allowed"
                 } else {
-                    "Remote images: Blocked until you choose Load once or Always allow sender"
+                    "Remote images: Blocked"
                 });
                 el.child(details)
             }),
@@ -2002,7 +2002,7 @@ fn render_expanded_message(
                                     tokens,
                                     tokens.notice_soft,
                                     tokens.notice,
-                                    "Different domain",
+                                    "External",
                                 ))
                             }),
                     )
@@ -2442,6 +2442,394 @@ fn render_sender_context_pane(
         )
 }
 
+fn render_group_bar(
+    group: &ActiveGroupSnapshot,
+    mega_list_active: bool,
+    tokens: &S2Tokens,
+    store: Entity<MailStore>,
+    reader: Entity<ThreadReaderView>,
+) -> Div {
+    let total = group.members.len();
+    let unread_ids: Vec<String> = group
+        .members
+        .iter()
+        .filter(|r| r.unread)
+        .map(|r| r.id.clone())
+        .collect();
+    let all_ids: Vec<String> = group.members.iter().map(|r| r.id.clone()).collect();
+    let newer_id = group
+        .active_index
+        .checked_sub(1)
+        .and_then(|i| group.members.get(i))
+        .map(|r| r.id.clone());
+    let older_id = group
+        .members
+        .get(group.active_index + 1)
+        .map(|r| r.id.clone());
+    let toggle_label = if mega_list_active {
+        "Read email".to_owned()
+    } else {
+        format!("All {total}")
+    };
+
+    let mut actions = row_bond(tokens).flex_shrink_0();
+    {
+        let re = reader.clone();
+        actions = actions.child(
+            kit_btn(
+                "group-toggle-mega-list",
+                if mega_list_active {
+                    ButtonTone::Secondary
+                } else {
+                    ButtonTone::Quiet
+                },
+                Some(IconName::ListFilter),
+                Some(&toggle_label),
+                Some("Switch between full group list and email reader"),
+            )
+            .xsmall()
+            .selected(mega_list_active)
+            .on_click(move |_, _, cx| {
+                re.update(cx, |this, cx| this.toggle_group_mega_list(cx));
+            }),
+        );
+    }
+    if let Some(tid) = newer_id {
+        let re = reader.clone();
+        actions = actions.child(
+            kit_btn(
+                "group-newer",
+                ButtonTone::Quiet,
+                Some(IconName::ChevronUp),
+                None,
+                Some("Newer in group"),
+            )
+            .xsmall()
+            .on_click(move |_, _, cx| {
+                re.update(cx, |this, cx| this.open_group_member(tid.clone(), cx));
+            }),
+        );
+    }
+    if let Some(tid) = older_id {
+        let re = reader.clone();
+        actions = actions.child(
+            kit_btn(
+                "group-older",
+                ButtonTone::Quiet,
+                Some(IconName::ChevronDown),
+                None,
+                Some("Older in group"),
+            )
+            .xsmall()
+            .on_click(move |_, _, cx| {
+                re.update(cx, |this, cx| this.open_group_member(tid.clone(), cx));
+            }),
+        );
+    }
+    if !unread_ids.is_empty() {
+        let sh = store.clone();
+        actions = actions.child(
+            kit_btn(
+                "group-mark-all-read",
+                ButtonTone::Quiet,
+                Some(IconName::MailOpen),
+                Some("Mark read"),
+                Some("Mark every email in this group read"),
+            )
+            .xsmall()
+            .on_click(move |_, _, cx| {
+                let ids = unread_ids.clone();
+                sh.update(cx, |s, cx| {
+                    s.execute_action(MailAction::SetRead(true), ActionTarget::Threads(ids));
+                    cx.notify();
+                });
+            }),
+        );
+    }
+    {
+        let sh = store;
+        actions = actions.child(
+            kit_btn(
+                "group-archive-all",
+                ButtonTone::Quiet,
+                Some(IconName::Archive),
+                Some("Archive all"),
+                Some("Archive every email in this group (with Undo)"),
+            )
+            .xsmall()
+            .on_click(move |_, _, cx| {
+                let ids = all_ids.clone();
+                sh.update(cx, |s, cx| {
+                    s.execute_action(MailAction::Archive, ActionTarget::Threads(ids));
+                    cx.notify();
+                });
+            }),
+        );
+    }
+
+    div()
+        .w_full()
+        .mb(px(tokens.gap_group()))
+        .px(px(tokens.gap_group()))
+        .py(px(tokens.gap_peer()))
+        .rounded(px(tokens.radius_md()))
+        .bg(tokens.surface(SurfaceLayer::Layer1))
+        .border_1()
+        .border_color(tokens.border)
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(tokens.gap_peer()))
+        .child(
+            row_bond(tokens)
+                .min_w_0()
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(tokens.text(TYPE_BODY_S)))
+                        .font_weight(WEIGHT_BOLD)
+                        .text_color(tokens.text_primary)
+                        .child(group.title.clone()),
+                )
+                .child(pill_tag(
+                    tokens,
+                    tokens.gray_100,
+                    tokens.text_secondary,
+                    format!("{}/{total}", group.active_index + 1),
+                )),
+        )
+        .child(actions)
+}
+
+fn render_group_member_row(
+    idx: usize,
+    row: &ThreadRow,
+    active: bool,
+    show_sender: bool,
+    tokens: &S2Tokens,
+    reader: Entity<ThreadReaderView>,
+) -> Stateful<Div> {
+    let tid = row.id.clone();
+    let hover_bg = tokens.hover_bg;
+    let sender = if row.sender_name.is_empty() {
+        row.sender_email.clone()
+    } else {
+        row.sender_name.clone()
+    };
+    let subject = if row.subject.trim().is_empty() {
+        "(No subject)".to_owned()
+    } else {
+        row.subject.clone()
+    };
+
+    div()
+        .id(("group-mega-row", idx))
+        .w_full()
+        .px(px(tokens.gap_group()))
+        .py(px(tokens.gap_peer()))
+        .border_b_1()
+        .border_color(tokens.border)
+        .when(active, |el| {
+            el.bg(tokens.selected_bg)
+                .border_l_2()
+                .border_color(tokens.accent)
+        })
+        .when(!active, |el| el.hover(move |s| s.bg(hover_bg)))
+        .cursor_pointer()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(tokens.gap_peer()))
+        .on_click(move |_, _, cx| {
+            reader.update(cx, |this, cx| this.open_group_member(tid.clone(), cx));
+        })
+        .child(
+            div()
+                .w(px(10.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(row.unread, |el| el.child(status_dot(tokens))),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    row_bond(tokens)
+                        .min_w_0()
+                        .when(show_sender, |el| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(tokens.text(TYPE_BODY_S)))
+                                    .font_weight(if row.unread {
+                                        WEIGHT_BOLD
+                                    } else {
+                                        WEIGHT_MEDIUM
+                                    })
+                                    .text_color(tokens.text_secondary)
+                                    .child(format!("{sender} ·")),
+                            )
+                        })
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(tokens.text(TYPE_BODY_S)))
+                                .font_weight(if row.unread || active {
+                                    WEIGHT_BOLD
+                                } else {
+                                    WEIGHT_MEDIUM
+                                })
+                                .text_color(if active {
+                                    tokens.selected_fg
+                                } else {
+                                    tokens.text_primary
+                                })
+                                .child(subject),
+                        )
+                        .when(row.message_count > 1, |el| {
+                            el.child(pill_tag(
+                                tokens,
+                                tokens.gray_100,
+                                tokens.text_muted,
+                                row.message_count.to_string(),
+                            ))
+                        })
+                        .when(row.starred, |el| {
+                            el.child(icons::icon(IconName::StarFill, 11.0, tokens.notice))
+                        })
+                        .when(row.has_attachments, |el| {
+                            el.child(icons::icon(IconName::Paperclip, 11.0, tokens.text_muted))
+                        }),
+                )
+                .when(!row.snippet.trim().is_empty(), |el| {
+                    el.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(tokens.text(TYPE_DETAIL)))
+                            .text_color(tokens.text_muted)
+                            .child(row.snippet.clone()),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_size(px(tokens.text(TYPE_DETAIL)))
+                .text_color(tokens.text_muted)
+                .child(row.timestamp.clone()),
+        )
+}
+
+fn render_group_mega_list(
+    group: &ActiveGroupSnapshot,
+    limit: Option<usize>,
+    tokens: &S2Tokens,
+    reader: Entity<ThreadReaderView>,
+) -> Div {
+    let total = group.members.len();
+    let show_n = limit.map_or(total, |cap| cap.min(total));
+    let mut list = div()
+        .w_full()
+        .rounded(px(tokens.radius_md()))
+        .border_1()
+        .border_color(tokens.border)
+        .overflow_hidden()
+        .flex()
+        .flex_col();
+
+    for (idx, row) in group.members.iter().take(show_n).enumerate() {
+        list = list.child(render_group_member_row(
+            idx,
+            row,
+            idx == group.active_index,
+            group.multi_sender,
+            tokens,
+            reader.clone(),
+        ));
+    }
+
+    if total > show_n {
+        let re = reader;
+        list = list.child(
+            div()
+                .w_full()
+                .px(px(tokens.gap_group()))
+                .py(px(tokens.gap_peer()))
+                .flex()
+                .justify_center()
+                .child(
+                    kit_btn(
+                        "group-show-all-rows",
+                        ButtonTone::Quiet,
+                        Some(IconName::ChevronDown),
+                        Some(&format!("Show all {total} emails")),
+                        None,
+                    )
+                    .xsmall()
+                    .on_click(move |_, _, cx| {
+                        re.update(cx, |this, cx| this.expand_all_group_rows(cx));
+                    }),
+                ),
+        );
+    }
+    list
+}
+
+fn render_group_stream_section(
+    group: &ActiveGroupSnapshot,
+    limit: Option<usize>,
+    tokens: &S2Tokens,
+    reader: Entity<ThreadReaderView>,
+) -> Div {
+    let total = group.members.len();
+    let re_all = reader.clone();
+    div()
+        .w_full()
+        .pt(px(tokens.gap_group()))
+        .flex()
+        .flex_col()
+        .gap(px(tokens.gap_peer()))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(tokens.gap_peer()))
+                .child(section_header(
+                    tokens,
+                    &format!("All in {} ({total})", group.title),
+                ))
+                .child(
+                    kit_btn(
+                        "group-expand-full-list",
+                        ButtonTone::Quiet,
+                        Some(IconName::ListFilter),
+                        Some("Full list view"),
+                        None,
+                    )
+                    .xsmall()
+                    .on_click(move |_, _, cx| {
+                        re_all.update(cx, |this, cx| this.toggle_group_mega_list(cx));
+                    }),
+                ),
+        )
+        .child(render_group_mega_list(group, limit, tokens, reader))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -2501,6 +2889,14 @@ mod tests {
             different_reply_to_provenance("noreply@matari-audio.com", "help@matari-audio.com"),
             Some(ReplyToProvenance {
                 display: "help@matari-audio.com".into(),
+                external_domain: None,
+                malformed: false,
+            })
+        );
+        assert_eq!(
+            different_reply_to_provenance("mail@notifications.polar.sh", "support@polar.sh"),
+            Some(ReplyToProvenance {
+                display: "support@polar.sh".into(),
                 external_domain: None,
                 malformed: false,
             })

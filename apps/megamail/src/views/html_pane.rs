@@ -540,102 +540,76 @@ impl Render for HtmlPane {
                         && first_tile_css_w > measured_for_scale + 1.0;
 
                     let zoom_pct = (self.zoom * 100.0).round() as i32;
+                    let zoomed = zoom_pct != 100;
                     let controls_bar = div()
                         .w_full()
                         .flex()
                         .items_center()
-                        .justify_between()
+                        .justify_end()
                         .gap(px(SP_8))
-                        .px(px(SP_12))
-                        .py(px(SP_4))
-                        .border_b_1()
-                        .border_color(tokens.border)
-                        .bg(tokens.surface(SurfaceLayer::Layer1))
+                        .px(px(SP_4))
+                        .pb(px(SP_4))
+                        .text_size(px(TYPE_DETAIL))
+                        .text_color(tokens.text_muted)
+                        .when(has_selection, |row| {
+                            let e = entity.clone();
+                            row.child(
+                                div()
+                                    .id("blitz-copy-sel")
+                                    .cursor_pointer()
+                                    .px(px(SP_8))
+                                    .py(px(2.0))
+                                    .rounded(px(RADIUS_PILL))
+                                    .bg(tokens.accent)
+                                    .text_color(tokens.on_accent)
+                                    .font_weight(WEIGHT_MEDIUM)
+                                    .on_click(move |_, _, cx| {
+                                        e.update(cx, |pane, cx| {
+                                            pane.copy_selected_text(cx);
+                                        });
+                                    })
+                                    .child("Copy"),
+                            )
+                        })
+                        .when(is_dark, |row| {
+                            let e = entity.clone();
+                            let active = self.auto_dark_enabled;
+                            row.child(
+                                div()
+                                    .id("blitz-auto-dark-toggle")
+                                    .cursor_pointer()
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(RADIUS_SM))
+                                    .text_color(tokens.text_muted)
+                                    .hover(|s| {
+                                        s.bg(tokens.hover_bg).text_color(tokens.text_primary)
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        e.update(cx, |pane, cx| {
+                                            pane.auto_dark_enabled = !pane.auto_dark_enabled;
+                                            cx.notify();
+                                        });
+                                    })
+                                    .child(if active { "Light view" } else { "Dark view" }),
+                            )
+                        })
                         .child(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(SP_8))
-                                .text_size(px(TYPE_DETAIL))
-                                .text_color(tokens.text_secondary)
-                                .when(is_dark, |row| {
-                                    let e = entity.clone();
-                                    let active = self.auto_dark_enabled;
-                                    row.child(
-                                        div()
-                                            .id("blitz-auto-dark-toggle")
-                                            .cursor_pointer()
-                                            .px(px(SP_8))
-                                            .py(px(2.0))
-                                            .rounded(px(RADIUS_PILL))
-                                            .border_1()
-                                            .border_color(if active {
-                                                tokens.accent
-                                            } else {
-                                                tokens.border
-                                            })
-                                            .bg(if active {
-                                                tokens.accent_soft
-                                            } else {
-                                                tokens.surface(SurfaceLayer::Layer2)
-                                            })
-                                            .text_color(if active {
-                                                tokens.accent
-                                            } else {
-                                                tokens.text_secondary
-                                            })
-                                            .font_weight(WEIGHT_MEDIUM)
-                                            .on_click(move |_, _, cx| {
-                                                e.update(cx, |pane, cx| {
-                                                    pane.auto_dark_enabled =
-                                                        !pane.auto_dark_enabled;
-                                                    cx.notify();
-                                                });
-                                            })
-                                            .child(if active {
-                                                "Auto Dark"
-                                            } else {
-                                                "Original Light"
-                                            }),
-                                    )
-                                })
-                                .when(has_selection, |row| {
-                                    let e = entity.clone();
-                                    row.child(
-                                        div()
-                                            .id("blitz-copy-sel")
-                                            .cursor_pointer()
-                                            .px(px(SP_8))
-                                            .py(px(2.0))
-                                            .rounded(px(RADIUS_PILL))
-                                            .bg(tokens.accent)
-                                            .text_color(tokens.on_accent)
-                                            .font_weight(WEIGHT_MEDIUM)
-                                            .on_click(move |_, _, cx| {
-                                                e.update(cx, |pane, cx| {
-                                                    pane.copy_selected_text(cx);
-                                                });
-                                            })
-                                            .child("Copy Selection"),
-                                    )
-                                }),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(SP_4))
-                                .text_size(px(TYPE_DETAIL))
-                                .text_color(tokens.text_secondary)
+                                .gap(px(2.0))
                                 .child({
                                     let e = entity.clone();
                                     div()
                                         .id("blitz-zoom-out")
                                         .cursor_pointer()
-                                        .px(px(6.0))
+                                        .px(px(5.0))
                                         .py(px(2.0))
                                         .rounded(px(RADIUS_SM))
-                                        .hover(|s| s.bg(tokens.hover_bg))
+                                        .hover(|s| {
+                                            s.bg(tokens.hover_bg).text_color(tokens.text_primary)
+                                        })
                                         .on_click(move |_, _, cx| {
                                             e.update(cx, |pane, cx| {
                                                 pane.zoom = (pane.zoom - 0.1).clamp(0.7, 1.8);
@@ -644,32 +618,40 @@ impl Render for HtmlPane {
                                         })
                                         .child("-")
                                 })
-                                .child({
+                                .when(zoomed, |row| {
                                     let e = entity.clone();
-                                    div()
-                                        .id("blitz-zoom-reset")
-                                        .cursor_pointer()
-                                        .px(px(6.0))
-                                        .py(px(2.0))
-                                        .rounded(px(RADIUS_SM))
-                                        .hover(|s| s.bg(tokens.hover_bg))
-                                        .on_click(move |_, _, cx| {
-                                            e.update(cx, |pane, cx| {
-                                                pane.zoom = 1.0;
-                                                cx.notify();
-                                            });
-                                        })
-                                        .child(format!("{zoom_pct}%"))
+                                    row.child(
+                                        div()
+                                            .id("blitz-zoom-reset")
+                                            .cursor_pointer()
+                                            .px(px(5.0))
+                                            .py(px(2.0))
+                                            .rounded(px(RADIUS_SM))
+                                            .text_color(tokens.text_secondary)
+                                            .hover(|s| {
+                                                s.bg(tokens.hover_bg)
+                                                    .text_color(tokens.text_primary)
+                                            })
+                                            .on_click(move |_, _, cx| {
+                                                e.update(cx, |pane, cx| {
+                                                    pane.zoom = 1.0;
+                                                    cx.notify();
+                                                });
+                                            })
+                                            .child(format!("{zoom_pct}%")),
+                                    )
                                 })
                                 .child({
                                     let e = entity.clone();
                                     div()
                                         .id("blitz-zoom-in")
                                         .cursor_pointer()
-                                        .px(px(6.0))
+                                        .px(px(5.0))
                                         .py(px(2.0))
                                         .rounded(px(RADIUS_SM))
-                                        .hover(|s| s.bg(tokens.hover_bg))
+                                        .hover(|s| {
+                                            s.bg(tokens.hover_bg).text_color(tokens.text_primary)
+                                        })
                                         .on_click(move |_, _, cx| {
                                             e.update(cx, |pane, cx| {
                                                 pane.zoom = (pane.zoom + 0.1).clamp(0.7, 1.8);
@@ -910,21 +892,21 @@ impl Render for HtmlPane {
                         })
                         .child(surface_div.child(tiles_column));
 
-                    let mut wrapper = div()
-                        .w_full()
-                        .rounded(px(RADIUS_MD))
-                        .overflow_hidden()
-                        .border_1()
-                        .border_color(tokens.border)
-                        .bg(if dark_adapt {
-                            tokens.surface(SurfaceLayer::Layer2)
-                        } else {
-                            tokens.surface(SurfaceLayer::Layer1)
-                        })
-                        .flex()
-                        .flex_col()
-                        .child(controls_bar)
-                        .child(measured_surface);
+                    let mut wrapper = div().w_full().flex().flex_col().child(controls_bar).child(
+                        div()
+                            .w_full()
+                            .rounded(px(RADIUS_MD))
+                            .overflow_hidden()
+                            .when(!dark_adapt && is_dark, |d| {
+                                d.border_1().border_color(tokens.border)
+                            })
+                            .bg(if dark_adapt {
+                                tokens.surface(SurfaceLayer::Layer2)
+                            } else {
+                                tokens.surface(SurfaceLayer::Layer1)
+                            })
+                            .child(measured_surface),
+                    );
 
                     if let Some(url) = hovered_link {
                         let clean_preview = strip_tracking_params(&url);

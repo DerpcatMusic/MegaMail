@@ -163,8 +163,19 @@ fn render_review_panel(
     let is_trash = plan.action == CleanupAction::Trash;
     let action_name = if is_trash { "Trash" } else { "Archive" };
     let title = format!(
-        "Review {action_name} — {} thread(s) ({} msg)",
-        plan.total_threads, plan.total_messages
+        "{action_name} {} {} ({} {})",
+        plan.total_threads,
+        if plan.total_threads == 1 {
+            "thread"
+        } else {
+            "threads"
+        },
+        plan.total_messages,
+        if plan.total_messages == 1 {
+            "message"
+        } else {
+            "messages"
+        }
     );
     let confirm_label = format!("Confirm {action_name} ({})", plan.total_threads);
 
@@ -188,8 +199,21 @@ fn render_review_panel(
                         .flex()
                         .flex_col()
                         .gap(px(2.0))
-                        .child(div().text_size(px(TYPE_TITLE_S)).font_weight(WEIGHT_BOLD).text_color(tokens.text_primary).child(title))
-                        .child(div().text_size(px(TYPE_DETAIL)).text_color(tokens.text_muted).child("Nothing has moved yet. Only the exact frozen targets listed below will move.")),
+                        .child(
+                            div()
+                                .text_size(px(TYPE_TITLE_S))
+                                .font_weight(WEIGHT_BOLD)
+                                .text_color(tokens.text_primary)
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(TYPE_DETAIL))
+                                .text_color(tokens.text_muted)
+                                .child(
+                                    "Review before moving. Only the threads below are included.",
+                                ),
+                        ),
                 )
                 .child(
                     div()
@@ -199,12 +223,21 @@ fn render_review_panel(
                         .gap(px(SP_6))
                         .child({
                             let v = view.clone();
-                            action_btn("subs-review-cancel", tokens, ButtonTone::Quiet, Some(IconName::Close), Some("Cancel"), None, false, move |_, cx| {
-                                v.update(cx, |this, cx| {
-                                    this.review_plan = None;
-                                    cx.notify();
-                                });
-                            })
+                            action_btn(
+                                "subs-review-cancel",
+                                tokens,
+                                ButtonTone::Quiet,
+                                Some(IconName::Close),
+                                Some("Cancel"),
+                                None,
+                                false,
+                                move |_, cx| {
+                                    v.update(cx, |this, cx| {
+                                        this.review_plan = None;
+                                        cx.notify();
+                                    });
+                                },
+                            )
                         })
                         .when(plan.total_threads > 0, |el| {
                             let sh = store_handle.clone();
@@ -213,8 +246,16 @@ fn render_review_panel(
                             el.child(action_btn(
                                 "subs-review-confirm",
                                 tokens,
-                                if is_trash { ButtonTone::Negative } else { ButtonTone::Primary },
-                                Some(if is_trash { IconName::Trash } else { IconName::Archive }),
+                                if is_trash {
+                                    ButtonTone::Negative
+                                } else {
+                                    ButtonTone::Primary
+                                },
+                                Some(if is_trash {
+                                    IconName::Trash
+                                } else {
+                                    IconName::Archive
+                                }),
                                 Some(&confirm_label),
                                 None,
                                 false,

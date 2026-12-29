@@ -145,6 +145,7 @@ pub struct WorkspaceView {
     nav_split_state: Entity<ResizableState>,
     right_split_state: Entity<ResizableState>,
     below_split_state: Entity<ResizableState>,
+    catchup_split_state: Entity<ResizableState>,
     composer_below_split_state: Entity<ResizableState>,
     composer_above_split_state: Entity<ResizableState>,
     subscriptions_view: Option<Entity<SubscriptionsView>>,
@@ -347,6 +348,7 @@ impl WorkspaceView {
             nav_split_state: cx.new(|_| ResizableState::default()),
             right_split_state: cx.new(|_| ResizableState::default()),
             below_split_state: cx.new(|_| ResizableState::default()),
+            catchup_split_state: cx.new(|_| ResizableState::default()),
             composer_below_split_state: cx.new(|_| ResizableState::default()),
             composer_above_split_state: cx.new(|_| ResizableState::default()),
             subscriptions_view: None,
@@ -517,7 +519,11 @@ impl WorkspaceView {
         self.compose_request += 1;
         if let Some(original) = reply_to {
             if !original.body_loaded {
-                self.update_store(cx, |s| s.compose_error("Full original unavailable. Wait for loading to finish. Encrypted content cannot be quoted."));
+                self.update_store(cx, |s| {
+                    s.compose_error(
+                        "Message is still loading; wait a moment to reply with a quote.",
+                    )
+                });
                 return;
             }
             if let Some(html) = original.html.clone() {
@@ -742,7 +748,15 @@ impl WorkspaceView {
     }
 
     fn ensure_reader_visible_for_dock(&mut self, window: &Window, cx: &mut Context<Self>) {
-        self.clear_secondary_views(cx);
+        // Keep Catch-up open because it shares a live side-by-side reader pane.
+        let had_full_tool =
+            self.subscriptions_view.take().is_some() | self.files_view.take().is_some();
+        if had_full_tool {
+            self.nav_rail.update(cx, |rail, cx| {
+                rail.set_subscriptions_active(false, cx);
+                rail.set_files_active(false, cx);
+            });
+        }
         if self.effective_layout(window, cx).layout == LayoutMode::Full {
             self.full_showing_reader = true;
         }
@@ -811,8 +825,7 @@ impl WorkspaceView {
                 }
                 CatchUpEvent::OpenThread(tid) => {
                     let tid = tid.clone();
-                    this.clear_secondary_views(cx);
-                    this.update_store(cx, |s| s.open_thread_from_catch_up(&tid));
+                    this.update_store(cx, |s| s.select_thread(Some(tid)));
                     if this.effective_layout(window, cx).layout == LayoutMode::Full {
                         this.full_showing_reader = true;
                     }
@@ -1262,7 +1275,43 @@ impl Render for WorkspaceView {
         };
 
         let content_pane: AnyElement = if let Some(cu) = &self.catch_up_view {
-            div().size_full().child(cu.clone()).into_any_element()
+            match responsive.layout {
+                LayoutMode::Full => {
+                    let active: AnyElement = if self.full_showing_reader {
+                        reader_area
+                    } else {
+                        cu.clone().into_any_element()
+                    };
+                    div().size_full().child(active).into_any_element()
+                }
+                LayoutMode::Right => h_resizable("workspace-catchup-split")
+                    .with_state(&self.catchup_split_state)
+                    .child(
+                        resizable_panel()
+                            .size(px(460.0))
+                            .size_range(px(320.0)..px(760.0))
+                            .fixed()
+                            .flex_none()
+                            .child(cu.clone()),
+                    )
+                    .child(resizable_panel().child(reader_area))
+                    .into_any_element(),
+                LayoutMode::Below => v_resizable("workspace-below-split")
+                    .with_state(&self.below_split_state)
+                    .child(
+                        resizable_panel()
+                            .size(px(LIST_PANE_HEIGHT_BELOW_PX))
+                            .size_range(
+                                px(LIST_PANE_MIN_HEIGHT_BELOW_PX)
+                                    ..px(LIST_PANE_MAX_HEIGHT_BELOW_PX),
+                            )
+                            .fixed()
+                            .flex_none()
+                            .child(cu.clone()),
+                    )
+                    .child(resizable_panel().child(reader_area))
+                    .into_any_element(),
+            }
         } else if let Some(subs) = &self.subscriptions_view {
             div().size_full().child(subs.clone()).into_any_element()
         } else if let Some(fv) = &self.files_view {
@@ -1564,8 +1613,9 @@ impl Render for WorkspaceView {
                     deferred(
                         div()
                             .absolute()
-                            .left(px(tokens.gap_section()))
+                            .right(px(tokens.gap_section()))
                             .bottom(px(tokens.gap_section()))
+                            .max_w(px(520.0))
                             .child(motion::reveal_toast(
                                 undo_toast(
                                     &tokens,
@@ -1617,8 +1667,9 @@ impl Render for WorkspaceView {
                         deferred(
                             div()
                                 .absolute()
-                                .left(px(tokens.gap_section()))
+                                .right(px(tokens.gap_section()))
                                 .bottom(px(tokens.gap_section()))
+                                .max_w(px(520.0))
                                 .child(motion::reveal_toast(
                                     delivery_notice_toast(
                                         &tokens,

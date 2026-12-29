@@ -2,9 +2,14 @@
 
 #![allow(dead_code)]
 
+use std::borrow::Cow;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
 use gpui_kit::component::{Theme, ThemeColor, ThemeMode as GpuiThemeMode};
 use gpui_kit::{
-    App, BoxShadow, FontWeight, Hsla, Pixels, Window, WindowAppearance, hsla, point, px, rgb, rgba,
+    App, BoxShadow, FontWeight, Hsla, Pixels, SharedString, Window, WindowAppearance, hsla, point,
+    px, rgb, rgba,
 };
 
 use crate::store::{
@@ -63,11 +68,81 @@ pub const RADIUS_CONTAINER: f32 = 12.0;
 pub const RADIUS_CARD: f32 = 16.0;
 pub const RADIUS_PILL: f32 = 9999.0;
 
-// 4-weight typography scale only (Regular 400, Medium 500, Bold 700, ExtraBold 800).
+// 5-weight typography scale: Regular 400 (Body), Medium 500 (Body), Bold 700 (Head extended),
+// ExtraBold 800, Black 900 (Brand extended with Matari slanted A).
 pub const WEIGHT_REGULAR: FontWeight = FontWeight::NORMAL;
 pub const WEIGHT_MEDIUM: FontWeight = FontWeight::MEDIUM;
 pub const WEIGHT_BOLD: FontWeight = FontWeight::BOLD;
 pub const WEIGHT_EXTRABOLD: FontWeight = FontWeight::EXTRA_BOLD;
+pub const WEIGHT_BLACK: FontWeight = FontWeight::BLACK;
+
+struct AppFontFamilies {
+    ui: &'static str,
+    brand: &'static str,
+}
+
+static APP_FONTS: OnceLock<AppFontFamilies> = OnceLock::new();
+
+/// Register MegaMail's UI and display fonts once at startup.
+/// Prefers local calibrated Matari Sans Form faces (`$MEGAMAIL_FONT_DIR` or
+/// `~/.local/share/megamail/fonts/`) and falls back to bundled open-source Geist.
+pub fn load_app_fonts(cx: &App) {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(custom) = std::env::var("MEGAMAIL_FONT_DIR")
+        && !custom.trim().is_empty()
+    {
+        dirs.push(PathBuf::from(custom));
+    }
+    if let Some(data_dir) = dirs::data_local_dir() {
+        dirs.push(data_dir.join("megamail").join("fonts"));
+    }
+
+    let matari_files = [
+        "MatariSansForm-Regular.ttf",
+        "MatariSansForm-Bold.ttf",
+        "MatariSansForm-Black.ttf",
+        "MatariSansBrand-Black.ttf",
+    ];
+    for dir in dirs {
+        let loaded: Option<Vec<Cow<'static, [u8]>>> = matari_files
+            .iter()
+            .map(|name| std::fs::read(dir.join(name)).ok().map(Cow::Owned))
+            .collect();
+        if let Some(blobs) = loaded
+            && cx.text_system().add_fonts(blobs).is_ok()
+        {
+            let _ = APP_FONTS.set(AppFontFamilies {
+                ui: "Matari Sans Form",
+                brand: "Matari Sans Brand",
+            });
+            tracing::info!("Loaded Matari Sans Form fonts from {}", dir.display());
+            return;
+        }
+    }
+
+    let bundled: Vec<Cow<'static, [u8]>> = vec![
+        Cow::Borrowed(include_bytes!("../../assets/fonts/Geist.ttf")),
+        Cow::Borrowed(include_bytes!("../../assets/fonts/Geist-Medium.ttf")),
+        Cow::Borrowed(include_bytes!("../../assets/fonts/Geist-SemiBold.ttf")),
+    ];
+    if cx.text_system().add_fonts(bundled).is_ok() {
+        let _ = APP_FONTS.set(AppFontFamilies {
+            ui: "Geist",
+            brand: "Geist",
+        });
+    }
+}
+
+pub fn ui_font_family() -> SharedString {
+    APP_FONTS.get().map_or("Matari Sans Form", |f| f.ui).into()
+}
+
+pub fn brand_font_family() -> SharedString {
+    APP_FONTS
+        .get()
+        .map_or("Matari Sans Brand", |f| f.brand)
+        .into()
+}
 
 // Semantic type sizes (px).
 pub const TYPE_HEADING: f32 = 20.0;
@@ -819,11 +894,24 @@ impl S2Tokens {
         }
     }
 
+    /// Primary UI font family (`Matari Sans Form`, falling back to `Geist`).
+    #[inline]
+    pub fn font_ui(&self) -> SharedString {
+        ui_font_family()
+    }
+
+    /// Extended Black display/brand font (`Matari Sans Brand` with slanted `A`, or `Geist`).
+    #[inline]
+    pub fn font_brand(&self) -> SharedString {
+        brand_font_family()
+    }
+
     /// Apply mode, rounding, typography scale, and full color roles to a GPUI Kit [`Theme`].
     pub fn apply_to_gpui_theme(&self, theme: &mut Theme) {
         theme.mode = self.gpui_mode();
         theme.radius = px(self.radius_md());
         theme.radius_lg = px(self.radius_container());
+        theme.font_family = self.font_ui();
         theme.font_size = px(self.text(TYPE_BODY));
         theme.mono_font_size = px(self.text(TYPE_BODY_S));
         self.apply_colors_to_gpui(&mut theme.colors);
@@ -836,6 +924,7 @@ impl S2Tokens {
         if current.mode != target_mode
             || current.radius != px(self.radius_md())
             || current.radius_lg != px(self.radius_container())
+            || current.font_family != self.font_ui()
             || current.font_size != px(self.text(TYPE_BODY))
             || current.mono_font_size != px(self.text(TYPE_BODY_S))
         {
