@@ -78,14 +78,18 @@ pub const WEIGHT_BLACK: FontWeight = FontWeight::BLACK;
 
 struct AppFontFamilies {
     ui: &'static str,
+    title: &'static str,
+    subtitle: &'static str,
+    display: &'static str,
     brand: &'static str,
 }
 
 static APP_FONTS: OnceLock<AppFontFamilies> = OnceLock::new();
 
-/// Register MegaMail's UI and display fonts once at startup.
-/// Prefers local calibrated Matari Sans Form faces (`$MEGAMAIL_FONT_DIR` or
-/// `~/.local/share/megamail/fonts/`) and falls back to bundled open-source Geist.
+/// Register MegaMail's UI, title, subtitle, and display fonts once at startup.
+/// Prefers local calibrated Matari Display 1.200 + Matari Sans Form 0.600 faces
+/// (`$MEGAMAIL_FONT_DIR` or `~/.local/share/megamail/fonts/`) and falls back to
+/// bundled open-source Geist.
 pub fn load_app_fonts(cx: &App) {
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Ok(custom) = std::env::var("MEGAMAIL_FONT_DIR")
@@ -98,10 +102,18 @@ pub fn load_app_fonts(cx: &App) {
     }
 
     let matari_files = [
-        "MatariSansForm-Regular.ttf",
-        "MatariSansForm-Bold.ttf",
-        "MatariSansForm-Black.ttf",
-        "MatariSansBrand-Black.ttf",
+        "MatariDisplay-Brand.ttf",
+        "MatariDisplay-BrandBold.ttf",
+        "MatariDisplay-Upright.ttf",
+        "MatariDisplay-UprightBold.ttf",
+        "MatariSansTitle-Regular.ttf",
+        "MatariSansTitle-Bold.ttf",
+        "MatariSansSub-Regular.ttf",
+        "MatariSansSub-Bold.ttf",
+        "MatariSansUI-Regular.ttf",
+        "MatariSansUI-Medium.ttf",
+        "MatariSansUI-SemiBold.ttf",
+        "MatariSansUI-Bold.ttf",
     ];
     for dir in dirs {
         let loaded: Option<Vec<Cow<'static, [u8]>>> = matari_files
@@ -112,10 +124,16 @@ pub fn load_app_fonts(cx: &App) {
             && cx.text_system().add_fonts(blobs).is_ok()
         {
             let _ = APP_FONTS.set(AppFontFamilies {
-                ui: "Matari Sans Form",
-                brand: "Matari Sans Brand",
+                ui: "Matari Sans UI",
+                title: "Matari Sans Title",
+                subtitle: "Matari Sans Sub",
+                display: "Matari Display Upright",
+                brand: "Matari Display",
             });
-            tracing::info!("Loaded Matari Sans Form fonts from {}", dir.display());
+            tracing::info!(
+                "Loaded Matari Display 1.200 + Matari Sans 0.600 fonts from {}",
+                dir.display()
+            );
             return;
         }
     }
@@ -128,20 +146,41 @@ pub fn load_app_fonts(cx: &App) {
     if cx.text_system().add_fonts(bundled).is_ok() {
         let _ = APP_FONTS.set(AppFontFamilies {
             ui: "Geist",
+            title: "Geist",
+            subtitle: "Geist",
+            display: "Geist",
             brand: "Geist",
         });
     }
 }
 
 pub fn ui_font_family() -> SharedString {
-    APP_FONTS.get().map_or("Matari Sans Form", |f| f.ui).into()
+    APP_FONTS.get().map_or("Matari Sans UI", |f| f.ui).into()
+}
+
+pub fn title_font_family() -> SharedString {
+    APP_FONTS
+        .get()
+        .map_or("Matari Sans Title", |f| f.title)
+        .into()
+}
+
+pub fn subtitle_font_family() -> SharedString {
+    APP_FONTS
+        .get()
+        .map_or("Matari Sans Sub", |f| f.subtitle)
+        .into()
+}
+
+pub fn display_font_family() -> SharedString {
+    APP_FONTS
+        .get()
+        .map_or("Matari Display Upright", |f| f.display)
+        .into()
 }
 
 pub fn brand_font_family() -> SharedString {
-    APP_FONTS
-        .get()
-        .map_or("Matari Sans Brand", |f| f.brand)
-        .into()
+    APP_FONTS.get().map_or("Matari Display", |f| f.brand).into()
 }
 
 // Semantic type sizes (px).
@@ -894,13 +933,31 @@ impl S2Tokens {
         }
     }
 
-    /// Primary UI font family (`Matari Sans Form`, falling back to `Geist`).
+    /// Primary UI body font (`Matari Sans UI` 0.600, falling back to `Geist`).
     #[inline]
     pub fn font_ui(&self) -> SharedString {
         ui_font_family()
     }
 
-    /// Extended Black display/brand font (`Matari Sans Brand` with slanted `A`, or `Geist`).
+    /// Signature title/subject font (`Matari Sans Title` 0.600 with slanted `A` & squarish shoulders).
+    #[inline]
+    pub fn font_title(&self) -> SharedString {
+        title_font_family()
+    }
+
+    /// Condensed airy subtitle/metadata font (`Matari Sans Sub` 0.600).
+    #[inline]
+    pub fn font_subtitle(&self) -> SharedString {
+        subtitle_font_family()
+    }
+
+    /// Upright capital display font for eyebrows & section headers (`Matari Display Upright` 1.200).
+    #[inline]
+    pub fn font_display(&self) -> SharedString {
+        display_font_family()
+    }
+
+    /// Iconic skewed Matari Display wordmark & KPI font (`Matari Display` 1.200 `SKEW=+100`).
     #[inline]
     pub fn font_brand(&self) -> SharedString {
         brand_font_family()
@@ -1365,7 +1422,7 @@ pub fn parse_css_color(raw: &str) -> Option<Hsla> {
 }
 
 /// Theme colors passed from `S2Tokens` into the Blitz HTML/CSS renderer.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct BlitzThemeColors {
     pub dark_ui: bool,
     pub canvas: [u8; 3],

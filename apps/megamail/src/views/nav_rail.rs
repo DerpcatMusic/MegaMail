@@ -197,8 +197,7 @@ impl Render for NavRailView {
                             div().flex_shrink_0().child(
                                 svg()
                                     .path("icons/megamail-mark.svg")
-                                    .w(px((24.0 * tokens.scale()).round()))
-                                    .h(px((14.0 * tokens.scale()).round()))
+                                    .size(px((20.0 * tokens.scale()).round()))
                                     .text_color(tokens.text_primary),
                             ),
                         )
@@ -207,7 +206,7 @@ impl Render for NavRailView {
                                 .min_w_0()
                                 .truncate()
                                 .font_family(tokens.font_brand())
-                                .text_size(px(tokens.text(TYPE_TITLE_M - 1.5)))
+                                .text_size(px(tokens.text(TYPE_TITLE_M - 1.0)))
                                 .text_color(tokens.text_primary)
                                 .child("MEGAMAIL"),
                         )
