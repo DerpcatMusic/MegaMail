@@ -1,8 +1,8 @@
 //! One private source snapshot, followed by small write-ahead records. The worker
 //! may receive a message only after its Sending record has reached disk.
-use std::fs::File;
+use std::fs::{File, TryLockError};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use super::{MassCampaignRun, RecipientSendState::*};
@@ -118,17 +118,51 @@ pub(crate) struct CampaignJournal {
     pub ready: Receiver<Result<u64, String>>,
 }
 
+fn acquire_lock(path: &Path) -> Result<File, String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            tracing::warn!("Could not create campaign directory: {e}");
+            "Could not prepare campaign storage.".to_string()
+        })?;
+    }
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path.with_added_extension("lock"))
+        .map_err(|e| {
+            tracing::warn!("Could not open campaign lock file: {e}");
+            "Could not access campaign storage.".to_string()
+        })?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(TryLockError::WouldBlock) => {
+            Err("Another MegaMail window is already sending a campaign.".into())
+        }
+        Err(TryLockError::Error(e)) => {
+            tracing::warn!("Campaign lock failed: {e}");
+            Err("Could not lock campaign storage.".into())
+        }
+    }
+}
+
 impl CampaignJournal {
+    /// Open and recover an existing campaign journal without touching the lock
+    /// file when no campaign snapshot exists on disk.
+    pub fn open_if_present(
+        path: PathBuf,
+        wake: Wake,
+    ) -> Result<Option<(Self, MassCampaignRun)>, String> {
+        if !path.exists() {
+            return Ok(None);
+        }
+        let (journal, run) = Self::open(path, wake)?;
+        Ok(run.map(|r| (journal, r)))
+    }
+
     pub fn open(path: PathBuf, wake: Wake) -> Result<(Self, Option<MassCampaignRun>), String> {
         // Lock a stable inode across atomic source replacements and desktop instances.
-        let lock = File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(path.with_added_extension("lock"))
-            .map_err(|e| e.to_string())?;
-        lock.try_lock()
-            .map_err(|e| format!("Cannot lock campaign for delivery: {e}"))?;
+        let lock = acquire_lock(&path)?;
         let mut journal = Self {
             path,
             _lock: lock,
@@ -142,7 +176,10 @@ impl CampaignJournal {
                 Some(run)
             }
             Err(e) if e.kind() == ErrorKind::NotFound => None,
-            Err(e) => return Err(e.to_string()),
+            Err(e) => {
+                tracing::warn!("Could not open campaign journal: {e}");
+                return Err("Could not read saved campaign.".into());
+            }
         };
         Ok((journal, run))
     }
@@ -196,5 +233,47 @@ impl CampaignJournal {
             .ok_or("Campaign has no source")?
             .send(change)
             .map_err(|_| "Campaign journal stopped".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_if_present_skips_lock_when_no_campaign_file_exists() {
+        let dir =
+            std::env::temp_dir().join(format!("megamail-journal-absent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("campaign.jsonl");
+        let (wake, _) = futures::channel::mpsc::unbounded();
+
+        let opened = CampaignJournal::open_if_present(path.clone(), wake).unwrap();
+        assert!(opened.is_none());
+        assert!(!path.with_added_extension("lock").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_reports_human_error_when_locked_by_another_instance() {
+        let dir =
+            std::env::temp_dir().join(format!("megamail-journal-locked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("campaign.jsonl");
+        let (wake1, _) = futures::channel::mpsc::unbounded();
+        let (wake2, _) = futures::channel::mpsc::unbounded();
+
+        let (_first, _) = CampaignJournal::open(path.clone(), wake1).unwrap();
+        let err = CampaignJournal::open(path, wake2).err().unwrap();
+        assert_eq!(
+            err,
+            "Another MegaMail window is already sending a campaign."
+        );
+        assert!(!err.contains("would block"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

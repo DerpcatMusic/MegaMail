@@ -1031,9 +1031,7 @@ impl ComposerView {
 
     pub fn enable_mass(&mut self, import: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_reply() || self.source.is_some() {
-            self.notice = Some(
-                "Start a new message to send a campaign. Replies and forwards stay private.".into(),
-            );
+            self.notice = Some("Campaigns require a new message.".into());
             cx.notify();
             return;
         }
@@ -1088,9 +1086,7 @@ impl ComposerView {
             self.select_recipient(0, window, cx);
             self.body_editor()
                 .update(cx, |state, cx| state.focus(window, cx));
-            self.notice = Some(format!(
-                "Imported {count} · skipped {skipped}. Check sender and shared attachments. Staged drafts are kept."
-            ));
+            self.notice = Some(format!("Imported {count} ({skipped} skipped)"));
         }
         if !import {
             self.mass_recipients_input
@@ -1119,8 +1115,7 @@ impl ComposerView {
 
     pub fn park_draft(&mut self, cx: &mut Context<Self>) -> bool {
         if self.mass_mode && (self.parsing || !self.paste_diag.invalid_lines.is_empty()) {
-            self.error_message =
-                Some("Wait for recipient checks or correct invalid rows before leaving.".into());
+            self.error_message = Some("Fix invalid recipient rows before saving.".into());
             cx.notify();
             return false;
         }
@@ -1188,9 +1183,7 @@ impl ComposerView {
         match (&self.reply_warning, changed) {
             (Some(warning), true) => Some(format!("Recipients changed. {warning}")),
             (Some(warning), false) => Some(warning.clone()),
-            (None, true) => {
-                Some("Reply recipients changed. Check who will see the original message.".into())
-            }
+            (None, true) => Some("Reply recipients changed. Check To/Cc before sending.".into()),
             (None, false) => None,
         }
     }
@@ -1986,7 +1979,7 @@ impl ComposerView {
                             .as_ref()
                             .is_some_and(|quote| quote.contains(&text))
                 }) else {
-                    self.notice = Some("Select the text in Edit to change it. Quoted and repeated text stays protected.".into());
+                    self.notice = Some("Edit quoted or repeated text in the editor.".into());
                     cx.notify();
                     return;
                 };

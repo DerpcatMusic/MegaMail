@@ -357,6 +357,15 @@ fn normalized_type_key(row: &ThreadRow) -> String {
 
 /// Events emitted by [`ThreadListView`] to [`WorkspaceView`].
 #[derive(Clone, Debug)]
+pub struct ActiveGroupSnapshot {
+    pub key: String,
+    pub title: String,
+    pub multi_sender: bool,
+    pub members: Vec<Arc<ThreadRow>>,
+    pub active_index: usize,
+}
+
+#[derive(Clone, Debug)]
 pub enum ThreadListEvent {
     OpenThread(String),
     RequestSync,
@@ -857,6 +866,7 @@ fn bundle_for_thread<'a>(
 
 /// Step to the previous/next conversation within the active thread's group without
 /// changing group expansion state (enables reader-side group browsing).
+#[cfg(test)]
 fn step_group_member(
     entries: &[ListEntry],
     threads: &[Arc<ThreadRow>],
@@ -874,6 +884,7 @@ fn step_group_member(
 
 // Focus mode can outlive the rendered list after sync. Compare only eligible
 // members, using the same newest-first order (including ties) as the list.
+#[cfg(test)]
 fn adjacent_member(
     rows: &[Arc<ThreadRow>],
     grouping: ListGrouping,
@@ -1427,7 +1438,10 @@ impl ThreadListView {
         true
     }
 
-    pub fn group_neighbor(&self, store: &MailStore, delta: isize) -> Option<String> {
+    /// Return the active group's ordered threads when the selected thread belongs
+    /// to a multi-thread Sender or Type group, enabling ProtonMail-style group
+    /// browsing directly in the reader pane.
+    pub fn active_group(&self, store: &MailStore) -> Option<ActiveGroupSnapshot> {
         let (grouping, _) =
             infer_grouping_order(store.group_mode(), store.sort_mode(), self.list_order);
         if !grouping.is_grouped() {
@@ -1436,9 +1450,69 @@ impl ThreadListView {
         let rows = store.visible_threads();
         let current = store.selected_thread_id()?;
         if self.cached_version == store.list_version() && self.cached_grouping == grouping {
-            return step_group_member(&self.entries, rows, current, delta);
+            let (_, bundle) = bundle_for_thread(&self.entries, rows, current)?;
+            let members: Vec<Arc<ThreadRow>> = bundle
+                .thread_indices
+                .iter()
+                .filter_map(|&idx| rows.get(idx).cloned())
+                .collect();
+            if members.len() < 2 {
+                return None;
+            }
+            let active_index = members.iter().position(|r| r.id == current).unwrap_or(0);
+            return Some(ActiveGroupSnapshot {
+                key: bundle.key.clone(),
+                title: bundle.title.clone(),
+                multi_sender: bundle.multi_sender,
+                members,
+                active_index,
+            });
         }
-        adjacent_member(rows, grouping, current, delta)
+        let current_row = rows
+            .iter()
+            .find(|r| r.id == current && r.date_group != "Pinned")?;
+        let key_fn = match grouping {
+            ListGrouping::Sender => normalized_sender_key,
+            ListGrouping::Type => normalized_type_key,
+            ListGrouping::None => return None,
+        };
+        let key = key_fn(current_row);
+        let mut members: Vec<Arc<ThreadRow>> = rows
+            .iter()
+            .filter(|r| r.date_group != "Pinned" && key_fn(r) == key)
+            .cloned()
+            .collect();
+        if members.len() < 2 {
+            return None;
+        }
+        members.sort_by(|a, b| member_order(a).cmp(&member_order(b)));
+        let lead = &members[0];
+        let lead_sender_lower = lead.sender_email.trim().to_ascii_lowercase();
+        let multi_sender = members
+            .iter()
+            .skip(1)
+            .any(|r| r.sender_email.trim().to_ascii_lowercase() != lead_sender_lower);
+        let sender_name = display_sender(lead).to_owned();
+        let title = match grouping {
+            ListGrouping::Sender => sender_name,
+            ListGrouping::Type if multi_sender => {
+                if lead.email_type_label.is_empty() {
+                    lead.subject.clone()
+                } else {
+                    lead.email_type_label.clone()
+                }
+            }
+            ListGrouping::Type => sender_name,
+            ListGrouping::None => unreachable!(),
+        };
+        let active_index = members.iter().position(|r| r.id == current).unwrap_or(0);
+        Some(ActiveGroupSnapshot {
+            key,
+            title,
+            multi_sender,
+            members,
+            active_index,
+        })
     }
 
     pub fn scroll_selected_into_view(&self, cx: &Context<Self>) {

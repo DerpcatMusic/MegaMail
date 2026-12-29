@@ -5,12 +5,32 @@ mod store;
 mod ui;
 mod views;
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures::future::BoxFuture;
 use gpui_kit::http_client::{self, AsyncBody, HttpClient};
-use gpui_kit::{AppContext as _, TaskExt as _, WindowBounds, WindowOptions, px, size};
+use gpui_kit::{
+    AppContext as _, AssetSource, SharedString, TaskExt as _, WindowBounds, WindowOptions, px, size,
+};
+
+struct MegaMailAssets;
+
+impl AssetSource for MegaMailAssets {
+    fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
+        if path == "icons/megamail-mark.svg" {
+            return Ok(Some(Cow::Borrowed(include_bytes!(
+                "../assets/icons/megamail-mark.svg"
+            ))));
+        }
+        gpui_kit::assets::AllAssets.load(path)
+    }
+
+    fn list(&self, path: &str) -> anyhow::Result<Vec<SharedString>> {
+        gpui_kit::assets::AllAssets.list(path)
+    }
+}
 
 use crate::store::{MailStore, run_mcp_stdio};
 use crate::views::workspace::WorkspaceView;
@@ -186,15 +206,24 @@ fn main() {
         )
         .init();
 
-    let demo = args.iter().any(|a| a == "--demo");
+    let demo = match args.as_slice() {
+        [] => false,
+        [flag] if flag == "--demo" => true,
+        _ => {
+            eprintln!("Unknown command or option: {}", args.join(" "));
+            eprintln!("\n{USAGE}");
+            std::process::exit(2);
+        }
+    };
 
     // Run natively on Wayland (Hyprland/GNOME/KDE) with automatic X11 fallback.
     // Pure GPU-native GPUI Fast — no XWayland bridge, no GTK3/WebKitGTK focus grabs.
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::AllAssets)
+        .with_assets(MegaMailAssets)
         .with_http_client(Arc::new(UreqHttpClient::new()))
         .run(move |cx| {
             gpui_kit::init(cx);
+            crate::ui::tokens::load_app_fonts(cx);
             let initial_prefs = crate::store::preferences::load();
             crate::views::bind_shortcuts(cx, &initial_prefs);
 
