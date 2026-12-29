@@ -123,6 +123,57 @@ fn light_canvas_stylesheet() -> UserAgentStylesheet {
         .clone()
 }
 
+/// Process-wide shared Parley [`FontContext`] backed by a shared fontique collection and
+/// source cache so every Blitz email render skips full Linux fontconfig/system-font scans
+/// and shares one copy of loaded font blobs across threads.
+fn shared_font_context() -> parley::FontContext {
+    static FONT_CTX: OnceLock<Mutex<parley::FontContext>> = OnceLock::new();
+    let ctx_lock = FONT_CTX.get_or_init(|| {
+        let collection = parley::fontique::Collection::new(parley::fontique::CollectionOptions {
+            shared: true,
+            system_fonts: true,
+        });
+        let source_cache =
+            parley::fontique::SourceCache::new(parley::fontique::SourceCacheOptions {
+                shared: true,
+            });
+        Mutex::new(parley::FontContext {
+            collection,
+            source_cache,
+        })
+    });
+    match ctx_lock.lock() {
+        Ok(guard) => guard.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    }
+}
+
+/// Cached dark base canvas stylesheet keyed by theme colors so theme-stable renders skip CSS parsing.
+fn dark_canvas_stylesheet(theme: BlitzThemeColors) -> UserAgentStylesheet {
+    static CACHE: OnceLock<Mutex<HashMap<BlitzThemeColors, UserAgentStylesheet>>> = OnceLock::new();
+    let lock = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = lock.lock()
+        && let Some(hit) = guard.get(&theme)
+    {
+        return hit.clone();
+    }
+    let canvas_hex = rgb8_to_hex(theme.canvas);
+    let fg_hex = rgb8_to_hex(theme.fg);
+    let link_hex = rgb8_to_hex(theme.link);
+    let base_css = format!(
+        "html, body {{ background-color: {canvas_hex}; color: {fg_hex}; }}\n\
+         a {{ color: {link_hex}; }}"
+    );
+    let sheet = UserAgentStylesheet::parse(&base_css);
+    if let Ok(mut guard) = lock.lock() {
+        if guard.len() >= 16 {
+            guard.clear();
+        }
+        guard.insert(theme, sheet.clone());
+    }
+    sheet
+}
+
 /// One rasterized vertical tile ready for zero-copy GPU presentation via `gpui::img`.
 #[derive(Clone)]
 pub struct RenderedTile {
@@ -329,6 +380,41 @@ pub fn invalidate_cached_snapshot(key: u64) {
     if let Ok(mut lru) = snapshot_lru().lock() {
         lru.invalidate(key);
     }
+}
+
+/// Warm the Blitz LRU cache in the background for an adjacent email without triggering UI wakeups.
+#[allow(clippy::too_many_arguments)]
+pub fn prefetch_blitz_snapshot(
+    raw_html: &str,
+    css_width: f32,
+    scale: f32,
+    zoom: f32,
+    images_allowed: bool,
+    dark_adapt: bool,
+    theme: BlitzThemeColors,
+) {
+    let key = blitz_cache_key(
+        raw_html,
+        css_width,
+        scale,
+        zoom,
+        images_allowed,
+        dark_adapt,
+        theme,
+    );
+    if lookup_cached_snapshot(key).is_some() {
+        return;
+    }
+    let _ = render_blitz_snapshot(
+        raw_html,
+        css_width,
+        scale,
+        zoom,
+        images_allowed,
+        dark_adapt,
+        theme,
+        None,
+    );
 }
 
 /// Off-thread safe render producing GPU-ready tiles + link hitboxes and populating the LRU cache.
@@ -829,6 +915,7 @@ impl BlitzEmailSurface {
                 viewport: Some(viewport),
                 ua_stylesheets,
                 net_provider: Some(net_provider),
+                font_ctx: Some(shared_font_context()),
                 ..Default::default()
             },
         );
@@ -936,14 +1023,7 @@ impl BlitzEmailSurface {
         }
 
         if self.dark_adapt {
-            let canvas_hex = rgb8_to_hex(self.theme.canvas);
-            let fg_hex = rgb8_to_hex(self.theme.fg);
-            let link_hex = rgb8_to_hex(self.theme.link);
-            let base_css = format!(
-                "html, body {{ background-color: {canvas_hex}; color: {fg_hex}; }}\n\
-                 a {{ color: {link_hex}; }}"
-            );
-            let sheet = UserAgentStylesheet::parse(&base_css);
+            let sheet = dark_canvas_stylesheet(self.theme);
             self.doc.add_user_agent_stylesheet(sheet.clone());
             self.base_canvas_sheet = Some(sheet);
         } else {
@@ -1054,15 +1134,27 @@ impl BlitzEmailSurface {
             Color::WHITE
         };
 
-        let mut tiles = Vec::new();
+        let est_tiles = ((self.css_height / TILE_HEIGHT_CSS).ceil() as usize).max(1);
+        let mut tiles = Vec::with_capacity(est_tiles);
+        let mut cached_renderer: Option<(u32, u32, VelloCpuImageRenderer)> = None;
         let mut y_css = 0.0_f32;
         while y_css < self.css_height {
             let tile_css_h = (self.css_height - y_css).min(TILE_HEIGHT_CSS).max(1.0);
             let phys_h = (tile_css_h * eff_scale).round().max(1.0) as u32;
             let phys_y = (y_css * eff_scale).round() as u32;
 
-            let mut renderer = VelloCpuImageRenderer::new(phys_w, phys_h);
-            let mut rgba_buf = Vec::new();
+            let renderer = match cached_renderer.as_mut() {
+                Some((rw, rh, r)) if *rw == phys_w && *rh == phys_h => r,
+                _ => {
+                    cached_renderer =
+                        Some((phys_w, phys_h, VelloCpuImageRenderer::new(phys_w, phys_h)));
+                    &mut cached_renderer.as_mut().expect("renderer just inserted").2
+                }
+            };
+            let pixel_bytes = (phys_w as usize)
+                .saturating_mul(phys_h as usize)
+                .saturating_mul(4);
+            let mut rgba_buf = Vec::with_capacity(pixel_bytes);
             renderer.render_to_vec(
                 |scene| {
                     scene.fill(
@@ -2495,6 +2587,54 @@ mod tests {
         assert!(
             remote_err.lock().unwrap().is_some(),
             "remote https: image must be blocked when allow_remote_images == false"
+        );
+    }
+
+    #[test]
+    fn perf_blitz_shared_font_context_benchmark() {
+        use std::time::Instant;
+
+        let theme = BlitzThemeColors {
+            dark_ui: true,
+            canvas: [18, 20, 26],
+            surface_elevated: [26, 29, 36],
+            fg: [232, 236, 244],
+            fg_muted: [152, 160, 176],
+            link: [96, 165, 250],
+            border: [44, 48, 58],
+        };
+        let make_html = |i: usize| {
+            format!(
+                "<html><body style='background:#fff;color:#111;font-family:sans-serif'>\
+                 <h2>Order Confirmation #{i}</h2>\
+                 <p>Hi there, your Matari Studio invoice <strong>INV-{i:04}</strong> is ready.</p>\
+                 <table><tr><td>Item</td><td>$99.00</td></tr></table>\
+                 <a href='https://example.com/inv/{i}'>View receipt</a></body></html>"
+            )
+        };
+
+        // Prime process-wide FontContext once.
+        let _ = render_blitz_snapshot(&make_html(0), 680.0, 1.0, 1.0, false, true, theme, None);
+
+        let n = 8usize;
+        let t0 = Instant::now();
+        for i in 1..=n {
+            let snap =
+                render_blitz_snapshot(&make_html(i), 680.0, 1.0, 1.0, false, true, theme, None);
+            assert!(!snap.tiles.is_empty());
+        }
+        let avg_cold_ms = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
+
+        let sample = make_html(1);
+        let key = blitz_cache_key(&sample, 680.0, 1.0, 1.0, false, true, theme);
+        let t1 = Instant::now();
+        for _ in 0..1000 {
+            let hit = lookup_cached_snapshot(key);
+            assert!(hit.is_some());
+        }
+        let avg_hit_us = t1.elapsed().as_secs_f64() * 1_000_000.0 / 1000.0;
+        eprintln!(
+            "BLITZ_BENCH: avg_distinct_html_render={avg_cold_ms:.2}ms, avg_lru_hit={avg_hit_us:.2}us"
         );
     }
 }

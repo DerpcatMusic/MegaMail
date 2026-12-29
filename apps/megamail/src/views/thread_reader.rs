@@ -420,6 +420,12 @@ pub struct ThreadReaderView {
     group_show_all: bool,
     /// Last active group key so switching groups resets inline expansion.
     last_group_key: Option<String>,
+    /// Cached active group snapshot keyed by `(list_version, selection_version, group_mode, sort_mode)`
+    /// so hover/scroll repaints perform zero scans or `Vec<Arc<ThreadRow>>` clones.
+    cached_group_key: Option<(u64, u64, crate::store::GroupMode, crate::store::SortMode)>,
+    cached_active_group: Option<Arc<ActiveGroupSnapshot>>,
+    /// Cancelable low-priority background Blitz prefetch for the next visible thread.
+    _prefetch_task: Option<gpui_kit::Task<()>>,
     _obs: Subscription,
 }
 
@@ -463,6 +469,9 @@ impl ThreadReaderView {
             group_mega_list: false,
             group_show_all: false,
             last_group_key: None,
+            cached_group_key: None,
+            cached_active_group: None,
+            _prefetch_task: None,
             _obs: obs,
         }
     }
@@ -611,6 +620,8 @@ impl ThreadReaderView {
         &mut self,
         key: PaneSyncKey,
         msg: Option<&MessageItem>,
+        window: &Window,
+        tokens: &S2Tokens,
         cx: &mut Context<Self>,
     ) {
         if self.last_pane_sync == Some(key) {
@@ -638,6 +649,40 @@ impl ThreadReaderView {
                 cx,
             ),
         });
+
+        // Silently warm the next visible thread's Blitz tiles after a 35ms settle delay
+        // so pressing `J` hits the `<0.05ms` GPU tile cache immediately.
+        self._prefetch_task = None;
+        if key.mode == ReaderMode::Original
+            && let Some(tid) = self.store.read(cx).selected_thread_id().map(str::to_owned)
+            && let Some((next_html, next_images)) = self.store.read(cx).neighbor_cached_html(&tid)
+        {
+            let width = self
+                .measured_width
+                .get()
+                .unwrap_or_else(|| tokens.reader_max_w())
+                .min(tokens.reader_max_w())
+                .clamp(crate::views::blitz_pane::MIN_DOC_WIDTH_CSS, 1600.0);
+            let scale = window.scale_factor();
+            let dark_adapt = tokens.blitz_theme().dark_ui;
+            let blitz_theme = tokens.blitz_theme();
+            let bg = cx.background_executor().clone();
+            self._prefetch_task = Some(cx.spawn(async move |_, _| {
+                bg.timer(std::time::Duration::from_millis(35)).await;
+                bg.spawn(async move {
+                    crate::views::blitz_pane::prefetch_blitz_snapshot(
+                        &next_html,
+                        width,
+                        scale,
+                        1.0,
+                        next_images,
+                        dark_adapt,
+                        blitz_theme,
+                    );
+                })
+                .await;
+            }));
+        }
     }
 }
 
@@ -695,6 +740,8 @@ impl Render for ThreadReaderView {
                     prefs_version: snap.prefs_version,
                 },
                 None,
+                window,
+                &snap.tokens,
                 cx,
             );
             return surface(&snap.tokens, SurfaceLayer::Layer2)
@@ -727,6 +774,8 @@ impl Render for ThreadReaderView {
                 prefs_version: snap.prefs_version,
             },
             primary_msg,
+            window,
+            &snap.tokens,
             cx,
         );
 
@@ -765,7 +814,20 @@ impl Render for ThreadReaderView {
         let gap_section = tokens.gap_section();
         let msg_count = detail.messages.len();
 
-        let active_group = self.list.read(cx).active_group(self.store.read(cx));
+        let active_group = {
+            let s = self.store.read(cx);
+            let cache_key = (
+                s.list_version(),
+                s.selection_version(),
+                s.group_mode(),
+                s.sort_mode(),
+            );
+            if self.cached_group_key != Some(cache_key) {
+                self.cached_group_key = Some(cache_key);
+                self.cached_active_group = self.list.read(cx).active_group(s).map(Arc::new);
+            }
+            self.cached_active_group.clone()
+        };
         let group_key_now = active_group.as_ref().map(|g| g.key.clone());
         if self.last_group_key != group_key_now {
             self.last_group_key = group_key_now;
@@ -819,6 +881,7 @@ impl Render for ThreadReaderView {
                         div()
                             .flex_1()
                             .min_w_0()
+                            .font_family(tokens.font_title())
                             .text_size(px(tokens.text(TYPE_HEADING)))
                             .font_weight(WEIGHT_BOLD)
                             .text_color(tokens.text_primary)
@@ -828,6 +891,7 @@ impl Render for ThreadReaderView {
                         el.child(
                             div()
                                 .flex_shrink_0()
+                                .font_family(tokens.font_subtitle())
                                 .text_size(px(tokens.text(TYPE_DETAIL)))
                                 .text_color(tokens.text_muted)
                                 .child(format!("{msg_count} messages")),

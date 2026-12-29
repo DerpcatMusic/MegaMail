@@ -4618,6 +4618,39 @@ impl MailStore {
         self.selected_thread_id.as_deref()
     }
 
+    /// Return `(raw_html, images_allowed)` for the next visible thread after `current_id`
+    /// if its HTML body is already resident in memory (zero SQLite or network I/O), so the
+    /// reader can silently warm the Blitz LRU tile cache for instant `J` navigation.
+    pub fn neighbor_cached_html(&self, current_id: &str) -> Option<(String, bool)> {
+        let pos = self
+            .visible_threads
+            .iter()
+            .position(|r| r.id == current_id)?;
+        let next_row = self.visible_threads.get(pos + 1)?;
+        let &idx = self.thread_index.get(&next_row.id)?;
+        let st = self.all_threads.get(idx)?;
+        if self.demo {
+            let msg = st.detail.as_ref()?.messages.last()?;
+            let html = msg.html.as_ref()?;
+            let allowed = self.message_images_allowed(&next_row.id, msg);
+            return Some((html.clone(), allowed));
+        }
+        let w = self.workers.get(&st.account_num)?;
+        for (_fid, path, uid) in st.members.iter().rev() {
+            if let Some(body) = w.bodies.get(&(path.clone(), *uid))
+                && body.raw.contains('<')
+            {
+                let allowed = self.prefs.auto_load_images
+                    || self.is_sender_trusted(&st.row.sender_email)
+                    || self
+                        .session_allowed_images
+                        .contains(&(next_row.id.clone(), *uid));
+                return Some((body.raw.clone(), allowed));
+            }
+        }
+        None
+    }
+
     pub fn select_thread(&mut self, id: Option<String>) {
         if self.selected_thread_id != id {
             self.bump_selection_version();

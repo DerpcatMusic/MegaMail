@@ -2598,12 +2598,13 @@ fn render_thread_row(
                                 div()
                                     .min_w_0()
                                     .truncate()
+                                    .font_family(tokens.font_title())
                                     .text_size(px(tokens.text(TYPE_TITLE_S)))
                                     .line_height(px(metrics.line1_h))
                                     .font_weight(if row.unread {
                                         WEIGHT_BOLD
                                     } else {
-                                        WEIGHT_MEDIUM
+                                        WEIGHT_REGULAR
                                     })
                                     .text_color(primary_fg)
                                     .child(sender_display),
@@ -2646,10 +2647,11 @@ fn render_thread_row(
                             .flex_shrink_0()
                             .text_right()
                             .truncate()
+                            .font_family(tokens.font_subtitle())
                             .text_size(px(tokens.text(TYPE_DETAIL)))
                             .line_height(px(metrics.line1_h))
                             .font_weight(if row.unread {
-                                WEIGHT_MEDIUM
+                                WEIGHT_BOLD
                             } else {
                                 WEIGHT_REGULAR
                             })
@@ -2696,6 +2698,7 @@ fn render_thread_row(
                         .h(px(metrics.line3_h))
                         .min_w_0()
                         .truncate()
+                        .font_family(tokens.font_subtitle())
                         .text_size(px(tokens.text(TYPE_DETAIL)))
                         .line_height(px(metrics.line3_h))
                         .text_color(tokens.text_muted)

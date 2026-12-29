@@ -620,6 +620,10 @@ impl Cache {
         })?;
         let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         conn.busy_timeout(Duration::from_secs(5))?;
+        let _ = conn.pragma_update(None, "query_only", "ON");
+        let _ = conn.pragma_update(None, "temp_store", "MEMORY");
+        let _ = conn.pragma_update(None, "cache_size", -16384i64);
+        let _ = conn.pragma_update(None, "mmap_size", 134_217_728i64);
         configure(&conn)?;
         Ok(Cache { conn })
     }
@@ -652,9 +656,13 @@ impl Cache {
         conn.busy_timeout(Duration::from_secs(5))?;
         Self::initialize(&conn)?;
 
-        // Concurrency: multiple account workers share this file.
+        // Concurrency & throughput: WAL + NORMAL is crash-safe per SQLite WAL docs
+        // while eliminating per-commit WAL fsync stalls during sync and body caching.
         conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "synchronous", "FULL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        let _ = conn.pragma_update(None, "temp_store", "MEMORY");
+        let _ = conn.pragma_update(None, "cache_size", -32768i64);
+        let _ = conn.pragma_update(None, "mmap_size", 134_217_728i64);
 
         // SQLite creates the WAL sidecars itself, and only once WAL mode is on —
         // hence here rather than beside the `Connection::open` above. They hold

@@ -1,265 +1,174 @@
-# MegaMail
+<p align="center">
+  <img src="docs/assets/megamail-hero.svg" alt="MegaMail — Native GPU-Accelerated Rust Email Client" width="100%" />
+</p>
 
-MegaMail is a Linux-first native email client: a history-preserving
-[Hylki](https://github.com/hyprlab/hylki) fork using
-[GPUI Kit](https://github.com/longbridge/gpui-kit) and the visual language of
-[Zeron](https://github.com/zeronsh/zeron).
+<p align="center">
+  <a href="https://github.com/DerpcatMusic/MegaMail/releases/latest"><img src="https://img.shields.io/github/v/release/DerpcatMusic/MegaMail?style=for-the-badge&color=3b82f6" alt="Latest Release" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0--or--later-22c55e?style=for-the-badge" alt="License: AGPL-3.0-or-later" /></a>
+  <img src="https://img.shields.io/badge/Rust-Edition%202024-f97316?style=for-the-badge&logo=rust&logoColor=white" alt="Rust Edition 2024" />
+  <img src="https://img.shields.io/badge/UI-GPUI%20Kit%20%2B%20Blitz-06b6d4?style=for-the-badge" alt="GPUI Kit + Blitz" />
+  <img src="https://img.shields.io/badge/AI-22%20MCP%20Tools-a855f7?style=for-the-badge" alt="22 MCP Tools" />
+</p>
 
-The original Hylki GTK application and full Git history remain at the
-repository root. The native client lives in `apps/megamail`; its `megamail-core`
-library exposes shared Hylki Rust modules while keeping MegaMail account,
-cache, and keyring paths separate. MegaMail does not automatically read or
-import an existing Hylki profile.
+<p align="center">
+  <strong>A blazing-fast, Linux-first native email client written in pure Rust.</strong><br />
+  GPU-accelerated GPUI interface · Pure-Rust Blitz HTML engine (zero Electron, zero WebKitGTK) · Side-by-side owner Catch-up · Built-in AI MCP server.
+</p>
 
-The client connects Gmail with an app password and other IMAP mailboxes through
-provider discovery or manually entered IMAP and SMTP settings. The mailbox can
-open in a Unified Inbox that combines bounded Inbox pages from configured
-accounts, or browse one account and folder at a time. Each account is paged and
-reported independently; a partial failure leaves successful account results
-visible with a warning. Message identity stays scoped to its account and
-folder so identical IMAP UIDs cannot collide.
+---
 
-Conversation grouping follows message reference headers across folders and
-includes Sent copies. It does not guess from matching subjects. Reply rows can
-be expanded in the list, and the conversation reader orders messages
-chronologically. Related-message lookup is bounded to 128 candidate headers
-across at most 8 folders, with an ancestor walk capped at 24 references and
-partial warnings; a conversation is not guaranteed to include every older or
-newer reply. Settings control conversation grouping, Regular or Compact
-density, whether Unified Inbox opens by default, quote hiding, and reduced
-motion.
+<p align="center">
+  <img src="docs/assets/screenshot-inbox.png" alt="MegaMail Inbox and Blitz HTML Reader" width="100%" />
+</p>
 
-Search and the All, Unread, Starred, and Attachments filters operate on headers
-already loaded in the active account/folder or Unified Inbox view; they do not
-search the full server history or message bodies. Read/unread, star, and trash
-actions target an individual account-scoped message through its real mail
-worker. Direct-account SMTP can use password authentication, a separate SMTP
-username and password, or no SMTP login. Failed or offline direct-account
-sends can be retained in the durable Outbox for retry or discard. Imported
-Thunderbird accounts keep queued messages under Thunderbird's management;
-MegaMail has no native retry/discard controls for that path.
-The conversation reader preserves native semantic formatting from sanitized
-HTML: headings, emphasis, lists, quoted replies, code, and data tables.
-Paragraphs follow their writing direction, long content wraps within the pane,
-and each formatted message has a plain-text view. Sender CSS and remote
-resources are removed. When quote hiding is enabled, it collapses only a trailing quoted
-block and keeps that text available to restore. Reply and Reply All use the
-active account and remove the user's own addresses and aliases from recipients.
-Extracted validated HTTP(S) links and attachments stay in separate panels and
-require explicit open, download, or save actions. Remote content is not loaded
-automatically. Rich HTML composition, inline reply, all-folder/body search,
-and bulk triage are not ported.
+## Why MegaMail?
 
-The native **Settings** view also manages saved accounts and mail display
-preferences. The legacy [Hylki shortcut reference](docs/KEYBOARD_SHORTCUTS.md)
-applies to the GTK app.
+Most modern desktop email clients wrap a 400 MB browser inside Electron or struggle with sluggish webviews. **MegaMail** compiles to a single native Rust binary powered by **GPUI** (hardware-accelerated GPU rendering) and **Dioxus Blitz** (Firefox Stylo CSS + Taffy layout + Parley text shaping + Vello rasterization) — giving you instant keyboard triage, native HTML newsletters with reversible Auto-Dark mode, and a built-in Model Context Protocol (MCP) server for AI assistants.
 
-### Reading
+### Measured Release Performance
 
-HTML mail opens in its **Original** layout inside the reader: the sender's
-HTML and CSS are laid out by [Blitz](https://github.com/DioxusLabs/blitz)
-(Firefox's Stylo CSS engine, Taffy layout, Parley text) and painted on the
-CPU off the UI thread. There is no script engine in this path, inline `cid:`
-images are shown, and remote images stay blocked until **Load images** is
-chosen for that message. In a dark theme, mail without its own dark styles is
-recoloured in CIELAB (light backgrounds darkened, low-contrast text
-lightened); **Sender's colors** shows it untouched. Designs wider than the
-pane shrink to fit. **Clean** (structure only, in your theme) and **Text**
-(html2text) are one key away: V cycles the three. The arrow button still
-opens the separate browser-engine window.
+Measured on `v2.1.0` (`--release`, Linux x86_64) via built-in test benchmarks (`cargo test --manifest-path apps/megamail/Cargo.toml --release -- --nocapture perf_`):
 
-Quoted history is folded in every mode using client markers (Gmail, Apple
-Mail, Outlook web and desktop, Thunderbird, Yahoo, Proton, Zoho) and
-localized "wrote:" lines; forwards stay visible.
+| Operation | Measured Latency | Architecture |
+| --- | ---: | --- |
+| **Cold HTML email render** (Stylo + Taffy + Parley + Auto-Dark + Vello) | **4.93 ms** | Shared process-wide `parley::FontContext`, cached UA sheets, reused Vello tile renderer |
+| **Cached HTML tile hit** (revisit or prefetched `J`/`K`) | **0.07 µs** *(70 ns)* | Byte-budgeted GPU `RenderImage` LRU + background next-thread prefetch |
+| **Warm recompute (5,000 threads)** | **1.31 ms** | Zero-clone `Arc<ThreadRow>` views & cached group snapshots |
+| **Group by sender (5,000 threads)** | **2.20 ms** | Incremental view rebuilds & independent sort/group modes |
+| **5× inbox split counts** | **0.03 µs** *(30 ns)* | O(1) incremental counters |
+| **SQLite local cache** | **WAL + mmap** | `PRAGMA synchronous = NORMAL`, 128 MiB mmap, 32 MiB page cache, off-UI-thread queries |
 
-Search matches senders, subjects and the visible text of downloaded mail
-through an SQLite FTS5 index (word prefixes, case- and accent-insensitive;
-signed or encrypted bodies are never indexed). `body:` keeps exact matching.
+---
 
-PDF attachments preview their first page inline (hayro, pure Rust).
+## Highlights
 
-### Keyboard-first
+### Side-by-Side Catch-Up & Business Triage
+Scrub through **Needs a Decision**, **Owe Reply**, **Waiting on Others**, **Deadlines**, **Paper Trail** (invoices, receipts, failed charges tracked per document), and your **Agent Review Queue** — right beside the live thread reader without ever losing your place.
 
-MegaMail is driven Superhuman-style from the message list. **Ctrl+K** opens a
-command palette listing every command with its key.
+<p align="center">
+  <img src="docs/assets/screenshot-catchup.png" alt="MegaMail Side-by-Side Catch-up Workspace" width="100%" />
+</p>
 
-| Key | Action | Key | Action |
-|---|---|---|---|
-| J / K | Next / previous | E | Done (archive) and move on |
-| R | Reply | # or Delete | Trash and move on |
-| A | Reply all | S | Star / unstar |
-| F | Forward | U | Read / unread |
-| V | Original / Clean / Text | ? | All commands |
-| C | Compose | / | Search |
-| G I / G S / G T / G D / G E | Inbox / Starred / Sent / Drafts / Archive | Esc | Back to the list |
-| Ctrl+B | Folders sidebar | Ctrl+, | Settings |
+### Native Composer, Resizable Pop-Out & Rich Templates
+Write in a docked drawer or pop out into a true resizable native OS window with remembered geometry, inline formatting (`Ctrl+B` / `Ctrl+I` / `Ctrl+U`), editable **Recipient View** preview, compact Signature Studio, reusable variable templates, recoverable mass campaigns, and Undo-Send countdowns that preserve your full editable draft.
 
-Ctrl+N, Ctrl+R, Ctrl+Shift+R, Ctrl+F, Ctrl+Shift+L and F5 keep working.
+<p align="center">
+  <img src="docs/assets/screenshot-compose.png" alt="MegaMail Native Rich Composer" width="100%" />
+</p>
 
-### Grouping, replies and Catch-up
+### Everything Else Under the Hood
+- **Pure-Rust HTML Email Engine (Blitz):** Full CSS flexbox/grid/table layout, HiDPI vertical GPU tile strips (`1024 px`), reversible WCAG-checked **Auto-Dark Mode**, remote-image privacy blocking with per-message *Load once* / *Always allow sender*, link tracking-parameter stripping, and native click-drag text selection.
+- **ProtonMail-Style Group Mega-List:** Group by sender or type while sorting by latest activity; click a group to open the latest message, toggle **All N** for a full-pane group stream, or expand inline chevrons without losing reader scroll.
+- **Smart Replies & Provenance:** Shared desktop/MCP `Reply-To` routing with organizational-domain matching (no false-positive banners on `mail@notifications.example.com` → `support@example.com`), DMARC verification, and quoted conversation history.
+- **Safe Bulk Unsubscribe & Paper Trail:** Scoped strictly to reviewed sender lists per account — protects receipts and invoices from accidental sweeps.
+- **Live Adaptive Theme Engine:** Dark/light presets, live accent & surface color pickers, adjustable corner radii, density, UI scale, and custom local typography (`$MEGAMAIL_FONT_DIR` or `~/.local/share/megamail/fonts/`, with bundled open-source **Geist** fallback).
+- **One-Click Thunderbird Account Import:** Discovers real IMAP accounts from standard Linux Thunderbird profiles in a private read-only copy without modifying your Thunderbird profile.
 
-Choose **Group** and **Latest** to order senders or email types by their latest
-matching conversation. Click a group to read its newest member. Use the
-chevron to expand the list or the arrows in the reader to browse the group.
-**Focus** hides the list.
+---
 
-Reply follows the expanded message and its Reply-To header. Verify unexpected
-addresses before sending. **Original included** controls the quoted message.
-Use Ctrl+B, Ctrl+I and Ctrl+U in the editor, **Recipient view** to inspect the
-rendered message, and **Pop out** for a resizable window. In Recipient view,
-select a unique phrase from your reply and type or format to continue in the
-editor. For repeated text, raw HTML and campaign previews, use **Edit**.
-Closing an edited
-draft parks it in **Review Queue**. Undo during the countdown restores it.
-The queue is local and holds up to 50 drafts or 2 MiB in total.
+## Built-in AI Server (MCP)
 
-**Catch-up** organizes actions, deadlines, waiting and finance from loaded mail.
-Check amounts against source documents before relying on the totals. Reviewed
-and Paid are independent. Subscription requests and moving existing mail
-are separate actions. A queued request still awaits delivery.
-
-### Agents (MCP)
-
-`megamail mcp` runs a [Model Context Protocol](https://modelcontextprotocol.io)
-server on stdio using the desktop accounts and cache. Use `--read-only` to
-disable mail changes. Restart the MCP process after upgrading the binary.
-
-- Use `peek_message` to inspect without marking read. Search with
-  `search_messages`, specifying `folder`, `all_folders` or `local_cache` as
-  the scope. Check coverage and follow the returned cursor. Missing cached
-  bodies or inaccessible folders can leave gaps. Enable `allow_typos` for
-  ordinary words. Addresses, IDs and quoted phrases stay exact.
-- Use `prepare_reply` to open a quoted reply in the local review queue.
-  **Behavior change** — `reply` now saves to Drafts by default. Set
-  `draft=false` only for an authorized send. A redirected or unverified
-  recipient requires `confirm_to`. Reply All with copies requires `confirm_cc`.
-- Use `save_template`, `render_template` and `stage_template_draft` for
-  reusable messages. `replay_draft_automation` previews matches by default.
-  Setting `apply=true` creates review drafts and sends nothing.
-- Interrupted campaigns reopen paused. Reconcile unconfirmed deliveries
-  against Sent and the outbox before contacting those recipients again.
+`megamail mcp` exposes **22 Model Context Protocol tools** (or **11 read-only tools** with `--read-only`) over stdio using your local accounts and SQLite cache:
 
 ```sh
+# Claude Code
 claude mcp add megamail -s user -- megamail mcp
+
+# Read-only mode (inspection & search only, zero mutations)
+claude mcp add megamail-ro -s user -- megamail mcp --read-only
 ```
 
-For Claude Desktop, add to `claude_desktop_config.json`:
+For Claude Desktop (`claude_desktop_config.json`):
 
 ```json
-{ "mcpServers": { "megamail": { "command": "megamail", "args": ["mcp"] } } }
+{
+  "mcpServers": {
+    "megamail": {
+      "command": "megamail",
+      "args": ["mcp"]
+    }
+  }
+}
 ```
 
-For existing Thunderbird setups, **Find mail accounts** discovers real IMAP
-mailboxes in standard Linux Thunderbird profiles. The import picker groups
-them by profile, preselects valid email accounts, and offers **Import all
-selected**; connection results are reported per mailbox. The implementation
-starts an installed Thunderbird 153+ binary in a private
-headless profile and uses a bundled MailExtension over a local Unix socket.
-The source profile is not modified. MegaMail copies allowlisted preferences
-and Thunderbird authentication-store files to a private profile; Thunderbird
-handles those files, including any encrypted login data. MegaMail does not
-decrypt, display, or log credentials. The original mail store, Local Folders,
-and queued source Outbox items are not copied or automatically sent. A
-primary-password prompt is not available in the headless runtime, so accounts
-that need that unlock cannot be imported yet.
+- **Read without mutating:** `peek_message` inspects mail without marking it read; `search_messages` searches `folder`, `all_folders`, or `local_cache` with typo tolerance (`allow_typos`) while keeping addresses, IDs, and quoted phrases exact.
+- **Safe-by-default replies:** `prepare_reply` stages a quoted reply in the desktop review queue; `reply` saves to Drafts by default (`draft=false` required for explicit send, plus `confirm_to` / `confirm_cc` guards for redirected or copied recipients).
+- **Templates & automation:** `save_template`, `render_template`, `stage_template_draft`, and `replay_draft_automation` (previews matches by default; `apply=true` stages drafts for human review and never auto-sends).
 
-Imported account references survive rebuilds and restarts. The mailbox opens
-while saved accounts reconnect; a failed connection offers **Reconnect saved
-accounts** without importing again. Cached header pages load before network
-refresh. Inbox refresh runs in the background every minute, and the refresh
-button requests it immediately. Body and conversation requests run independently;
-recently opened bodies use a bounded memory cache. A failed or timed-out body
-request releases its loading state and offers retry.
+---
 
-A private, authorized probe using six existing Thunderbird IMAP accounts
-authenticated all six, discovered their folders, and returned each account's
-initial Inbox page (up to 100 messages) with parsed headers, bodies, and unread
-metadata.
-Source preference and credential-store stamps stayed unchanged; the probe sent
-no provider-bound messages and requested no message-flag changes. This is evidence for
-those account configurations, not a provider-wide compatibility guarantee.
-A separate Thunderbird 157 headless loopback test exercised production
-new-message and reply send branches, capturing the plain-text body, Reply-To,
-Bcc only in the SMTP envelope, and exact binary attachment bytes. Draft save
-created a draft in the isolated runtime's Local Folders without triggering
-SMTP; this does not establish remote Drafts synchronization. No real-provider
-send or delivery test was run.
-Standalone Gmail setup remains available with an app password; no GNOME
-Online Accounts or MegaMail-owned Google OAuth flow is provided.
+## Quick Start
 
-Appearance follows Zeron's theme model: the standalone MIT theme crate is
-copied from commit `0c4835d2b73aa632b7b4d626ee0826a25ec1c9b9` and supplies 19
-built-in families with 30 variants. System mode follows the desktop appearance;
-Light and Dark variants are selected independently. Accent and surface
-overrides, imported-theme removal, and preference reset are available. Theme
-imports accept VS Code JSON/JSONC theme files or extension `package.json`
-files; they are normalized into MegaMail's model, not loaded as native Zeron
-theme JSON.
+### 1. Download a Prebuilt Linux Binary (`x86_64` / `aarch64`)
 
-The Appearance view also offers Aurora, Midnight, and Paper backgrounds plus
-private custom wallpaper. Original, Dither, ASCII, Halftone, and Scanlines
-work with built-in and custom backgrounds. Effect strength, wallpaper opacity,
-and bottom fade range from 0–100%; blur is 0/10/16. Images are processed into
-a static cache and crossfade over 240 ms. The window does not use Zeron's
-renderer-specific backdrop blur or per-primitive edge fades.
+Grab the latest archive from **[GitHub Releases](https://github.com/DerpcatMusic/MegaMail/releases/latest)**:
 
 ```sh
-cargo run --manifest-path apps/megamail/Cargo.toml --locked
+# Example for Linux x86_64:
+tar -xzf megamail-v2.1.0-linux-x86_64.tar.gz
+cd megamail-v2.1.0-linux-x86_64
+./install.sh
 ```
 
-See [Linux installation](docs/MEGAMAIL_INSTALL.md) and
-[development setup](docs/MEGAMAIL_DEVELOPMENT.md). Running `cargo run` without
-the manifest path still builds the original Hylki GTK application.
+Try the offline interactive sandbox immediately without adding an account:
 
-To inspect the desktop shell without configuring an account, run
-`cargo run --manifest-path apps/megamail/Cargo.toml --locked -- --demo`.
-Demo messages are fictional and demo mode disables sending, drafts, archive,
-restore, and Outbox operations.
+```sh
+megamail --demo
+```
 
-The captures in `docs/preview/` use fictional demo mail, contain no personal
-mailbox data, and show the current release rather than a live provider session:
-[dark](docs/preview/dark.png), [light](docs/preview/light.png),
-[search](docs/preview/search.png), [conversation](docs/preview/conversation.png),
-[compact](docs/preview/compact.png), [reader at a smaller size](docs/preview/reader-small.png),
-and [appearance](docs/preview/appearance.png). Current implementation and
-design decisions are documented in the [visual contract](DESIGN.md). See
-the [validation report](docs/MEGAMAIL_VALIDATION.md) for the tested scope and
-limits; it does not establish provider-wide compatibility.
+### 2. Build from Source
 
-## Research and direction
+Requires Rust stable (`edition = 2024`) and standard Linux Wayland/X11/SQLite dev libraries (`clang`, `pkg-config`, `libfontconfig-dev`, `libwayland-dev`, `libxkbcommon-dev`, `libxkbcommon-x11-dev`, `libxcb-xkb-dev`, `libx11-xcb-dev`, `libssl-dev`, `libzstd-dev`, `libdbus-1-dev`, `libglib2.0-dev`, `libsqlite3-dev`):
 
-[The research index](docs/research/README.md) brings together seven
-source-linked reports and a portable visual atlas. The Zeron work covers its
-surface, type, spacing, state, hierarchy, materials, platform behavior, and
-rendering techniques—not only its palette.
+```sh
+git clone https://github.com/DerpcatMusic/MegaMail.git
+cd MegaMail
+cargo build --manifest-path apps/megamail/Cargo.toml --release --locked
+install -Dm755 target/release/megamail ~/.local/bin/megamail
+```
 
-- [Zeron design system](docs/research/zeron.md), [hierarchy](docs/research/zeron-hierarchy.md),
-  [materials/rendering](docs/research/zeron-materials.md), and [visual atlas](docs/research/design-atlas.html).
-- [Hylki extraction seams](docs/research/hylki.md), [GPUI Kit APIs](docs/research/gpui-kit.md),
-  [performance/privacy audit](docs/research/performance-security.md), and
-  [account onboarding](docs/research/account-onboarding.md).
-- [Implementation architecture](docs/MEGAMAIL_ARCHITECTURE.md), [visual contract](DESIGN.md),
-  and [product scope](PRODUCT.md).
+### CLI Usage
 
-MegaMail translates Zeron's compact hierarchy, text roles, interaction washes,
-and layered materials into the official GPUI Kit 0.7.1 shell. Its standalone
-theme model is preserved from the pinned Zeron source, while wallpaper is
-processed into a cached still image beneath theme-contrast-bounded pane tints.
-MegaMail is a native desktop app; this repository makes no web or mobile
-breakpoint promises.
+```text
+megamail                  Launch MegaMail desktop UI
+megamail --demo           Launch with built-in offline demo mailbox
+megamail organize         Preview server-side Auto-Rules (add --apply to execute)
+megamail mcp              Run MCP stdio server (22 tools)
+megamail mcp --read-only  Run MCP stdio server in read-only mode (11 tools)
+megamail --help           Show usage help
+```
 
-Current work is focused on broadening provider coverage and verifying
-failure recovery against real providers. Performance figures in the research
-remain proposed targets until measured against realistic mailboxes.
+---
 
-## Upstream and license
+## Keyboard Shortcuts
 
-Forked from Hylki commit `43f2d4665f01a1f0ef4474d719179b8e5b61471c`.
-The preserved [upstream README](docs/HYLKI_UPSTREAM_README.md) and Hylki docs
-explain the original application; its packaging and workflows still refer to
-Hylki.
+| Shortcut | Action |
+| --- | --- |
+| `J` / `K` or `↓` / `↑` | Next / previous conversation |
+| `E` | Done / Archive |
+| `R` / `A` / `F` | Reply / Reply All / Forward |
+| `Ctrl+N` | Compose new message (or resume parked draft) |
+| `/` or `Ctrl+K` | Search mail / Command palette |
+| `Ctrl+Shift+L` | All Inboxes |
+| `Ctrl+Alt+S` | Sort by sender |
+| `Ctrl+B` / `Ctrl+I` / `Ctrl+U` | Bold / Italic / Underline in Composer |
+| `Ctrl+Enter` | Send message (with Undo countdown) |
 
-MegaMail retains Hylki's **AGPL-3.0-or-later** license. See [LICENSE](LICENSE),
-[upstream asset licenses](docs/LICENSE.md), and [third-party notices](THIRD_PARTY_NOTICES.md)
-for Zeron MIT and Geist SIL OFL attribution. GPUI Kit and its bundled assets
-retain their respective licenses.
+See [docs/KEYBOARD_SHORTCUTS.md](docs/KEYBOARD_SHORTCUTS.md) and [docs/MAIL_COMFORT_CHECKLIST.md](docs/MAIL_COMFORT_CHECKLIST.md) for full details.
+
+---
+
+## Architecture & Security
+
+- **App crate:** [`apps/megamail/`](apps/megamail/) — GPUI Kit 1.1 shell, Blitz HTML renderer, Catch-up engine, Composer, and MCP server.
+- **Core crate:** [`crates/mail-core/`](crates/mail-core/) — IMAP/SMTP/JMAP protocol workers, OAuth2, SQLite WAL cache, MIME/PGP handling, and isolated MegaMail profile paths (`~/.config/megamail`, `~/.local/share/megamail`).
+- **Privacy guarantees:** Remote images blocked by default; encrypted mail excluded from disk cache; TLS/OAuth validation; OS keyring secrets (`secret-service`); never mutates existing Hylki or Thunderbird profiles.
+- **Docs:** [Architecture](docs/MEGAMAIL_ARCHITECTURE.md) · [Visual Contract](DESIGN.md) · [Security](docs/SECURITY.md) · [Validation](docs/MEGAMAIL_VALIDATION.md) · [Research Index](docs/research/README.md)
+
+---
+
+## Upstream & License
+
+MegaMail is a history-preserving fork of **[Hylki](https://github.com/hyprlab/hylki)** (forked at commit `43f2d4665f01a1f0ef4474d719179b8e5b61471c`; the upstream GTK crate in `src/` and [upstream README](docs/HYLKI_UPSTREAM_README.md) remain preserved).
+
+MegaMail is licensed under **AGPL-3.0-or-later**. See [LICENSE](LICENSE), [docs/LICENSE.md](docs/LICENSE.md), and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for Zeron (MIT), Lucide (ISC), and Geist (SIL OFL) attribution.

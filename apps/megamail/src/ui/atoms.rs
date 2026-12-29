@@ -279,8 +279,8 @@ pub fn date_group_header(tokens: &S2Tokens, label: &str, count: usize) -> Div {
         .flex_shrink_0()
         .child(
             div()
-                .font_family(tokens.font_brand())
-                .text_size(px(10.0))
+                .font_family(tokens.font_display())
+                .text_size(px(10.5))
                 .text_color(tokens.text_muted)
                 .child(label.to_uppercase()),
         )
@@ -367,14 +367,14 @@ pub fn kbd_hint(tokens: &S2Tokens, keys: &str) -> Div {
     )
 }
 
-/// Subtle uppercase section eyebrow styled in the extended brand face.
+/// Subtle uppercase section eyebrow styled in Matari Display Upright.
 pub fn section_header(tokens: &S2Tokens, title: &str) -> Div {
     div()
         .px(px(SP_8))
         .pt(px(SP_12))
         .pb(px(SP_4))
-        .font_family(tokens.font_brand())
-        .text_size(px(10.0))
+        .font_family(tokens.font_display())
+        .text_size(px(10.5))
         .text_color(tokens.text_muted)
         .child(title.to_uppercase())
 }
@@ -399,6 +399,7 @@ pub fn empty_state(tokens: &S2Tokens, icon: IconName, title: &str, subtitle: &st
                     )
                     .title(
                         EmptyTitle::new()
+                            .font_family(tokens.font_title())
                             .text_size(px(TYPE_TITLE_M))
                             .font_weight(WEIGHT_BOLD)
                             .text_color(tokens.text_primary)
@@ -406,6 +407,7 @@ pub fn empty_state(tokens: &S2Tokens, icon: IconName, title: &str, subtitle: &st
                     )
                     .description(
                         EmptyDescription::new()
+                            .font_family(tokens.font_subtitle())
                             .text_size(px(TYPE_BODY_S))
                             .font_weight(WEIGHT_REGULAR)
                             .text_color(tokens.text_muted)
