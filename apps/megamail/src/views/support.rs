@@ -527,7 +527,7 @@ impl SupportView {
             .flex_col()
             .when(narrow, |el| {
                 el.child(
-                    div().px(px(SP_12)).py(px(SP_8)).child(
+                    div().flex().px(px(SP_12)).py(px(SP_8)).child(
                         kit_btn(
                             "support-back-list",
                             ButtonTone::Quiet,

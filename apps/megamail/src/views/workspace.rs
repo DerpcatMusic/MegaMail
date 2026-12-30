@@ -1339,6 +1339,7 @@ impl Render for WorkspaceView {
                     .flex_col()
                     .child(
                         div()
+                            .flex()
                             .px(px(tokens.pad_x()))
                             .py(px(tokens.gap_bond()))
                             .child(
