@@ -93,7 +93,7 @@ For Claude Desktop (`claude_desktop_config.json`):
 
 - **Read without mutating:** `peek_message` inspects mail without marking it read; `search_messages` searches `folder`, `all_folders`, or `local_cache` with typo tolerance (`allow_typos`) while keeping addresses, IDs, and quoted phrases exact.
 - **Safe-by-default replies:** `prepare_reply` stages a quoted reply in the desktop review queue; `reply` saves to Drafts by default (`draft=false` required for explicit send, plus `confirm_to` / `confirm_cc` guards for redirected or copied recipients).
-- **Attachments:** every tool that sends, drafts or stages mail takes `attachments` (absolute paths, 25 MB total). Staged files are copied, so a review draft keeps them after the original is deleted. `forward` carries the original's files, `read_message` / `peek_message` list a message's files, and `download_attachments` saves them (never overwriting, never for encrypted mail).
+- **Attachments:** every compose tool (`send_message`, `reply`, `prepare_reply`, `forward`, `save_draft`, `stage_draft_for_review`, `stage_template_draft`, and `send_mass_email`) takes `attachments` (absolute paths, 25 MB total; Microsoft Graph MIME uploads have a smaller provider limit). Staged files are copied, so a review draft keeps them after the original is deleted. `forward` carries the original's files, `read_message` / `peek_message` list a message's files, and `download_attachments` saves them (never overwriting, never for encrypted mail).
 - **Templates & automation:** `save_template`, `render_template`, `stage_template_draft`, and `replay_draft_automation` (previews matches by default; `apply=true` stages drafts for human review and never auto-sends).
 
 ---

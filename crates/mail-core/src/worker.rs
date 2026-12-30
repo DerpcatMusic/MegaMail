@@ -3103,16 +3103,6 @@ async fn run_imap(
                         c.save_sender_check(account_id, &path, uid, &check);
                         c.set_has_attachment(account_id, &path, uid, has_attachments);
                     }
-                    emit(WorkerEvent::Body {
-                        message_id,
-                        path: path.clone(),
-                        body,
-                    });
-                    emit(WorkerEvent::SenderChecked {
-                        path: path.to_string(),
-                        message_id,
-                        check,
-                    });
                     emit(if has_attachments {
                         WorkerEvent::HasAttachments {
                             path: path.to_string(),
@@ -3123,6 +3113,16 @@ async fn run_imap(
                             path: path.to_string(),
                             message_id,
                         }
+                    });
+                    emit(WorkerEvent::Body {
+                        message_id,
+                        path: path.clone(),
+                        body,
+                    });
+                    emit(WorkerEvent::SenderChecked {
+                        path: path.to_string(),
+                        message_id,
+                        check,
                     });
                 }
                 Err(e) => {
@@ -7210,14 +7210,23 @@ impl OutgoingFile {
     /// /run/user/.../doc/ paths do expire.
     pub fn open(path: &str) -> Result<Self, String> {
         let fail = |e: std::io::Error| format!("could not read the attachment {path}: {e}");
-        // Before opening: opening a FIFO blocks until somebody writes to it.
-        if !std::fs::metadata(path).map_err(fail)?.is_file() {
+        // Open non-blocking on Unix so a FIFO never hangs, then fstat the opened
+        // descriptor to avoid TOCTOU between metadata() and File::open().
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NONBLOCK);
+        }
+        let mut reader = opts.open(path).map_err(fail)?;
+        let meta = reader.metadata().map_err(fail)?;
+        if !meta.is_file() {
             return Err(format!(
                 "could not read the attachment {path}: not a regular file"
             ));
         }
-        let mut reader = std::fs::File::open(path).map_err(fail)?;
-        let size = reader.metadata().map_err(fail)?.len();
+        let size = meta.len();
         let mut head = Vec::new();
         std::io::Read::read_to_end(&mut std::io::Read::take(&mut reader, 4096), &mut head)
             .map_err(fail)?;
@@ -7232,6 +7241,38 @@ impl OutgoingFile {
             head,
             reader,
         })
+    }
+
+    /// Copy this already-opened file into `out`, stopping with an error if more than
+    /// `max_bytes` are read (guards against files growing after preflight).
+    pub fn copy_bounded(
+        mut self,
+        out: &mut impl std::io::Write,
+        max_bytes: u64,
+        path: &str,
+    ) -> Result<u64, String> {
+        let fail = |e: std::io::Error| format!("could not read the attachment {path}: {e}");
+        let head_len = self.head.len() as u64;
+        if head_len > max_bytes {
+            return Err(format!(
+                "attachment {path} exceeds the {} limit",
+                crate::models::human_size(max_bytes)
+            ));
+        }
+        out.write_all(&self.head).map_err(fail)?;
+        let remaining = max_bytes - head_len;
+        let copied = std::io::copy(
+            &mut std::io::Read::take(&mut self.reader, remaining.saturating_add(1)),
+            out,
+        )
+        .map_err(fail)?;
+        if copied > remaining {
+            return Err(format!(
+                "attachment {path} grew past the {} limit while reading",
+                crate::models::human_size(max_bytes)
+            ));
+        }
+        Ok(head_len + copied)
     }
 }
 
@@ -7259,17 +7300,23 @@ fn attachments_multipart(
         Some(content) => MultiPart::mixed().multipart(content),
         None => MultiPart::mixed().singlepart(SinglePart::plain(msg.body.clone())),
     };
+    // Hard safety cap in the worker so a file growing after preflight cannot OOM.
+    const WORKER_MAX_TOTAL_BYTES: u64 = 50 * 1024 * 1024;
+    let mut total_read: u64 = 0;
     for path in &msg.attachments {
-        let mut file = OutgoingFile::open(path)?;
-        let mut bytes = std::mem::take(&mut file.head);
-        std::io::Read::read_to_end(&mut file.reader, &mut bytes)
-            .map_err(|e| format!("could not read the attachment {path}: {e}"))?;
+        let file = OutgoingFile::open(path)?;
+        let remaining = WORKER_MAX_TOTAL_BYTES.saturating_sub(total_read);
+        let mut bytes = Vec::with_capacity((file.size.min(remaining)) as usize);
+        let name = file.name.clone();
+        let mime = file.mime.clone();
+        let n = file.copy_bounded(&mut bytes, remaining, path)?;
+        total_read = total_read.saturating_add(n);
         // Only 7bit/8bit/binary may carry message/* and multipart/* (RFC 2045
         // §6.4); base64 would leave an attached .eml unreadable to some clients.
-        let ct = if file.mime.starts_with("message/") || file.mime.starts_with("multipart/") {
+        let ct = if mime.starts_with("message/") || mime.starts_with("multipart/") {
             None
         } else {
-            ContentType::parse(&file.mime).ok()
+            ContentType::parse(&mime).ok()
         }
         .unwrap_or_else(|| ContentType::parse("application/octet-stream").unwrap());
         // Encoded explicitly: left to choose, lettre may send text as it
@@ -7279,7 +7326,7 @@ fn attachments_multipart(
             lettre::message::header::ContentTransferEncoding::Base64,
         )
         .map_err(|_| format!("could not encode the attachment {path}"))?;
-        multipart = multipart.singlepart(Attachment::new(file.name).body(body, ct));
+        multipart = multipart.singlepart(Attachment::new(name).body(body, ct));
     }
     Ok(multipart)
 }
@@ -12491,13 +12538,25 @@ async fn run_pop3(
                 }
                 match pop3_fetch_raw(&account, uid).await {
                     Ok(raw) => {
-                        let (body, check, _) = render_raw(&raw);
+                        let (body, check, has_attachments) = render_raw(&raw);
                         if let Some(c) = cache.as_ref() {
                             if body_cacheable(&check) {
                                 c.save_body(account_id, INBOX, uid, &body);
                             }
                             c.save_sender_check(account_id, INBOX, uid, &check);
+                            c.set_has_attachment(account_id, INBOX, uid, has_attachments);
                         }
+                        emit(if has_attachments {
+                            WorkerEvent::HasAttachments {
+                                path: INBOX.to_string(),
+                                message_id,
+                            }
+                        } else {
+                            WorkerEvent::NoAttachments {
+                                path: INBOX.to_string(),
+                                message_id,
+                            }
+                        });
                         emit(WorkerEvent::Body {
                             message_id,
                             path: INBOX.to_string(),
@@ -17866,6 +17925,34 @@ NIL NIL NIL NIL NIL NIL NIL))\r\n";
         let folder = std::env::temp_dir().to_string_lossy().into_owned();
         let err = OutgoingFile::open(&folder).expect_err("a folder is no attachment");
         assert!(err.contains("not a regular file"), "{err}");
+    }
+
+    #[test]
+    fn outgoing_file_copy_bounded_rejects_oversized_reads() {
+        let dir =
+            std::env::temp_dir().join(format!("megamail-copy-bounded-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("payload.bin");
+        std::fs::write(&file_path, b"0123456789abcdef").unwrap();
+        let path_str = file_path.to_string_lossy().into_owned();
+
+        let mut ok_buf = Vec::new();
+        let copied = OutgoingFile::open(&path_str)
+            .unwrap()
+            .copy_bounded(&mut ok_buf, 16, &path_str)
+            .expect("exact limit succeeds");
+        assert_eq!(copied, 16);
+        assert_eq!(ok_buf, b"0123456789abcdef");
+
+        let mut over_buf = Vec::new();
+        let err = OutgoingFile::open(&path_str)
+            .unwrap()
+            .copy_bounded(&mut over_buf, 15, &path_str)
+            .expect_err("exceeding limit must fail");
+        assert!(err.contains("exceeds the 15 bytes limit"), "{err}");
+        assert!(over_buf.len() <= 16, "must not read unboundedly");
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

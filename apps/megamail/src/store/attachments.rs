@@ -91,7 +91,14 @@ pub fn from_args(args: &Value) -> Result<Option<Vec<AttachedFile>>, String> {
 }
 
 pub fn check_total(files: &[AttachedFile]) -> Result<(), String> {
-    let total: u64 = files.iter().map(|f| f.size).sum();
+    let total = files
+        .iter()
+        .try_fold(0u64, |acc, f| acc.checked_add(f.size))
+        .unwrap_or(u64::MAX);
+    check_total_bytes(total)
+}
+
+pub fn check_total_bytes(total: u64) -> Result<(), String> {
     if total > MAX_TOTAL_BYTES {
         return Err(format!(
             "attachments total {}, over the {} limit for one message; nothing was sent or saved",
@@ -100,6 +107,23 @@ pub fn check_total(files: &[AttachedFile]) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Pre-check combined size of caller-provided files and received attachments in memory
+/// before writing anything to private storage.
+pub fn check_combined_received(
+    files: &[AttachedFile],
+    received: &[Attachment],
+) -> Result<(), String> {
+    let files_bytes = files
+        .iter()
+        .try_fold(0u64, |acc, f| acc.checked_add(f.size))
+        .unwrap_or(u64::MAX);
+    let received_bytes = received
+        .iter()
+        .try_fold(0u64, |acc, a| acc.checked_add(a.data.len() as u64))
+        .unwrap_or(u64::MAX);
+    check_total_bytes(files_bytes.saturating_add(received_bytes))
 }
 
 pub fn paths(files: &[AttachedFile]) -> Vec<String> {
@@ -149,22 +173,53 @@ impl StoredFiles {
         }
     }
 
-    /// Copy files the caller named.
+    /// Copy files the caller named with non-blocking regular-file re-verification and
+    /// bounded reads so a swapped FIFO or grown file cannot hang or exceed the cap.
     pub fn add_files(&mut self, files: &[AttachedFile]) -> Result<(), String> {
+        let mut used = self
+            .files
+            .iter()
+            .try_fold(0u64, |acc, f| acc.checked_add(f.size))
+            .unwrap_or(u64::MAX);
         for file in files {
-            self.add(&file.name, |out| {
-                io::copy(&mut File::open(&file.path)?, out).map(|_| ())
+            let remaining = MAX_TOTAL_BYTES.saturating_sub(used);
+            let opened = OutgoingFile::open(&file.path)?;
+            if opened.size > remaining {
+                return check_total_bytes(used.saturating_add(opened.size));
+            }
+            let src_path = file.path.clone();
+            let copied = self.add_with_io(&file.name, |out| {
+                opened.copy_bounded(out, remaining, &src_path)
             })?;
+            used = used.saturating_add(copied);
         }
         check_total(&self.files)
     }
 
-    /// Write out files taken from a received message.
+    /// Write out files taken from a received message after verifying the total size in memory.
     pub fn add_received(&mut self, items: &[Attachment]) -> Result<(), String> {
+        check_combined_received(&self.files, items)?;
         for item in items {
             self.add(&item.safe_file_name(), |out| out.write_all(&item.data))?;
         }
         check_total(&self.files)
+    }
+
+    fn add_with_io<T>(
+        &mut self,
+        name: &str,
+        write: impl FnOnce(&mut File) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let dir = self.dir.join(self.files.len().to_string());
+        let fail = |e: io::Error| format!("could not store the attachment {name}: {e}");
+        private_dir(&dir).map_err(fail)?;
+        let path = dir.join(name);
+        let mut out = create_private(&path).map_err(fail)?;
+        let result = write(&mut out)?;
+        out.sync_all().map_err(fail)?;
+        self.files
+            .push(AttachedFile::inspect(&path.to_string_lossy())?);
+        Ok(result)
     }
 
     fn add(
@@ -263,7 +318,10 @@ fn sweep(root: &Path, referrers: &[PathBuf], keep: Duration) {
     }
     for dir in old {
         let id = dir.file_name().unwrap_or_default().to_string_lossy();
-        if !referring.contains(&format!("{STORE_DIR}/{id}/"))
+        let posix_needle = format!("{STORE_DIR}/{id}/");
+        let win_needle = format!("{STORE_DIR}\\\\{id}\\\\");
+        if !referring.contains(&posix_needle)
+            && !referring.contains(&win_needle)
             && let Err(e) = fs::remove_dir_all(&dir)
         {
             tracing::warn!("could not remove stored attachments: {e}");
@@ -605,5 +663,33 @@ mod tests {
         for bad in [json!([2]), json!([-1]), json!(["0"]), json!([]), json!(0)] {
             assert!(select(&json!({ "indexes": bad }), &items).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn check_total_saturates_on_u64_overflow_and_prechecks_received_before_writing() {
+        let huge = [
+            AttachedFile {
+                path: "/a".into(),
+                name: "a".into(),
+                mime: "application/octet-stream".into(),
+                size: u64::MAX - 5,
+            },
+            AttachedFile {
+                path: "/b".into(),
+                name: "b".into(),
+                mime: "application/octet-stream".into(),
+                size: 10,
+            },
+        ];
+        assert!(check_total(&huge).is_err());
+
+        let dir = Dir::new("precheck");
+        let mut stored = StoredFiles::at(&dir.0, "oversize");
+        let big = received("big.bin", &vec![0u8; (MAX_TOTAL_BYTES as usize) + 1]);
+        assert!(stored.add_received(&[big]).is_err());
+        assert!(
+            !dir.0.join("oversize").exists(),
+            "oversized received attachments must fail before writing to disk"
+        );
     }
 }

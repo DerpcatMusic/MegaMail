@@ -788,11 +788,13 @@ impl Server {
         {
             return Err("MegaMail MCP is running read-only".into());
         }
-        // Checked before anything connects, stages or sends.
-        let given_files = attachments::from_args(args)?;
-        if given_files.is_some() && !ATTACHING_TOOLS.contains(&name) {
+        // Reject attachments on tools that do not accept them BEFORE touching the filesystem.
+        if args.get("attachments").is_some_and(|v| !v.is_null()) && !ATTACHING_TOOLS.contains(&name)
+        {
             return Err(format!("{name} does not take attachments"));
         }
+        // Checked before anything connects, stages or sends.
+        let given_files = attachments::from_args(args)?;
         let files = given_files.as_deref().unwrap_or_default();
         match name {
             "list_signatures" => {
@@ -1431,6 +1433,19 @@ impl Server {
                     &acct_email,
                 )
                 .cloned();
+                // Snapshot attachments once so mid-campaign edits or deletions on the
+                // caller's paths cannot diverge across recipients.
+                let mut mass_files = if !files.is_empty() {
+                    let mut stored = StoredFiles::new(&new_agent_draft_id())?;
+                    stored.add_files(files)?;
+                    Some(stored)
+                } else {
+                    None
+                };
+                let mass_paths = mass_files
+                    .as_ref()
+                    .map(StoredFiles::paths)
+                    .unwrap_or_default();
                 let mut confirmed_sent = Vec::new();
                 let mut queued = Vec::new();
                 let mut unknown = Vec::new();
@@ -1443,7 +1458,7 @@ impl Server {
                     out.subject = merged_subj;
                     out.body = compose_body_to_plain(&merged_body, sig.as_ref());
                     out.html = compose_rich_to_html(&merged_body, &opts, sig.as_ref());
-                    out.attachments = attachments::paths(files);
+                    out.attachments = mass_paths.clone();
                     match mb.send_mail_outcome(out) {
                         Ok(SendDelivery::ConfirmedSent) => confirmed_sent.push(r.email.clone()),
                         Ok(SendDelivery::QueuedOutbox) => queued.push(r.email.clone()),
@@ -1454,6 +1469,11 @@ impl Server {
                         })),
                         Err(err) => failed.push(json!({ "email": r.email, "error": err })),
                     }
+                }
+                if (!queued.is_empty() || !unknown.is_empty() || !failed.is_empty())
+                    && let Some(stored) = mass_files.take()
+                {
+                    stored.keep();
                 }
                 let status = mass_send_status(
                     confirmed_sent.len(),
@@ -2062,11 +2082,29 @@ impl Server {
                         .ok_or("this account has no Drafts folder")?;
                     if given_files.is_none() {
                         // The old draft is deleted once this one is saved, so files the
-                        // caller said nothing about have to move across.
+                        // caller said nothing about have to move across — unless the old
+                        // draft was encrypted (never decrypt & re-upload in cleartext).
                         let old = mb.attachments(&drafts, draft_uid)?;
-                        if !old.is_empty() {
+                        let old_msg = mb.message(&drafts, draft_uid).ok();
+                        let old_check = Cache::open()
+                            .ok()
+                            .and_then(|c| c.load_sender_check(mb.id, &drafts.path, draft_uid));
+                        if old.iter().any(|a| a.from_encrypted)
+                            || old_msg
+                                .as_ref()
+                                .is_some_and(|m| is_encrypted_message(m, old_check.as_ref()))
+                        {
+                            return Err(
+                                "Cannot carry attachments from an encrypted draft into an unencrypted draft; pass attachments explicitly or [] to replace without copying."
+                                    .into(),
+                            );
+                        }
+                        let carry: Vec<Attachment> =
+                            old.into_iter().filter(|a| a.inline != Some(true)).collect();
+                        if !carry.is_empty() {
+                            attachments::check_combined_received(&[], &carry)?;
                             let mut stored = StoredFiles::new(&new_agent_draft_id())?;
-                            stored.add_received(&old)?;
+                            stored.add_received(&carry)?;
                             out.attachments = stored.paths();
                             attached = attachments::list_json(&stored.files);
                             kept = Some(stored);
@@ -2220,7 +2258,14 @@ impl Server {
                 if !reply && include_original {
                     // Asked even when the listing shows no attachment: that is only a guess.
                     let originals = mb.attachments(&folder, uid)?;
+                    if originals.iter().any(|a| a.from_encrypted) {
+                        return Err(
+                            "Cannot forward attachments of an encrypted message into an unencrypted message."
+                                .into(),
+                        );
+                    }
                     if !originals.is_empty() {
+                        attachments::check_combined_received(files, &originals)?;
                         let mut stored = StoredFiles::new(&new_agent_draft_id())?;
                         stored.add_received(&originals)?;
                         let all = [stored.files.as_slice(), files].concat();
@@ -2881,7 +2926,7 @@ mod tests {
                 assert!(error.contains("/nonexistent/report.pdf"), "{name}: {error}");
             } else {
                 let error = server
-                    .call(name, &json!({ "attachments": [] }))
+                    .call(name, &json!({ "attachments": ["/nonexistent/probe.pdf"] }))
                     .unwrap_err();
                 assert!(
                     error.contains("does not take attachments"),
@@ -2895,6 +2940,16 @@ mod tests {
             server
                 .call("download_attachments", &json!({ "uid": 1 }))
                 .is_err()
+        );
+        let ro_probe = server
+            .call(
+                "list_messages",
+                &json!({ "attachments": ["/nonexistent/probe.pdf"] }),
+            )
+            .unwrap_err();
+        assert!(
+            ro_probe.contains("does not take attachments"),
+            "read-only non-attaching tool probed filesystem: {ro_probe}"
         );
     }
 
