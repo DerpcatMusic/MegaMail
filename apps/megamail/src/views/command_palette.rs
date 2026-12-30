@@ -48,6 +48,7 @@ pub enum PaletteCommand {
     OpenFolder(FolderKind),
     OpenFiles,
     OpenSubscriptions,
+    OpenSupport,
     CycleLayout,
     CycleReaderMode,
     ToggleNav,
@@ -182,13 +183,20 @@ pub struct CommandPaletteView {
     selected_idx: usize,
     executed: bool,
     prefs: UserPrefs,
+    /// The Support command is listed only while its workspace exists.
+    support: bool,
     _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<PaletteEvent> for CommandPaletteView {}
 
 impl CommandPaletteView {
-    pub fn new(prefs: UserPrefs, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        prefs: UserPrefs,
+        support: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let query_input = cx
             .new(|cx| InputState::new(window, cx).placeholder("Type a command or search actions…"));
         let filtered: Vec<usize> = (0..STATIC_COMMANDS.len()).collect();
@@ -216,6 +224,7 @@ impl CommandPaletteView {
             selected_idx: 0,
             executed: false,
             prefs,
+            support,
             _subscriptions: vec![sub],
         }
     }
@@ -241,6 +250,14 @@ impl CommandPaletteView {
             } else {
                 self.dynamic_items.extend([snooze, remind]);
             }
+        }
+        if self.support && !needle.is_empty() && "open support cases".contains(&needle) {
+            self.dynamic_items.push((
+                "Open Support".into(),
+                "Navigate",
+                IconName::LifeBuoy,
+                PaletteCommand::OpenSupport,
+            ));
         }
         self.filtered = if needle.is_empty() {
             (0..STATIC_COMMANDS.len()).collect()

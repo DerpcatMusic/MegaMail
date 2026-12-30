@@ -20,7 +20,7 @@ use crate::store::{
 };
 use crate::ui::atoms::{
     DialogAlign, DialogBodyMode, DialogConfig, DialogHeight, ToastActionCallback,
-    delivery_notice_toast, dialog_shell, kbd_hint, kit_btn, surface, undo_toast,
+    delivery_notice_toast, dialog_shell, hairline_h, kbd_hint, kit_btn, surface, undo_toast,
 };
 
 use crate::ui::motion;
@@ -35,6 +35,7 @@ use crate::views::nav_rail::{NavEvent, NavRailView};
 use crate::views::settings_modal::{SettingsEvent, SettingsModal};
 use crate::views::setup_modal::{SetupEvent, SetupModal};
 use crate::views::subscriptions_view::{SubscriptionsEvent, SubscriptionsView};
+use crate::views::support::{SupportEvent, SupportState, SupportView};
 use crate::views::thread_list::{ThreadListEvent, ThreadListView};
 use crate::views::thread_reader::{ReaderEvent, ThreadReaderView};
 use crate::views::{
@@ -151,6 +152,10 @@ pub struct WorkspaceView {
     subscriptions_view: Option<Entity<SubscriptionsView>>,
     files_view: Option<Entity<FilesView>>,
     catch_up_view: Option<Entity<CatchUpView>>,
+    support: Entity<SupportState>,
+    support_view: Option<Entity<SupportView>>,
+    /// A linked email is open in place of the support cases.
+    support_reading: bool,
     active_composer: Option<Entity<ComposerView>>,
     composer_dock_mode: ComposerDockMode,
     popout: Option<AnyWindowHandle>,
@@ -171,7 +176,9 @@ impl WorkspaceView {
         let shortcuts_focus = cx.focus_handle();
         window.focus(&focus_handle, cx);
 
-        let nav_rail = cx.new(|cx| NavRailView::new(store.clone(), cx));
+        let demo = store.read(cx).is_demo();
+        let support = cx.new(|cx| SupportState::new(demo, cx));
+        let nav_rail = cx.new(|cx| NavRailView::new(store.clone(), support.clone(), cx));
         let thread_list = cx.new(|cx| ThreadListView::new(store.clone(), window, cx));
         let thread_reader =
             cx.new(|cx| ThreadReaderView::new(store.clone(), thread_list.clone(), cx));
@@ -179,6 +186,12 @@ impl WorkspaceView {
         let revision = |s: &MailStore| (s.prefs_version(), s.status_version(), s.campaign_version);
         let mut previous = revision(store.read(cx));
         let subs = vec![
+            cx.observe(&support, |this, support, cx| {
+                if this.support_view.is_some() && !support.read(cx).is_present() {
+                    this.clear_secondary_views(cx);
+                    cx.notify();
+                }
+            }),
             cx.observe_window_appearance(window, |_, window, cx| {
                 window.refresh();
                 cx.notify();
@@ -222,6 +235,7 @@ impl WorkspaceView {
                     }
                     NavEvent::OpenFiles => this.open_files(window, cx),
                     NavEvent::OpenSubscriptions => this.open_subscriptions(window, cx),
+                    NavEvent::OpenSupport => this.open_support(window, cx),
                     NavEvent::OpenSettings => this.open_settings(window, cx),
                     NavEvent::OpenAddAccount => this.open_setup(window, cx),
                 },
@@ -260,6 +274,10 @@ impl WorkspaceView {
                 window,
                 |this, _, ev: &ReaderEvent, window, cx| match ev {
                     ReaderEvent::ToggleFocus => this.toggle_focus(cx),
+                    ReaderEvent::BackToList if this.support_reading => {
+                        this.support_reading = false;
+                        cx.notify();
+                    }
                     ReaderEvent::BackToList => {
                         if this.thread_reader.read(cx).focused_layout {
                             this.toggle_focus(cx);
@@ -354,6 +372,9 @@ impl WorkspaceView {
             subscriptions_view: None,
             files_view: None,
             catch_up_view: None,
+            support,
+            support_view: None,
+            support_reading: false,
             active_composer: None,
             composer_dock_mode: initial_dock,
             popout: None,
@@ -490,7 +511,8 @@ impl WorkspaceView {
 
     fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let prefs = self.store.read(cx).prefs().clone();
-        let palette = cx.new(|cx| CommandPaletteView::new(prefs, window, cx));
+        let support = self.support.read(cx).is_present();
+        let palette = cx.new(|cx| CommandPaletteView::new(prefs, support, window, cx));
         cx.subscribe_in(
             &palette,
             window,
@@ -736,12 +758,15 @@ impl WorkspaceView {
     fn clear_secondary_views(&mut self, cx: &mut Context<Self>) -> bool {
         let had = self.subscriptions_view.take().is_some()
             | self.files_view.take().is_some()
-            | self.catch_up_view.take().is_some();
+            | self.catch_up_view.take().is_some()
+            | self.support_view.take().is_some();
+        self.support_reading = false;
         if had {
             self.nav_rail.update(cx, |rail, cx| {
                 rail.set_subscriptions_active(false, cx);
                 rail.set_files_active(false, cx);
                 rail.set_catch_up_active(false, cx);
+                rail.set_support_active(false, cx);
             });
         }
         had
@@ -757,6 +782,8 @@ impl WorkspaceView {
                 rail.set_files_active(false, cx);
             });
         }
+        // A docked reply sits beside the reader, so show the reader in Support too.
+        self.support_reading = self.support_view.is_some();
         if self.effective_layout(window, cx).layout == LayoutMode::Full {
             self.full_showing_reader = true;
         }
@@ -812,8 +839,7 @@ impl WorkspaceView {
 
     fn open_catch_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.float_active_composer_if_docked(cx);
-        self.subscriptions_view = None;
-        self.files_view = None;
+        self.clear_secondary_views(cx);
         let cu = cx.new(|cx| CatchUpView::new(self.store.clone(), cx));
         cx.subscribe_in(
             &cu,
@@ -857,10 +883,33 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    fn open_support(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.support.read(cx).is_present() {
+            return;
+        }
+        self.float_active_composer_if_docked(cx);
+        self.clear_secondary_views(cx);
+        let view = cx.new(|cx| SupportView::new(self.store.clone(), self.support.clone(), cx));
+        cx.subscribe_in(&view, window, |this, view, ev: &SupportEvent, _, cx| {
+            let SupportEvent::OpenMail { account_id, uid } = *ev;
+            let result = this.store.update(cx, |s, cx| {
+                cx.notify();
+                s.open_inbox_message(account_id, uid)
+            });
+            this.support_reading = result.is_ok();
+            view.update(cx, |v, cx| v.set_notice(result.err(), cx));
+            cx.notify();
+        })
+        .detach();
+        self.support_view = Some(view);
+        self.nav_rail
+            .update(cx, |rail, cx| rail.set_support_active(true, cx));
+        cx.notify();
+    }
+
     fn open_subscriptions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.float_active_composer_if_docked(cx);
-        self.files_view = None;
-        self.catch_up_view = None;
+        self.clear_secondary_views(cx);
         let subs_view = cx.new(|cx| SubscriptionsView::new(self.store.clone(), cx));
         cx.subscribe_in(
             &subs_view,
@@ -883,8 +932,7 @@ impl WorkspaceView {
 
     fn open_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.float_active_composer_if_docked(cx);
-        self.subscriptions_view = None;
-        self.catch_up_view = None;
+        self.clear_secondary_views(cx);
         let fv = cx.new(|cx| FilesView::new(self.store.clone(), window, cx));
         cx.subscribe_in(
             &fv,
@@ -1011,6 +1059,7 @@ impl WorkspaceView {
                 self.full_showing_reader = false;
                 self.update_store(cx, |s| s.select_folder(kind));
             }
+            PaletteCommand::OpenSupport => self.open_support(window, cx),
             PaletteCommand::OpenSubscriptions => self.open_subscriptions(window, cx),
             PaletteCommand::CycleLayout => self.update_store(cx, MailStore::cycle_layout),
             PaletteCommand::CycleReaderMode => self.update_store(cx, MailStore::cycle_reader_mode),
@@ -1092,6 +1141,14 @@ impl WorkspaceView {
             self.close_composer(window, cx);
         } else if self.store.read(cx).checked_count() > 0 {
             self.update_store(cx, MailStore::clear_checked);
+        } else if std::mem::take(&mut self.support_reading) {
+            cx.notify();
+        } else if self
+            .support_view
+            .clone()
+            .is_some_and(|v| v.update(cx, |v, cx| v.back_to_list(cx)))
+        {
+            // The narrow case page returned to its list.
         } else if self.clear_secondary_views(cx) {
             cx.notify();
         } else if self.thread_reader.read(cx).focused_layout {
@@ -1274,7 +1331,39 @@ impl Render for WorkspaceView {
             _ => self.thread_reader.clone().into_any_element(),
         };
 
-        let content_pane: AnyElement = if let Some(cu) = &self.catch_up_view {
+        let content_pane: AnyElement = if let Some(view) = &self.support_view {
+            if self.support_reading {
+                surface(&tokens, SurfaceLayer::Layer2)
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .px(px(tokens.pad_x()))
+                            .py(px(tokens.gap_bond()))
+                            .child(
+                                kit_btn(
+                                    "support-back",
+                                    ButtonTone::Quiet,
+                                    Some(IconName::ArrowLeft),
+                                    Some("Back to Support"),
+                                    Some("Back to Support (Esc)"),
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.support_reading = false;
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                    )
+                    .child(hairline_h(&tokens))
+                    .child(div().flex_1().min_h_0().child(reader_area))
+                    .into_any_element()
+            } else {
+                view.clone().into_any_element()
+            }
+        } else if let Some(cu) = &self.catch_up_view {
             match responsive.layout {
                 LayoutMode::Full => {
                     let active: AnyElement = if self.full_showing_reader {
@@ -1360,6 +1449,7 @@ impl Render for WorkspaceView {
         let main_shell: AnyElement = if self.thread_reader.read(cx).focused_layout
             && self.files_view.is_none()
             && self.catch_up_view.is_none()
+            && self.support_view.is_none()
             && self.subscriptions_view.is_none()
         {
             content_pane

@@ -13,6 +13,7 @@ pub mod reply;
 pub mod rules;
 pub mod search;
 pub mod signatures;
+pub mod support;
 pub mod triage;
 pub mod types;
 
