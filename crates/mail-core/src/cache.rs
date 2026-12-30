@@ -706,6 +706,11 @@ impl Cache {
             ("sender_checks", "pgp", "TEXT NOT NULL DEFAULT ''"),
             ("sender_checks", "unsubscribe", "TEXT NOT NULL DEFAULT ''"),
             ("sender_checks", "invite", "TEXT NOT NULL DEFAULT ''"),
+            // Additive without a version bump: an older build sharing this
+            // cache names its columns, and would refuse a newer version.
+            ("attachments", "mime", "TEXT NOT NULL DEFAULT ''"),
+            ("attachments", "content_id", "TEXT"),
+            ("attachments", "inline", "INTEGER"),
         ] {
             Self::ensure_column(&tx, table, column, definition)?;
         }
@@ -717,7 +722,7 @@ impl Cache {
             "SELECT account_id, path, name, kind, unread, ord FROM folders LIMIT 0",
             "SELECT account_id, folder_path, uid, body FROM bodies LIMIT 0",
             "SELECT account_id, folder_path, uid, trust, summary, findings, pgp, unsubscribe, invite FROM sender_checks LIMIT 0",
-            "SELECT account_id, folder_path, uid, idx, name, data FROM attachments LIMIT 0",
+            "SELECT account_id, folder_path, uid, idx, name, data, mime, content_id, inline FROM attachments LIMIT 0",
             "SELECT account_id, folder_path, uid FROM attachments_checked LIMIT 0",
             "SELECT account_id, folder_path, uid, idx, name, mime, size, section, ext, bucket, keywords FROM attachment_meta LIMIT 0",
             "SELECT account_id, folder_path, uid FROM attachment_scan LIMIT 0",
@@ -2369,13 +2374,17 @@ impl Cache {
     fn attachments_of(&self, account_id: u32, folder_path: &str, uid: u32) -> Vec<Attachment> {
         let run = || -> rusqlite::Result<Vec<Attachment>> {
             let mut stmt = self.conn.prepare(
-                "SELECT name, data FROM attachments
+                "SELECT name, data, mime, content_id, inline FROM attachments
                  WHERE account_id = ?1 AND folder_path = ?2 AND uid = ?3 ORDER BY idx",
             )?;
             let rows = stmt.query_map(params![account_id, folder_path, uid], |row| {
                 Ok(Attachment {
                     name: row.get(0)?,
                     data: row.get(1)?,
+                    mime: row.get(2)?,
+                    content_id: row.get(3)?,
+                    inline: row.get(4)?,
+                    from_encrypted: false,
                 })
             })?;
             rows.collect()
@@ -2401,9 +2410,9 @@ impl Cache {
             )?;
             for (i, a) in items.iter().enumerate() {
                 tx.execute(
-                    "INSERT INTO attachments (account_id, folder_path, uid, idx, name, data)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![account_id, folder_path, uid, i as i64, a.name, a.data],
+                    "INSERT INTO attachments (account_id, folder_path, uid, idx, name, data, mime, content_id, inline)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![account_id, folder_path, uid, i as i64, a.name, a.data, a.mime, a.content_id, a.inline],
                 )?;
             }
             tx.commit()
@@ -5376,12 +5385,41 @@ mod tests {
             &[Attachment {
                 name: "spec.pdf".into(),
                 data: vec![1, 2, 3],
+                ..Default::default()
             }],
         );
 
         let found = c.load_attachments(1, "INBOX", 42);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].name, "spec.pdf");
+    }
+
+    /// What a file is survives the cache, and a row an older build wrote says it
+    /// does not know rather than guessing.
+    #[test]
+    fn attachment_details_survive_the_cache() {
+        let c = Cache::in_memory().expect("in-memory cache");
+        let photo = Attachment {
+            name: "photo.jpg".into(),
+            data: vec![1, 2, 3],
+            mime: "image/jpeg".into(),
+            content_id: Some("p1@example.com".into()),
+            inline: Some(true),
+            from_encrypted: false,
+        };
+        c.save_attachments(1, "INBOX", 7, &[photo]);
+        c.conn
+            .execute(
+                "INSERT INTO attachments (account_id, folder_path, uid, idx, name, data)
+                 VALUES (1, 'INBOX', 7, 1, 'old.txt', x'00')",
+                [],
+            )
+            .unwrap();
+        let back = c.load_attachments(1, "INBOX", 7);
+        assert_eq!(back[0].mime, "image/jpeg");
+        assert_eq!(back[0].content_id.as_deref(), Some("p1@example.com"));
+        assert_eq!(back[0].inline, Some(true));
+        assert_eq!((back[1].mime.as_str(), back[1].inline), ("", None));
     }
 
     /// One message under two labels is one download, not two. `load_attachments`

@@ -847,8 +847,8 @@ pub(super) async fn run_graph(
                 }
                 match graph_fetch_raw(&account, &mut state, &path, uid, &emit).await {
                     Ok(raw) => {
-                        let items = extract_attachments(&raw);
-                        if let Some(c) = cache.as_ref() {
+                        let (items, cacheable) = attachments_of(&raw);
+                        if let Some(c) = cache.as_ref().filter(|_| cacheable) {
                             c.save_attachments(account_id, &path, uid, &items);
                         }
                         emit(WorkerEvent::Attachments {

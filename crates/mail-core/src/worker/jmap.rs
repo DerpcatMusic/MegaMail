@@ -2435,8 +2435,8 @@ pub(super) async fn run_jmap(
                 };
                 match jmap_fetch_raw(&s, &mut state, &path, uid).await {
                     Ok(raw) => {
-                        let items = extract_attachments(&raw);
-                        if let Some(c) = cache.as_ref() {
+                        let (items, cacheable) = attachments_of(&raw);
+                        if let Some(c) = cache.as_ref().filter(|_| cacheable) {
                             c.save_attachments(account_id, &path, uid, &items);
                         }
                         emit(WorkerEvent::Attachments {

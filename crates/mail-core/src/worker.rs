@@ -5656,16 +5656,21 @@ fn body_cacheable(check: &crate::models::SenderCheck) -> bool {
 /// The attachments of a raw message, through any OpenPGP wrapping, and
 /// whether they may be cached (never for OpenPGP mail, like its body).
 fn attachments_of(raw: &[u8]) -> (Vec<crate::models::Attachment>, bool) {
-    match crate::pgp::detect(raw) {
-        None => (extract_attachments(raw), true),
-        Some(_) => {
-            let items = crate::pgp::unwrap_message(raw, &crate::pgp::Gpg::system())
-                .and_then(|u| u.inner)
-                .map(|inner| extract_attachments(&inner))
-                .unwrap_or_default();
-            (items, false)
+    if crate::pgp::detect(raw).is_none() {
+        return (extract_attachments(raw), true);
+    }
+    let mut items = Vec::new();
+    if let Some(u) = crate::pgp::unwrap_message(raw, &crate::pgp::Gpg::system()) {
+        items = u
+            .inner
+            .as_deref()
+            .map(extract_attachments)
+            .unwrap_or_default();
+        for item in &mut items {
+            item.from_encrypted = u.status.encrypted;
         }
     }
+    (items, false)
 }
 
 /// Parse attachment parts (name, mime, decoded bytes) out of a raw message.
@@ -5724,11 +5729,24 @@ fn attachment_parts(
                 .unwrap_or_default();
             format!("attachment-{}{ext}", i + 1)
         });
+        let content_id = part.content_id().map(str::to_string);
+        let inline = !declared_attachment
+            && (content_id.is_some() || part.content_disposition().is_some_and(|d| d.is_inline()));
         out.push((
             id,
             crate::models::Attachment {
                 name,
                 data: part.contents().to_vec(),
+                mime: part
+                    .content_type()
+                    .map(|c| match c.subtype() {
+                        Some(sub) => format!("{}/{sub}", c.ctype()).to_ascii_lowercase(),
+                        None => c.ctype().to_ascii_lowercase(),
+                    })
+                    .unwrap_or_default(),
+                content_id,
+                inline: Some(inline),
+                from_encrypted: false,
             },
         ));
     }
@@ -6707,6 +6725,7 @@ pub fn editable_from_raw(raw: &[u8], envelope_rcpts: &[String]) -> EditableMessa
                     Some(crate::models::Attachment {
                         name,
                         data: part.contents().to_vec(),
+                        ..Default::default()
                     })
                 })
                 .collect()
@@ -7166,6 +7185,69 @@ fn build_message(
     Ok(email)
 }
 
+/// A file to attach, opened and checked but not yet read in full.
+///
+/// Both the MIME builder and callers that validate before sending go through
+/// [`OutgoingFile::open`], so what passes the check is what can be attached.
+#[derive(Debug)]
+pub struct OutgoingFile {
+    /// The filename the recipient sees.
+    pub name: String,
+    pub mime: String,
+    pub size: u64,
+    /// Bytes already consumed from `reader` to sniff the type.
+    head: Vec<u8>,
+    reader: std::fs::File,
+}
+
+impl OutgoingFile {
+    /// Open `path` for attaching.
+    ///
+    /// # Errors
+    /// When the file is missing, unreadable, or not a regular file. The error
+    /// names the path: "No such file or directory" on its own gives no clue
+    /// which attachment went missing, and under Flatpak the portal's
+    /// /run/user/.../doc/ paths do expire.
+    pub fn open(path: &str) -> Result<Self, String> {
+        let fail = |e: std::io::Error| format!("could not read the attachment {path}: {e}");
+        // Before opening: opening a FIFO blocks until somebody writes to it.
+        if !std::fs::metadata(path).map_err(fail)?.is_file() {
+            return Err(format!(
+                "could not read the attachment {path}: not a regular file"
+            ));
+        }
+        let mut reader = std::fs::File::open(path).map_err(fail)?;
+        let size = reader.metadata().map_err(fail)?.len();
+        let mut head = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::Read::take(&mut reader, 4096), &mut head)
+            .map_err(fail)?;
+        let name = std::path::Path::new(path)
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "attachment".to_string());
+        Ok(Self {
+            mime: attachment_mime(&name, &head),
+            name,
+            size,
+            head,
+            reader,
+        })
+    }
+}
+
+/// The MIME type of a file, by its name and, when the name says nothing, by
+/// its first bytes.
+pub fn attachment_mime(name: &str, head: &[u8]) -> String {
+    let by_name = guess_mime(name);
+    if by_name != "application/octet-stream" || head.is_empty() {
+        return by_name;
+    }
+    let (content_type, _uncertain) = gio::content_type_guess(None::<&str>, head);
+    gio::content_type_get_mime_type(&content_type)
+        .map(|m| m.to_string())
+        .unwrap_or(by_name)
+}
+
 /// The text part (plain, or alternative plain+html) followed by the
 /// attachments, as one mixed multipart.
 fn attachments_multipart(
@@ -7178,17 +7260,26 @@ fn attachments_multipart(
         None => MultiPart::mixed().singlepart(SinglePart::plain(msg.body.clone())),
     };
     for path in &msg.attachments {
-        // Name the file in the error: "No such file or directory" on its own
-        // gives no clue which attachment went missing, and under Flatpak the
-        // portal's /run/user/.../doc/ paths do expire.
-        let bytes = std::fs::read(path)
+        let mut file = OutgoingFile::open(path)?;
+        let mut bytes = std::mem::take(&mut file.head);
+        std::io::Read::read_to_end(&mut file.reader, &mut bytes)
             .map_err(|e| format!("could not read the attachment {path}: {e}"))?;
-        let name = std::path::Path::new(path)
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| "attachment".to_string());
-        let ct = ContentType::parse(&guess_mime(&name)).unwrap_or(ContentType::TEXT_PLAIN);
-        multipart = multipart.singlepart(Attachment::new(name).body(bytes, ct));
+        // Only 7bit/8bit/binary may carry message/* and multipart/* (RFC 2045
+        // §6.4); base64 would leave an attached .eml unreadable to some clients.
+        let ct = if file.mime.starts_with("message/") || file.mime.starts_with("multipart/") {
+            None
+        } else {
+            ContentType::parse(&file.mime).ok()
+        }
+        .unwrap_or_else(|| ContentType::parse("application/octet-stream").unwrap());
+        // Encoded explicitly: left to choose, lettre may send text as it
+        // stands, and a server is free to rewrite its line endings.
+        let body = lettre::message::Body::new_with_encoding(
+            bytes,
+            lettre::message::header::ContentTransferEncoding::Base64,
+        )
+        .map_err(|_| format!("could not encode the attachment {path}"))?;
+        multipart = multipart.singlepart(Attachment::new(file.name).body(body, ct));
     }
     Ok(multipart)
 }
@@ -12518,8 +12609,8 @@ async fn run_pop3(
                 }
                 match pop3_fetch_raw(&account, uid).await {
                     Ok(raw) => {
-                        let items = extract_attachments(&raw);
-                        if let Some(c) = cache.as_ref() {
+                        let (items, cacheable) = attachments_of(&raw);
+                        if let Some(c) = cache.as_ref().filter(|_| cacheable) {
                             c.save_attachments(account_id, INBOX, uid, &items);
                         }
                         emit(WorkerEvent::Attachments {
@@ -12851,14 +12942,17 @@ fn demo_attachment_files(message_id: u32) -> Vec<crate::models::Attachment> {
         23 => crate::models::Attachment {
             name: "Q3-roadmap-draft.pdf".into(),
             data: include_bytes!("../../../data/demo/q3-roadmap-draft.pdf").to_vec(),
+            ..Default::default()
         },
         21 => crate::models::Attachment {
             name: "migration-timeline.pdf".into(),
             data: include_bytes!("../../../data/demo/migration-timeline.pdf").to_vec(),
+            ..Default::default()
         },
         _ => crate::models::Attachment {
             name: "palette-hover.png".into(),
             data: PNG_1X1.to_vec(),
+            ..Default::default()
         },
     };
     vec![
@@ -12866,6 +12960,7 @@ fn demo_attachment_files(message_id: u32) -> Vec<crate::models::Attachment> {
         crate::models::Attachment {
             name: "notes.txt".into(),
             data: b"Hover palette: reserved-space fade vs. layout shift.\n".to_vec(),
+            ..Default::default()
         },
     ]
 }
@@ -13075,6 +13170,7 @@ async fn run_mock(
                     vec![crate::models::Attachment {
                         name: "invite.ics".to_string(),
                         data: inv.ics.into_bytes(),
+                        ..Default::default()
                     }]
                 } else if backend
                     .message(message_id)
@@ -17679,6 +17775,97 @@ NIL NIL NIL NIL NIL NIL NIL))\r\n";
         assert_eq!(imgs.len(), 1);
         assert_eq!(imgs[0].mime, "image/jpeg");
         assert_eq!(imgs[0].data, vec![0, 0, 0]);
+    }
+
+    /// A threaded HTML reply with files: `mixed(alternative(plain, html), files…)`,
+    /// for sending and for the Drafts folder alike, and every byte, name and type
+    /// comes back out of it.
+    #[test]
+    fn a_reply_with_files_survives_sending_and_draft_saving() {
+        use mail_parser::{MimeHeaders, PartType};
+        let dir = std::env::temp_dir().join(format!("megamail-files-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let files: [(&str, &[u8], &str); 5] = [
+            // Mixed line endings and no final newline: all must be left alone.
+            ("données été.csv", b"a,b\n1,2\r\n3,4", "text/csv"),
+            ("scan", b"%PDF-1.4\n\x00\x80\xff", "application/pdf"),
+            (
+                "a \"quoted\"; name.png",
+                b"\x89PNG\r\n\x1a\n\x00",
+                "image/png",
+            ),
+            (
+                "fwd.eml",
+                b"Subject: x\r\n\r\nhi\r\n",
+                "application/octet-stream",
+            ),
+            ("empty.txt", b"", "text/plain"),
+        ];
+        let msg = OutgoingMessage {
+            to: "ada@example.com".into(),
+            subject: "Re: Numbers".into(),
+            body: "see files".into(),
+            html: "<p>see <b>files</b></p>".into(),
+            in_reply_to: "orig@example.com".into(),
+            references: "root@example.com orig@example.com".into(),
+            attachments: files
+                .iter()
+                .map(|(name, data, _)| {
+                    let path = dir.join(name);
+                    std::fs::write(&path, data).expect("write");
+                    path.to_string_lossy().into_owned()
+                })
+                .collect(),
+            ..sample_outgoing()
+        };
+        for email in [
+            build_email(&sample_account(), &msg).expect("email"),
+            build_draft(&sample_account(), &msg).expect("draft"),
+        ] {
+            let raw = email.formatted();
+            let parsed = mail_parser::MessageParser::default()
+                .parse(&raw)
+                .expect("parses");
+            let children = |id: usize, subtype: &str| {
+                let part = &parsed.parts[id];
+                assert_eq!(part.content_type().unwrap().subtype(), Some(subtype));
+                let PartType::Multipart(ids) = &part.body else {
+                    panic!("part {id} is not multipart");
+                };
+                ids.clone()
+            };
+            let mixed = children(0, "mixed");
+            assert_eq!(mixed.len(), 1 + files.len());
+            assert_eq!(children(mixed[0], "alternative").len(), 2);
+            for &id in &mixed[1..] {
+                let part = &parsed.parts[id];
+                assert!(part.content_disposition().unwrap().is_attachment());
+                assert_eq!(part.content_transfer_encoding(), Some("base64"));
+            }
+            let back = editable_from_raw(&raw, &[]);
+            assert_eq!(back.in_reply_to, "orig@example.com");
+            assert_eq!(back.references, "root@example.com orig@example.com");
+            assert!(
+                back.body_html.contains("<b>files</b>"),
+                "{}",
+                back.body_html
+            );
+            assert_eq!(back.attachments.len(), files.len());
+            for (got, (name, data, mime)) in back.attachments.iter().zip(&files) {
+                assert_eq!(got.name, *name);
+                assert_eq!(got.data, *data, "{name}");
+                assert_eq!(got.mime, *mime, "{name}");
+                assert_eq!(got.inline, Some(false), "{name}");
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn only_regular_files_can_be_attached() {
+        let folder = std::env::temp_dir().to_string_lossy().into_owned();
+        let err = OutgoingFile::open(&folder).expect_err("a folder is no attachment");
+        assert!(err.contains("not a regular file"), "{err}");
     }
 
     #[test]

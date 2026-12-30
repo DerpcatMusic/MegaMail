@@ -7,7 +7,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0--or--later-22c55e?style=for-the-badge" alt="License: AGPL-3.0-or-later" /></a>
   <img src="https://img.shields.io/badge/Rust-Edition%202024-f97316?style=for-the-badge&logo=rust&logoColor=white" alt="Rust Edition 2024" />
   <img src="https://img.shields.io/badge/UI-GPUI%20Kit%20%2B%20Blitz-06b6d4?style=for-the-badge" alt="GPUI Kit + Blitz" />
-  <img src="https://img.shields.io/badge/AI-22%20MCP%20Tools-a855f7?style=for-the-badge" alt="22 MCP Tools" />
+  <img src="https://img.shields.io/badge/AI-23%20MCP%20Tools-a855f7?style=for-the-badge" alt="23 MCP Tools" />
 </p>
 
 <p align="center">
@@ -68,7 +68,7 @@ Write in a docked drawer or pop out into a true resizable native OS window with 
 
 ## Built-in AI Server (MCP)
 
-`megamail mcp` exposes **22 Model Context Protocol tools** (or **11 read-only tools** with `--read-only`) over stdio using your local accounts and SQLite cache:
+`megamail mcp` exposes **23 Model Context Protocol tools** (or **11 read-only tools** with `--read-only`) over stdio using your local accounts and SQLite cache:
 
 ```sh
 # Claude Code
@@ -93,6 +93,7 @@ For Claude Desktop (`claude_desktop_config.json`):
 
 - **Read without mutating:** `peek_message` inspects mail without marking it read; `search_messages` searches `folder`, `all_folders`, or `local_cache` with typo tolerance (`allow_typos`) while keeping addresses, IDs, and quoted phrases exact.
 - **Safe-by-default replies:** `prepare_reply` stages a quoted reply in the desktop review queue; `reply` saves to Drafts by default (`draft=false` required for explicit send, plus `confirm_to` / `confirm_cc` guards for redirected or copied recipients).
+- **Attachments:** every tool that sends, drafts or stages mail takes `attachments` (absolute paths, 25 MB total). Staged files are copied, so a review draft keeps them after the original is deleted. `forward` carries the original's files, `read_message` / `peek_message` list a message's files, and `download_attachments` saves them (never overwriting, never for encrypted mail).
 - **Templates & automation:** `save_template`, `render_template`, `stage_template_draft`, and `replay_draft_automation` (previews matches by default; `apply=true` stages drafts for human review and never auto-sends).
 
 ---
@@ -133,7 +134,7 @@ install -Dm755 target/release/megamail ~/.local/bin/megamail
 megamail                  Launch MegaMail desktop UI
 megamail --demo           Launch with built-in offline demo mailbox
 megamail organize         Preview server-side Auto-Rules (add --apply to execute)
-megamail mcp              Run MCP stdio server (22 tools)
+megamail mcp              Run MCP stdio server (23 tools)
 megamail mcp --read-only  Run MCP stdio server in read-only mode (11 tools)
 megamail --help           Show usage help
 ```
