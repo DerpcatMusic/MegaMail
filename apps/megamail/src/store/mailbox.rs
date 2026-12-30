@@ -35,6 +35,7 @@ use crate::store::signatures::{
     ComposeFont, EmailSignature, QuickSnippet, RichComposeOptions, SignatureStore, SnippetStore,
     TextAlign, compose_body_to_plain, compose_rich_to_html,
 };
+use crate::store::support;
 use crate::store::triage::{
     DateGroupCutoffs, MAX_WEB_OPEN_BATCH, SelectedUnsubscribeRoute, TriageState,
     app_password_guide, classify_email_type, clean_app_password, clean_markdown_from_html,
@@ -390,6 +391,9 @@ struct WorkerHandle {
     bodies: HashMap<(String, u32), Arc<LoadedBody>>, // (folder_path, uid)
     checks: HashMap<(String, u32), SenderCheck>,
     attachments: HashMap<(String, u32), Vec<AttachmentMeta>>,
+    /// Newest `(UID, timestamp)` listed in the Inbox, once a first listing has arrived.
+    /// Kept apart from `messages` so an empty or emptied Inbox still has a baseline.
+    inbox_mark: Option<(u32, i64)>,
     syncing: bool,
     connected: bool,
 }
@@ -424,6 +428,26 @@ impl WorkerHandle {
                 .iter()
                 .find(|f| f.path == *name || f.name.eq_ignore_ascii_case(name)),
         }
+    }
+
+    /// Record a live listing. True when it holds Inbox mail newer than everything listed
+    /// before. The first listing is only a baseline, and older pages never count.
+    fn note_inbox_listing(&mut self, folder_id: u32, incoming: &[CoreMessage]) -> bool {
+        if self
+            .folder_by_core_kind(CoreFolderKind::Inbox)
+            .is_none_or(|f| f.id != folder_id)
+        {
+            return false;
+        }
+        let previous = self.inbox_mark;
+        self.inbox_mark = Some(
+            incoming
+                .iter()
+                .fold(previous.unwrap_or((0, i64::MIN)), |(uid, ts), m| {
+                    (uid.max(m.uid), ts.max(m.timestamp))
+                }),
+        );
+        previous.is_some_and(|(uid, ts)| incoming.iter().any(|m| m.uid > uid || m.timestamp > ts))
     }
 
     fn uid_for_message(&self, path: &str, message_id: u32) -> Option<u32> {
@@ -536,6 +560,8 @@ pub struct MailStore {
     rules: RuleStore,
     /// `(account_id, folder_id, uid)` already processed by live auto-rules (prevents re-firing).
     auto_ruled_uids: HashSet<(u32, u32, u32)>,
+    /// Tells the optional support collector about new Inbox mail (`None` in demo mode).
+    support_signal: Option<Sender<()>>,
     organize_rx: Option<Receiver<String>>,
     organizing: bool,
     undo_banner: Option<UndoBanner>,
@@ -637,6 +663,7 @@ impl MailStore {
             },
             auto_ruled_uids: HashSet::new(),
             organize_rx: None,
+            support_signal: None,
             organizing: false,
             undo_banner: None,
             undo_deadline: None,
@@ -667,7 +694,7 @@ impl MailStore {
         if demo {
             store.load_demo();
         } else if !cfg!(test) {
-            store.load_live();
+            store.load_live(config::load_profiles_existing(), support::default_dir());
         }
 
         let (sig_name, sig_domain) = store
@@ -729,8 +756,14 @@ impl MailStore {
         self.reclassify_all_threads();
     }
 
-    fn load_live(&mut self) {
-        let profiles = match config::load_profiles_existing() {
+    fn load_live(
+        &mut self,
+        profiles: std::io::Result<Vec<(u32, AccountConfig)>>,
+        support_dir: Option<PathBuf>,
+    ) {
+        // Before the no-account return: an account can be added later in this session.
+        self.support_signal = support_dir.map(spawn_support_signal);
+        let profiles = match profiles {
             Ok(list) => list,
             Err(err) => {
                 self.status_line = format!("Could not load accounts: {err}");
@@ -873,6 +906,7 @@ impl MailStore {
                 bodies: HashMap::new(),
                 checks: HashMap::new(),
                 attachments: HashMap::new(),
+                inbox_mark: None,
                 syncing: true,
                 connected: false,
             },
@@ -1030,6 +1064,7 @@ impl MailStore {
         let mut view_dirty = false;
         let mut detail_dirty = false;
         let mut triage_dirty = false;
+        let mut new_inbox_mail = false;
         let mut dirty_body_keys: Vec<(u32, String, u32)> = Vec::new();
         let mut dirty_checks: Vec<(u32, String, u32, DmarcStatus)> = Vec::new();
 
@@ -1050,6 +1085,11 @@ impl MailStore {
                             w.folders = folders;
                         }
                         if let Some(fid) = inbox_folder_id {
+                            // Cached mail is a baseline. An empty cache may just mean "never
+                            // listed", so it is not.
+                            if w.inbox_mark.is_none() && !messages.is_empty() {
+                                w.note_inbox_listing(fid, &messages);
+                            }
                             let has_live = w.messages.keys().any(|(f, _)| *f == fid);
                             if !has_live {
                                 for m in messages {
@@ -1231,6 +1271,7 @@ impl MailStore {
                                 .is_none_or(|f| {
                                     !matches!(f.kind, CoreFolderKind::Sent | CoreFolderKind::Drafts)
                                 });
+                            new_inbox_mail |= w.note_inbox_listing(folder_id, &messages);
                             w.messages.retain(|(fid, _), _| *fid != folder_id);
                             for m in messages {
                                 if is_inbound_folder && m.timestamp > prev_max_ts {
@@ -1273,6 +1314,7 @@ impl MailStore {
                                 .is_none_or(|f| {
                                     !matches!(f.kind, CoreFolderKind::Sent | CoreFolderKind::Drafts)
                                 });
+                            new_inbox_mail |= w.note_inbox_listing(folder_id, &messages);
                             for m in messages {
                                 if is_inbound_folder {
                                     let tid = thread_key_for_message(id, &m);
@@ -1411,6 +1453,12 @@ impl MailStore {
                                 w.folders.iter().find(|f| f.path == path).map(|f| f.id)
                             {
                                 w.messages.retain(|(f, _), _| *f != fid);
+                                // The server renumbered this folder, so old UIDs mean nothing.
+                                if w.folder_by_core_kind(CoreFolderKind::Inbox)
+                                    .is_some_and(|f| f.id == fid)
+                                {
+                                    w.inbox_mark = None;
+                                }
                                 to_load_messages.push((id, fid, path.clone()));
                             }
                             self.pending_body_requests
@@ -1698,6 +1746,10 @@ impl MailStore {
                     }
                 }
             }
+        }
+
+        if new_inbox_mail && let Some(tx) = &self.support_signal {
+            let _ = tx.send(());
         }
 
         // Apply in-place DMARC updates without triggering full mailbox rebuilds.
@@ -4652,6 +4704,10 @@ impl MailStore {
     }
 
     pub fn select_thread(&mut self, id: Option<String>) {
+        self.select_thread_with(id, true);
+    }
+
+    fn select_thread_with(&mut self, id: Option<String>, mark_read: bool) {
         if self.selected_thread_id != id {
             self.bump_selection_version();
         }
@@ -4701,7 +4757,8 @@ impl MailStore {
 
         // Mark unread thread as read on open (O(1) folder unread decrement instead of
         // full mailbox reclassification so opening/switching folders stays instant).
-        if let Some(&idx) = self.thread_index.get(&tid)
+        if mark_read
+            && let Some(&idx) = self.thread_index.get(&tid)
             && self.all_threads[idx].row.unread
         {
             let (acc_num, path, uid) = {
@@ -5653,6 +5710,25 @@ impl MailStore {
             self.recompute_views();
             self.select_thread(Some(thread_id.to_owned()));
         }
+    }
+
+    /// Show the thread holding one Inbox message, without marking it read.
+    pub fn open_inbox_message(&mut self, account_id: u32, uid: u32) -> Result<(), &'static str> {
+        const NOT_LOADED: &str = "This email is not in the loaded Inbox. It may have been moved.";
+        let worker = self
+            .workers
+            .get(&account_id)
+            .ok_or("The account for this email is not set up in MegaMail.")?;
+        let inbox = worker
+            .folder_by_core_kind(CoreFolderKind::Inbox)
+            .ok_or(NOT_LOADED)?;
+        let message = worker.messages.get(&(inbox.id, uid)).ok_or(NOT_LOADED)?;
+        let thread_id = thread_key_for_message(account_id, message);
+        if !self.thread_index.contains_key(&thread_id) {
+            return Err(NOT_LOADED);
+        }
+        self.select_thread_with(Some(thread_id), false);
+        Ok(())
     }
 
     fn self_emails_list(&self) -> Vec<String> {
@@ -7818,6 +7894,22 @@ fn folder_copy_priority(kind: &FolderKind) -> u8 {
     }
 }
 
+/// File I/O stays off the UI thread; a burst of new mail becomes one touch.
+fn spawn_support_signal(dir: PathBuf) -> Sender<()> {
+    let (tx, rx) = channel();
+    let _ = std::thread::Builder::new()
+        .name("megamail-support".into())
+        .spawn(move || {
+            while rx.recv().is_ok() {
+                while rx.try_recv().is_ok() {}
+                if let Err(e) = support::signal_inbox_changed(&dir) {
+                    tracing::warn!("could not signal new support mail: {e}");
+                }
+            }
+        });
+    tx
+}
+
 fn message_dedup_key(message_id: &str, from_addr: &str, subject: &str, timestamp: i64) -> String {
     let mid = message_id.trim();
     if !mid.is_empty() {
@@ -8070,6 +8162,7 @@ mod tests {
                 bodies: HashMap::new(),
                 checks: HashMap::new(),
                 attachments: HashMap::new(),
+                inbox_mark: None,
                 syncing: false,
                 connected: true,
             },
@@ -8084,6 +8177,184 @@ mod tests {
             syncing: false,
         });
         (s, requests, events)
+    }
+
+    fn inbox_message(folder_id: u32, uid: u32) -> CoreMessage {
+        CoreMessage {
+            id: uid,
+            account_id: 1,
+            folder_id,
+            uid,
+            from_name: "Ada".into(),
+            from_addr: "ada@example.org".into(),
+            reply_to: String::new(),
+            to: "studio@example.org".into(),
+            cc: String::new(),
+            subject: format!("Message {uid}"),
+            preview: String::new(),
+            body: String::new(),
+            date: String::new(),
+            timestamp: i64::from(uid),
+            unread: true,
+            starred: false,
+            keywords: Vec::new(),
+            has_attachment: false,
+            message_id: format!("m{uid}@example.org"),
+            references: String::new(),
+            importance: megamail_core::models::Importance::Normal,
+            due: 0,
+        }
+    }
+
+    fn inbox_and_sent() -> Vec<CoreFolder> {
+        [
+            (1, "INBOX", CoreFolderKind::Inbox),
+            (2, "Sent", CoreFolderKind::Sent),
+        ]
+        .map(|(id, path, kind)| CoreFolder {
+            id,
+            account_id: 1,
+            name: path.into(),
+            path: path.into(),
+            kind,
+            unread: 0,
+        })
+        .into()
+    }
+
+    fn inbox_listing(uids: &[u32]) -> WorkerEvent {
+        WorkerEvent::Messages {
+            folder_id: 1,
+            messages: uids.iter().map(|u| inbox_message(1, *u)).collect(),
+        }
+    }
+
+    #[test]
+    fn support_signals_first_mail_after_an_empty_or_emptied_inbox() {
+        let (mut s, _requests, events) = campaign_fixture();
+        let (signal, signals) = channel();
+        s.support_signal = Some(signal);
+        s.workers.get_mut(&1).unwrap().folders = inbox_and_sent();
+        let mut listed = |event| {
+            events.send(event).unwrap();
+            s.poll_events();
+            signals.try_iter().count() > 0
+        };
+        assert!(!listed(inbox_listing(&[]))); // an empty first listing is the baseline
+        assert!(listed(inbox_listing(&[5])));
+        assert!(!listed(inbox_listing(&[]))); // the user empties the Inbox
+        assert!(!listed(inbox_listing(&[5]))); // a late copy of the old listing is not new
+        assert!(!listed(inbox_listing(&[])));
+        assert!(listed(inbox_listing(&[6])));
+        // Renumbered mailbox: the same mail returns under other UIDs and is a new baseline.
+        assert!(!listed(WorkerEvent::MailboxEpochChanged {
+            path: "INBOX".into(),
+            uid_validity: 2,
+            generation: 2,
+        }));
+        assert!(!listed(inbox_listing(&[60])));
+        assert!(listed(inbox_listing(&[60, 61])));
+    }
+
+    #[test]
+    fn support_baseline_uses_cached_mail_but_not_an_empty_cache() {
+        for (cached, live, expected) in [
+            (vec![5], vec![5, 6], true), // arrived while MegaMail was closed
+            (vec![5], vec![5], false),
+            (vec![], vec![5, 6], false), // never listed before
+        ] {
+            let (mut s, _requests, events) = campaign_fixture();
+            let (signal, signals) = channel();
+            s.support_signal = Some(signal);
+            let (cache, cache_rx) = channel();
+            s.cache_rx = Some(cache_rx);
+            cache
+                .send(CacheEvent::AccountInbox {
+                    account_id: 1,
+                    folders: inbox_and_sent(),
+                    inbox_folder_id: Some(1),
+                    messages: cached.iter().map(|u| inbox_message(1, *u)).collect(),
+                    checks: HashMap::new(),
+                })
+                .unwrap();
+            s.poll_events();
+            assert_eq!(signals.try_iter().count(), 0);
+            events.send(inbox_listing(&live)).unwrap();
+            s.poll_events();
+            assert_eq!(signals.try_iter().count() > 0, expected, "{cached:?}");
+        }
+    }
+
+    #[test]
+    fn support_marker_works_for_the_first_account_added_without_a_restart() {
+        use crate::store::support::tests::{temp_dir, write};
+        let dir = temp_dir();
+        write(&dir, &[]);
+        // Start as the app does with no accounts, then connect one in the same session.
+        let mut s = MailStore::new(false);
+        s.load_live(Ok(Vec::new()), Some(dir.clone()));
+        assert!(s.workers.is_empty());
+        let (mut added, _requests, events) = campaign_fixture();
+        s.workers = std::mem::take(&mut added.workers);
+        s.workers.get_mut(&1).unwrap().folders = inbox_and_sent();
+        for uids in [&[][..], &[5]] {
+            events.send(inbox_listing(uids)).unwrap();
+            s.poll_events();
+        }
+        let marker = dir.join("inbox.changed");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !marker.exists() && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(std::fs::metadata(&marker).unwrap().len(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn support_signals_only_new_inbox_mail_and_opens_links_without_marking_read() {
+        let (mut s, mut requests, events) = campaign_fixture();
+        let (signal, signals) = channel();
+        s.support_signal = Some(signal);
+        s.workers.get_mut(&1).unwrap().folders = inbox_and_sent();
+        // (folder, UIDs, is a later page, expect a signal)
+        for (folder_id, uids, append, expected) in [
+            (1, vec![20, 21], false, false), // first listing is the baseline
+            (1, vec![20, 21], false, false), // refresh with nothing new
+            (1, vec![10, 11], true, false),  // older page
+            (2, vec![90], false, false),     // another folder
+            (1, vec![20, 21, 22], false, true),
+            (1, vec![20, 21, 22], false, false),
+            (1, vec![23], true, true),
+        ] {
+            let messages = uids.iter().map(|u| inbox_message(folder_id, *u)).collect();
+            events
+                .send(if append {
+                    WorkerEvent::MessagesAppend {
+                        folder_id,
+                        messages,
+                    }
+                } else {
+                    WorkerEvent::Messages {
+                        folder_id,
+                        messages,
+                    }
+                })
+                .unwrap();
+            s.poll_events();
+            assert_eq!(signals.try_iter().count() > 0, expected, "{uids:?}");
+        }
+
+        // The app opens the first thread by itself; look only at requests after that.
+        while requests.try_recv().is_ok() {}
+        assert_eq!(s.open_inbox_message(1, 22), Ok(()));
+        assert_eq!(s.selected_thread_id(), Some("1:m22@example.org"));
+        let opened = &s.all_threads[s.thread_index["1:m22@example.org"]];
+        assert!(opened.row.unread);
+        while let Ok(request) = requests.try_recv() {
+            assert!(!matches!(request, MailRequest::SetSeen { .. }));
+        }
+        assert!(s.open_inbox_message(1, 90).is_err());
+        assert!(s.open_inbox_message(7, 22).is_err());
     }
 
     #[test]
@@ -8867,6 +9138,7 @@ mod tests {
                         size_bytes: 12,
                     }],
                 )]),
+                inbox_mark: None,
             },
         );
         store.rebuild_live_threads();
@@ -9322,6 +9594,7 @@ mod tests {
                 bodies,
                 checks: HashMap::new(),
                 attachments: HashMap::new(),
+                inbox_mark: None,
                 syncing: false,
                 connected: true,
             },
@@ -9589,6 +9862,7 @@ mod tests {
                 bodies: HashMap::new(),
                 checks: HashMap::new(),
                 attachments: HashMap::new(),
+                inbox_mark: None,
                 syncing: false,
                 connected: true,
             }
@@ -9726,6 +10000,7 @@ mod tests {
                 bodies: HashMap::new(),
                 checks: HashMap::new(),
                 attachments: HashMap::new(),
+                inbox_mark: None,
                 syncing: false,
                 connected: true,
             },
@@ -9840,6 +10115,7 @@ mod tests {
                     bodies: HashMap::new(),
                     checks: HashMap::new(),
                     attachments: HashMap::new(),
+                    inbox_mark: None,
                     syncing: false,
                     connected,
                 },

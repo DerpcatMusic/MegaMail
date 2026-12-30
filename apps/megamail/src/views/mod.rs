@@ -11,6 +11,7 @@ pub mod settings_modal;
 pub mod setup_modal;
 pub mod signature_editor;
 pub mod subscriptions_view;
+pub mod support;
 pub mod thread_list;
 pub mod thread_reader;
 pub mod workspace;

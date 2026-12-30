@@ -16,6 +16,7 @@ use crate::ui::atoms::{
 };
 use crate::ui::icons;
 use crate::ui::tokens::{ButtonTone, S2Tokens, SurfaceLayer, TYPE_DETAIL, TYPE_TITLE_M};
+use crate::views::support::SupportState;
 
 /// Events emitted from the navigation rail to [`WorkspaceView`].
 #[derive(Clone, Debug)]
@@ -29,6 +30,7 @@ pub enum NavEvent {
     FolderSelected,
     OpenFiles,
     OpenSubscriptions,
+    OpenSupport,
     OpenSettings,
     OpenAddAccount,
 }
@@ -39,19 +41,25 @@ enum ActiveTool {
     CatchUp,
     Files,
     Subscriptions,
+    Support,
 }
 
 pub struct NavRailView {
     store: Entity<MailStore>,
+    support: Entity<SupportState>,
     active_tool: ActiveTool,
     labels_expanded: bool,
-    _obs: Subscription,
+    _obs: [Subscription; 2],
 }
 
 impl EventEmitter<NavEvent> for NavRailView {}
 
 impl NavRailView {
-    pub fn new(store: Entity<MailStore>, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        store: Entity<MailStore>,
+        support: Entity<SupportState>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let revision = |s: &MailStore| (s.list_version(), s.prefs_version(), s.nav_version());
         let mut previous = revision(store.read(cx));
         let obs = cx.observe(&store, move |_, store, cx| {
@@ -61,11 +69,13 @@ impl NavRailView {
                 cx.notify();
             }
         });
+        let support_obs = cx.observe(&support, |_, _, cx| cx.notify());
         Self {
             store,
+            support,
             active_tool: ActiveTool::None,
             labels_expanded: false,
-            _obs: obs,
+            _obs: [obs, support_obs],
         }
     }
 
@@ -89,6 +99,10 @@ impl NavRailView {
 
     pub fn set_subscriptions_active(&mut self, active: bool, cx: &mut Context<Self>) {
         self.set_tool(ActiveTool::Subscriptions, active, cx);
+    }
+
+    pub fn set_support_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        self.set_tool(ActiveTool::Support, active, cx);
     }
 
     pub fn set_files_active(&mut self, active: bool, cx: &mut Context<Self>) {
@@ -524,6 +538,16 @@ impl Render for NavRailView {
                 agent_draft_count,
                 ActiveTool::None,
                 NavEvent::OpenAgentDraftQueue,
+            ));
+        }
+        if self.support.read(cx).is_present() {
+            folder_col = folder_col.child(tool_item(
+                "nav-support",
+                IconName::LifeBuoy,
+                "Support",
+                self.support.read(cx).needs_you(),
+                ActiveTool::Support,
+                NavEvent::OpenSupport,
             ));
         }
         folder_col = folder_col
