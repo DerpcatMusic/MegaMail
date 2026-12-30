@@ -12,12 +12,14 @@ use std::time::{Duration, Instant};
 use megamail_core::cache::Cache;
 use megamail_core::config::{self, AccountConfig};
 use megamail_core::models::{
-    DraftOrigin, Folder, FolderKind, Message, SenderCheck, SenderTrust, preview_is_encrypted,
+    Attachment, DraftOrigin, Folder, FolderKind, Message, SenderCheck, SenderTrust,
+    preview_is_encrypted,
 };
 use megamail_core::worker::{self, MailRequest, OutgoingMessage, SendOutcome, WorkerEvent};
 use serde_json::{Value, json};
 
 use crate::store::agent_drafts::{AgentDraft, AgentDraftStore};
+use crate::store::attachments::{self, AttachedFile, StoredFiles};
 use crate::store::mass_mail::{
     MassRecipient, lint_campaign, parse_recipients_detailed, render_template, valid_email,
 };
@@ -39,6 +41,18 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(45);
 const OP_TIMEOUT: Duration = Duration::from_secs(60);
 const SYNC_GRACE: Duration = Duration::from_secs(12);
 const BODY_LIMIT: usize = 60_000;
+
+/// Tools with an `attachments` argument. Any other tool refuses it.
+const ATTACHING_TOOLS: [&str; 8] = [
+    "send_message",
+    "save_draft",
+    "reply",
+    "prepare_reply",
+    "forward",
+    "stage_draft_for_review",
+    "stage_template_draft",
+    "send_mass_email",
+];
 
 type WorkerTx = tokio::sync::mpsc::UnboundedSender<MailRequest>;
 
@@ -126,11 +140,25 @@ impl Mailbox {
                     }
                 }
             }
+            WorkerEvent::HasAttachments { path, message_id } => {
+                self.correct_attachment_flag(path, *message_id, true);
+            }
+            WorkerEvent::NoAttachments { path, message_id } => {
+                self.correct_attachment_flag(path, *message_id, false);
+            }
             WorkerEvent::Error { text, .. } => {
                 tracing::warn!(account = %self.config.email, "{text}");
                 self.last_error = Some(text.clone());
             }
             _ => {}
+        }
+    }
+
+    fn correct_attachment_flag(&mut self, path: &str, message_id: u32, has: bool) {
+        for ((folder, _), m) in &mut self.messages {
+            if folder == path && m.id == message_id {
+                m.has_attachment = has;
+            }
         }
     }
 
@@ -229,6 +257,51 @@ impl Mailbox {
         Ok((message, readable_text(&body)))
     }
 
+    /// Every attachment of a message, downloading the message when they are not cached.
+    fn attachments(&mut self, folder: &Folder, uid: u32) -> Result<Vec<Attachment>, String> {
+        self.request_attachments(folder, uid, true)
+            .map(Option::unwrap_or_default)
+    }
+
+    /// The attachments of a message whose body was just loaded. Downloads only when the
+    /// message is known to have some.
+    fn attachments_if_any(&mut self, folder: &Folder, uid: u32) -> Result<Vec<Attachment>, String> {
+        if let Some(items) = self.request_attachments(folder, uid, false)? {
+            return Ok(items);
+        }
+        // By now the worker's correction of the listing's guess, sent right after the
+        // body, has been observed as well.
+        if self.message(folder, uid)?.has_attachment {
+            self.attachments(folder, uid)
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    /// `None` when the attachments are not cached and `download` is false.
+    fn request_attachments(
+        &mut self,
+        folder: &Folder,
+        uid: u32,
+        download: bool,
+    ) -> Result<Option<Vec<Attachment>>, String> {
+        let message_id = self.message(folder, uid)?.id;
+        // An error still queued from earlier background work is not an answer to this.
+        while let Some(event) = self.rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.observe(&event);
+        }
+        self.last_error = None;
+        self.send(MailRequest::LoadAttachments {
+            message_id,
+            path: folder.path.clone(),
+            uid,
+            download,
+        })?;
+        self.wait(OP_TIMEOUT * 2, |e, _| {
+            attachments_response(e, &folder.path, message_id, uid)
+        })?
+    }
+
     fn mutate(&mut self, request: MailRequest, path: &str, uids: Vec<u32>) -> Result<(), String> {
         self.connect()?;
         self.last_error = None;
@@ -245,10 +318,6 @@ impl Mailbox {
             Some(error) => Err(error),
             None => Ok(()),
         }
-    }
-
-    fn send_mail(&mut self, message: OutgoingMessage) -> Result<&'static str, String> {
-        self.send_mail_outcome(message).map(|d| d.status_text())
     }
 
     fn send_mail_outcome(&mut self, mut message: OutgoingMessage) -> Result<SendDelivery, String> {
@@ -335,6 +404,29 @@ fn body_response(
     }
 }
 
+/// The outcome of a `LoadAttachments` request, once `e` settles it.
+fn attachments_response(
+    e: &WorkerEvent,
+    folder: &str,
+    id: u32,
+    uid: u32,
+) -> Option<Result<Option<Vec<Attachment>>, String>> {
+    match e {
+        WorkerEvent::Attachments {
+            path,
+            message_id,
+            items,
+        } if path == folder && *message_id == id => Some(Ok(Some(items.clone()))),
+        WorkerEvent::AttachmentsPending { path, message_id }
+            if path == folder && *message_id == id =>
+        {
+            Some(Ok(None))
+        }
+        WorkerEvent::Error { text, .. } => Some(Err(text.clone())),
+        _ => body_response(e, folder, id, uid)?.err().map(Err),
+    }
+}
+
 fn next_request_id() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -398,7 +490,7 @@ fn summary(account: &Mailbox, folder: &str, m: &Message) -> Value {
         "timestamp": m.timestamp,
         "unread": m.unread,
         "starred": m.starred,
-        "attachments": m.has_attachment,
+        "has_attachments": m.has_attachment,
         "preview": m.preview,
     })
 }
@@ -470,6 +562,8 @@ impl Server {
             "Folder path or role: inbox, sent, drafts, archive, trash, spam, or a path from list_folders. Default inbox.",
         );
         let uid = json!({ "type": "integer", "description": "Message UID from a listing." });
+        let attachments = json!({ "type": "array", "items": { "type": "string" },
+            "description": "Absolute paths of files to attach (up to 25 MB in total). Any missing or unreadable file fails the whole call." });
         let mut tools = vec![
             json!({ "name": "list_accounts", "description": "List the mail accounts MegaMail has configured.",
                 "inputSchema": { "type": "object", "properties": {} },
@@ -496,12 +590,12 @@ impl Server {
                     "include_trash_spam": { "type": "boolean", "description": "Default false. Include Trash/Spam in all_folders or local_cache scope." },
                     "unread_only": { "type": "boolean" } } },
                 "annotations": { "readOnlyHint": true } }),
-            json!({ "name": "peek_message", "description": "Read full message headers, plain-text body, cached attachment names, and sender trust WITHOUT marking unread mail seen.",
+            json!({ "name": "peek_message", "description": "Read full message headers, plain-text body, attachment list (index, filename, content_type, size_bytes, inline), and sender trust WITHOUT marking unread mail seen.",
                 "inputSchema": { "type": "object", "required": ["uid"], "properties": {
                     "account": account, "folder": folder, "uid": uid,
                     "cache_only": { "type": "boolean", "description": "Default false. Read only from local SQLite cache without network access." } } },
                 "annotations": { "readOnlyHint": true } }),
-            json!({ "name": "read_message", "description": "Full message: headers and plain-text body. Marks unread mail read unless mark_read=false or running read-only.",
+            json!({ "name": "read_message", "description": "Full message: headers, plain-text body, and attachment list (index, filename, content_type, size_bytes, inline). Marks unread mail read unless mark_read=false or running read-only.",
                 "inputSchema": { "type": "object", "required": ["uid"], "properties": {
                     "account": account, "folder": folder, "uid": uid,
                     "mark_read": { "type": "boolean", "description": "Default true in read-write mode; pass false to peek without changing unread state." } } },
@@ -548,6 +642,7 @@ impl Server {
                 "cc": s("Comma-separated."),
                 "bcc": s("Comma-separated."),
                 "subject": s("Subject line."),
+                "attachments": attachments,
                 "body": s("Rich Markdown/plain body (supports **bold**, *italic*, __underline__, [btn: Label](url), lists)."),
                 "align": align,
                 "font": font,
@@ -578,6 +673,7 @@ impl Server {
                         "vars": { "type": "object", "description": "Optional merge variables." },
                         "mass_recipients": s("Optional newline/CSV recipient list for individualized 1:1 merge staging."),
                         "signature_id": signature_id,
+                        "attachments": attachments,
                         "note": s("Optional review note."),
                         "allow_incomplete": { "type": "boolean", "description": "Default false. Allow staging even with unresolved template tokens." } } },
                     "annotations": { "destructiveHint": false, "openWorldHint": false } }),
@@ -594,6 +690,7 @@ impl Server {
                         "font_size_px": font_size_px,
                         "signature_id": signature_id,
                         "mass_recipients": s("Optional newline/CSV list of recipients for individualized 1:1 mail-merge ('alice@co.com, Alice' or 'Alice <alice@co.com>')."),
+                        "attachments": attachments,
                         "note": s("Short explanation shown to the user above the staged draft."),
                         "save_imap_draft": { "type": "boolean", "description": "Also save a copy to the account's IMAP Drafts folder (single-email only)." } } },
                     "annotations": { "destructiveHint": false, "openWorldHint": false } }),
@@ -607,6 +704,7 @@ impl Server {
                         "font": font,
                         "font_size_px": font_size_px,
                         "signature_id": signature_id,
+                        "attachments": attachments,
                         "note": s("Optional note shown in MegaMail when staged for review."),
                         "stage_for_review": { "type": "boolean", "description": "Default true: stage into MegaMail Agent Drafts for user review instead of immediate SMTP delivery." } } },
                     "annotations": { "destructiveHint": false, "openWorldHint": true } }),
@@ -616,25 +714,36 @@ impl Server {
                 json!({ "name": "prepare_reply", "description": "Prepare an editable threaded reply with the full quote in the local review queue. Never sends.",
                     "inputSchema": { "type": "object", "required": ["uid"], "properties": {
                         "account": account, "folder": folder, "uid": uid, "body": s("Suggested reply text."),
+                        "attachments": attachments,
                         "reply_all": {"type": "boolean"} } } }),
                 json!({ "name": "reply", "description": "Save a threaded reply to Drafts by default. Immediate delivery requires draft=false and a verified target.",
                     "inputSchema": { "type": "object", "required": ["uid", "body"], "properties": {
                         "account": account, "folder": folder, "uid": uid, "body": s("Your reply text."),
+                        "attachments": attachments,
                         "reply_all": { "type": "boolean" },
                         "confirm_to": s("Exact To for immediate delivery to a redirected or unverified recipient."),
                         "confirm_cc": s("Exact Cc list for immediate Reply All. Use prepare_reply to review all recipients."),
                         "draft": { "type": "boolean", "description": "Default true. Set false only for authorized immediate delivery." } } },
                     "annotations": { "openWorldHint": true } }),
-                json!({ "name": "forward", "description": "Forward a message with an optional note.",
+                json!({ "name": "forward", "description": "Forward a message with its attachments and an optional note.",
                     "inputSchema": { "type": "object", "required": ["uid", "to"], "properties": {
                         "account": account, "folder": folder, "uid": uid, "to": s("Recipients."), "body": s("Note above the forwarded message."),
+                        "attachments": attachments,
+                        "include_original_attachments": { "type": "boolean", "description": "Default true. Pass false to leave out the original message's files." },
                         "draft": { "type": "boolean" } } },
                     "annotations": { "openWorldHint": true } }),
                 json!({ "name": "save_draft", "description": "Create an IMAP draft with rich HTML + optional signature, or replace an existing draft when draft_uid is given.",
                     "inputSchema": { "type": "object", "properties": {
                         "account": account, "to": s("Recipients."), "cc": s("Cc."), "bcc": s("Bcc."), "subject": s("Subject."), "body": s("Body."),
                         "align": align, "font": font, "font_size_px": font_size_px, "signature_id": signature_id,
-                        "draft_uid": { "type": "integer", "description": "UID of a draft in the Drafts folder to replace." } } } }),
+                        "attachments": attachments,
+                        "draft_uid": { "type": "integer", "description": "UID of a draft in the Drafts folder to replace. Its files are kept unless attachments is given ([] removes them)." } } } }),
+                json!({ "name": "download_attachments", "description": "Save a received message's attachments to a local folder. Never overwrites a file. Refuses encrypted mail.",
+                    "inputSchema": { "type": "object", "required": ["uid"], "properties": {
+                        "account": account, "folder": folder, "uid": uid,
+                        "indexes": { "type": "array", "items": { "type": "integer" }, "description": "Attachment indexes from read_message or peek_message. Default all." },
+                        "destination": s("Absolute folder path, created if missing. Default the user's Downloads folder.") } },
+                    "annotations": { "destructiveHint": false, "openWorldHint": false } }),
                 json!({ "name": "update_messages", "description": "Mark read/unread, star/unstar, archive, trash, mark spam, or move/categorize messages.",
                     "inputSchema": { "type": "object", "required": ["uids", "action"], "properties": {
                         "account": account, "folder": folder,
@@ -669,6 +778,7 @@ impl Server {
             "prepare_reply",
             "forward",
             "save_draft",
+            "download_attachments",
             "update_messages",
         ];
         if self.read_only
@@ -678,6 +788,14 @@ impl Server {
         {
             return Err("MegaMail MCP is running read-only".into());
         }
+        // Reject attachments on tools that do not accept them BEFORE touching the filesystem.
+        if args.get("attachments").is_some_and(|v| !v.is_null()) && !ATTACHING_TOOLS.contains(&name)
+        {
+            return Err(format!("{name} does not take attachments"));
+        }
+        // Checked before anything connects, stages or sends.
+        let given_files = attachments::from_args(args)?;
+        let files = given_files.as_deref().unwrap_or_default();
         match name {
             "list_signatures" => {
                 let sig_store = load_signatures_for_accounts(&self.accounts);
@@ -709,6 +827,7 @@ impl Server {
                         "font": d.font,
                         "signature_id": d.signature_id,
                         "mass_recipient_count": d.mass_recipients.len(),
+                        "attachments": attachments::draft_json(&d.attachments),
                         "note": d.note,
                         "created_at": d.created_at,
                     })).collect::<Vec<_>>(),
@@ -912,8 +1031,9 @@ impl Server {
                     )
                 };
                 let (draft_id, mass_count) = (draft.id.clone(), draft.mass_recipients.len());
-                stage_into_queue(draft)?;
+                let attached = stage_into_queue(draft, files)?;
                 Ok(json!({
+                    "attachments": attached,
                     "status": "staged_for_review", "draft_id": draft_id, "template_id": tpl.id,
                     "account": account_email, "signature_id": signature_id,
                     "mass_recipient_count": mass_count, "unresolved_tokens": unresolved,
@@ -1169,7 +1289,7 @@ impl Server {
                     font_size_px: opts.font_size_px,
                     text_color_hex: opts.text_color_hex.clone(),
                     signature_id: signature_id.clone(),
-                    attachments: Vec::new(),
+                    attachments: Vec::new(), // set by stage_into_queue
                     mass_recipients: mass_recipients.clone(),
                     note: if note.is_empty() {
                         if mass_recipients.is_empty() {
@@ -1186,31 +1306,27 @@ impl Server {
                     created_at: unix_now(),
                 };
                 let draft_id = draft.id.clone();
-                let mut queue = AgentDraftStore::default();
-                queue.stage(draft);
-                queue.save()?;
+                let attached = stage_into_queue(draft, files)?;
 
                 let save_imap = args
                     .get("save_imap_draft")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let mut imap_saved = false;
-                if save_imap && mass_recipients.is_empty() && !self.accounts.is_empty() {
-                    if let Ok(mb) = self.account(account_key.as_deref()) {
-                        if mb.connect().is_ok() {
-                            let mut out = blank_message();
-                            out.to = to;
-                            out.cc = cc;
-                            out.bcc = bcc;
-                            out.subject = subject;
-                            out.body = compose_body_to_plain(&body, sig);
-                            out.html = compose_rich_to_html(&body, &opts, sig);
-                            if mb.save_draft(out).is_ok() {
-                                imap_saved = true;
-                            }
-                        }
-                    }
-                }
+                let imap_result = if save_imap && mass_recipients.is_empty() {
+                    let mut out = blank_message();
+                    out.to = to;
+                    out.cc = cc;
+                    out.bcc = bcc;
+                    out.subject = subject;
+                    out.body = compose_body_to_plain(&body, sig);
+                    out.html = compose_rich_to_html(&body, &opts, sig);
+                    out.attachments = attachments::paths(files);
+                    self.account(Some(&account_email))
+                        .and_then(|mb| mb.save_draft(out))
+                        .map(|()| true)
+                } else {
+                    Ok(false)
+                };
 
                 Ok(json!({
                     "status": "staged_for_review",
@@ -1218,7 +1334,9 @@ impl Server {
                     "account": account_email,
                     "signature_id": signature_id,
                     "mass_recipient_count": mass_recipients.len(),
-                    "imap_draft_saved": imap_saved,
+                    "attachments": attached,
+                    "imap_draft_saved": imap_result.as_ref().is_ok_and(|saved| *saved),
+                    "imap_draft_error": imap_result.err(),
                     "queue_path": AgentDraftStore::file_path().display().to_string(),
                 }))
             }
@@ -1284,10 +1402,9 @@ impl Server {
                         ..Default::default()
                     };
                     let draft_id = draft.id.clone();
-                    let mut queue = AgentDraftStore::default();
-                    queue.stage(draft);
-                    queue.save()?;
+                    let attached = stage_into_queue(draft, files)?;
                     return Ok(json!({
+                        "attachments": attached,
                         "status": "staged_for_review",
                         "draft_id": draft_id,
                         "account": account_email,
@@ -1316,6 +1433,19 @@ impl Server {
                     &acct_email,
                 )
                 .cloned();
+                // Snapshot attachments once so mid-campaign edits or deletions on the
+                // caller's paths cannot diverge across recipients.
+                let mut mass_files = if !files.is_empty() {
+                    let mut stored = StoredFiles::new(&new_agent_draft_id())?;
+                    stored.add_files(files)?;
+                    Some(stored)
+                } else {
+                    None
+                };
+                let mass_paths = mass_files
+                    .as_ref()
+                    .map(StoredFiles::paths)
+                    .unwrap_or_default();
                 let mut confirmed_sent = Vec::new();
                 let mut queued = Vec::new();
                 let mut unknown = Vec::new();
@@ -1328,6 +1458,7 @@ impl Server {
                     out.subject = merged_subj;
                     out.body = compose_body_to_plain(&merged_body, sig.as_ref());
                     out.html = compose_rich_to_html(&merged_body, &opts, sig.as_ref());
+                    out.attachments = mass_paths.clone();
                     match mb.send_mail_outcome(out) {
                         Ok(SendDelivery::ConfirmedSent) => confirmed_sent.push(r.email.clone()),
                         Ok(SendDelivery::QueuedOutbox) => queued.push(r.email.clone()),
@@ -1339,6 +1470,11 @@ impl Server {
                         Err(err) => failed.push(json!({ "email": r.email, "error": err })),
                     }
                 }
+                if (!queued.is_empty() || !unknown.is_empty() || !failed.is_empty())
+                    && let Some(stored) = mass_files.take()
+                {
+                    stored.keep();
+                }
                 let status = mass_send_status(
                     confirmed_sent.len(),
                     queued.len(),
@@ -1348,6 +1484,7 @@ impl Server {
                 Ok(json!({
                     "status": status,
                     "from": acct_email,
+                    "attachments": attachments::list_json(files),
                     "sent_count": confirmed_sent.len(),
                     "queued_count": queued.len(),
                     "unknown_count": unknown.len(),
@@ -1780,7 +1917,7 @@ impl Server {
                         .unwrap_or(true);
                 let mb = self.account(account_key.as_deref())?;
                 let cache = Cache::open().ok();
-                let (folder_path, m, body) = if cache_only {
+                let (folder_path, m, body, loaded) = if cache_only {
                     let c = cache.as_ref().ok_or("local SQLite cache is unavailable")?;
                     let folder = c
                         .load_folders(mb.id)
@@ -1806,12 +1943,22 @@ impl Server {
                         .load_body(mb.id, &folder.path, uid)
                         .map(|b| readable_text(&b))
                         .unwrap_or_default();
-                    (folder.path, msg, body_text)
+                    let items = c.load_attachments(mb.id, &folder.path, uid);
+                    let loaded = if items.is_empty() && msg.has_attachment {
+                        Err(
+                            "attachments are not in the local cache; retry with cache_only=false"
+                                .into(),
+                        )
+                    } else {
+                        Ok(items)
+                    };
+                    (folder.path, msg, body_text, loaded)
                 } else {
                     mb.connect()?;
                     let folder = mb.folder(&folder_name)?;
                     let (msg, body_text) = mb.body(&folder, uid)?;
-                    (folder.path, msg, body_text)
+                    let loaded = mb.attachments_if_any(&folder, uid);
+                    (folder.path, msg, body_text, loaded)
                 };
                 let marked_read = m.unread
                     && mark_read
@@ -1832,27 +1979,57 @@ impl Server {
                 value["message_id"] = json!(m.message_id);
                 value["references"] = json!(m.references);
                 value["marked_read"] = json!(marked_read);
-                if let Some(c) = cache.as_ref() {
-                    let atts: Vec<String> = c
-                        .load_attachments(mb.id, &folder_path, uid)
-                        .into_iter()
-                        .map(|a| a.name)
-                        .collect();
-                    if !atts.is_empty() || is_peek {
-                        value["attachment_names"] = json!(atts);
+                match loaded {
+                    Ok(items) => {
+                        value["has_attachments"] = json!(!items.is_empty());
+                        value["attachments"] = items
+                            .iter()
+                            .enumerate()
+                            .map(|(i, a)| attachments::received_json(i, a))
+                            .collect();
                     }
-                    if let Some(sc) = c.load_sender_check(mb.id, &folder_path, uid) {
-                        value["sender_check"] = json!({
-                            "trust": format!("{:?}", sc.trust).to_lowercase(),
-                            "summary": sc.summary,
-                            "encrypted": sc.pgp.as_ref().is_some_and(|p| p.encrypted),
-                            "has_unsubscribe": sc.unsubscribe.is_some(),
-                        });
-                    }
+                    // The body is still worth having; say what is missing.
+                    Err(error) => value["attachments_error"] = json!(error),
+                }
+                if let Some(sc) = cache
+                    .as_ref()
+                    .and_then(|c| c.load_sender_check(mb.id, &folder_path, uid))
+                {
+                    value["sender_check"] = json!({
+                        "trust": format!("{:?}", sc.trust).to_lowercase(),
+                        "summary": sc.summary,
+                        "encrypted": sc.pgp.as_ref().is_some_and(|p| p.encrypted),
+                        "has_unsubscribe": sc.unsubscribe.is_some(),
+                    });
                 }
                 value["truncated"] = json!(body.len() > BODY_LIMIT);
                 value["body"] = json!(truncate(body));
                 Ok(value)
+            }
+            "download_attachments" => {
+                let uid = uid()?;
+                let destination = attachments::download_dir(args)?;
+                let mb = self.account(account_key.as_deref())?;
+                mb.connect()?;
+                let folder = mb.folder(&folder_name)?;
+                let items = mb.attachments(&folder, uid)?;
+                let m = mb.message(&folder, uid)?;
+                let check = Cache::open()
+                    .ok()
+                    .and_then(|c| c.load_sender_check(mb.id, &folder.path, uid));
+                if items.iter().any(|a| a.from_encrypted)
+                    || is_encrypted_message(&m, check.as_ref())
+                {
+                    return Err(
+                        "Attachments of encrypted mail are not written to disk unencrypted.".into(),
+                    );
+                }
+                if items.is_empty() {
+                    return Err("this message has no attachments".into());
+                }
+                let chosen = attachments::select(args, &items)?;
+                let saved = attachments::save_received(&destination, &chosen)?;
+                Ok(json!({ "status": "saved", "count": saved.len(), "files": saved }))
             }
             "send_message" | "save_draft" => {
                 let sig_store = load_signatures_for_accounts(&self.accounts);
@@ -1871,6 +2048,7 @@ impl Server {
                 out.body = compose_body_to_plain(&raw_body, sig);
                 out.html = compose_rich_to_html(&raw_body, &opts, sig);
                 out.send_at = args.get("send_at").and_then(Value::as_i64);
+                out.attachments = attachments::paths(files);
                 if name == "send_message" {
                     if out.to.trim().is_empty() {
                         return Err("to is required".into());
@@ -1892,21 +2070,64 @@ impl Server {
                         "delivery_state": state,
                         "reason": reason,
                         "from": mb.config.email,
+                        "attachments": attachments::list_json(files),
                     }));
                 }
+                let mut attached = attachments::list_json(files);
+                let mut kept = None;
                 if let Some(draft_uid) = args.get("draft_uid").and_then(Value::as_u64) {
+                    let draft_uid = u32::try_from(draft_uid).map_err(|_| "invalid draft_uid")?;
                     let drafts = mb
                         .kind(FolderKind::Drafts)
                         .ok_or("this account has no Drafts folder")?;
+                    if given_files.is_none() {
+                        // The old draft is deleted once this one is saved, so files the
+                        // caller said nothing about have to move across — unless the old
+                        // draft was encrypted (never decrypt & re-upload in cleartext).
+                        let old = mb.attachments(&drafts, draft_uid)?;
+                        let old_msg = mb.message(&drafts, draft_uid).ok();
+                        let old_check = Cache::open()
+                            .ok()
+                            .and_then(|c| c.load_sender_check(mb.id, &drafts.path, draft_uid));
+                        if old.iter().any(|a| a.from_encrypted)
+                            || old_msg
+                                .as_ref()
+                                .is_some_and(|m| is_encrypted_message(m, old_check.as_ref()))
+                        {
+                            return Err(
+                                "Cannot carry attachments from an encrypted draft into an unencrypted draft; pass attachments explicitly or [] to replace without copying."
+                                    .into(),
+                            );
+                        }
+                        let carry: Vec<Attachment> =
+                            old.into_iter().filter(|a| a.inline != Some(true)).collect();
+                        if !carry.is_empty() {
+                            attachments::check_combined_received(&[], &carry)?;
+                            let mut stored = StoredFiles::new(&new_agent_draft_id())?;
+                            stored.add_received(&carry)?;
+                            out.attachments = stored.paths();
+                            attached = attachments::list_json(&stored.files);
+                            kept = Some(stored);
+                        }
+                    }
                     out.draft_origin = Some(DraftOrigin {
                         account_id: mb.id,
                         folder_id: drafts.id,
                         path: drafts.path,
-                        uid: draft_uid as u32,
+                        uid: draft_uid,
                     });
                 }
-                mb.save_draft(out)?;
-                Ok(json!({ "status": "draft saved", "account": mb.config.email }))
+                let result = mb.save_draft(out);
+                if result.is_err()
+                    && let Some(kept) = kept
+                {
+                    // A timed-out save may still be reading them.
+                    kept.keep();
+                }
+                result?;
+                Ok(
+                    json!({ "status": "draft saved", "account": mb.config.email, "attachments": attached }),
+                )
             }
             "prepare_reply" | "reply" | "forward" => {
                 let uid = uid()?;
@@ -1981,8 +2202,7 @@ impl Server {
                     out.body = note + &super::reply::quote(&m.date, &sender, &original);
                     if name == "prepare_reply" {
                         let id = new_agent_draft_id();
-                        let mut queue = AgentDraftStore::default();
-                        queue.stage(AgentDraft {
+                        let draft = AgentDraft {
                             id: id.clone(),
                             account: mb.id.to_string(),
                             to: out.to.clone(),
@@ -2008,10 +2228,10 @@ impl Server {
                                 ..Default::default()
                             },
                             ..Default::default()
-                        });
-                        queue.save()?;
+                        };
+                        let attached = stage_into_queue(draft, files)?;
                         return Ok(
-                            json!({"status":"staged","draft_id":id,"to":out.to,"cc":out.cc,"parent":m.message_id,"verified":verified}),
+                            json!({"status":"staged","draft_id":id,"to":out.to,"cc":out.cc,"attachments":attached,"parent":m.message_id,"verified":verified}),
                         );
                     }
                     out.html =
@@ -2028,11 +2248,55 @@ impl Server {
                         m.date, m.subject, m.to
                     );
                 }
-                if as_draft {
-                    mb.save_draft(out)?;
-                    return Ok(json!({ "status": "draft saved" }));
+                let mut attached = attachments::list_json(files);
+                out.attachments = attachments::paths(files);
+                let include_original = args
+                    .get("include_original_attachments")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let mut original_files = None;
+                if !reply && include_original {
+                    // Asked even when the listing shows no attachment: that is only a guess.
+                    let originals = mb.attachments(&folder, uid)?;
+                    if originals.iter().any(|a| a.from_encrypted) {
+                        return Err(
+                            "Cannot forward attachments of an encrypted message into an unencrypted message."
+                                .into(),
+                        );
+                    }
+                    if !originals.is_empty() {
+                        attachments::check_combined_received(files, &originals)?;
+                        let mut stored = StoredFiles::new(&new_agent_draft_id())?;
+                        stored.add_received(&originals)?;
+                        let all = [stored.files.as_slice(), files].concat();
+                        attachments::check_total(&all)?;
+                        out.attachments = attachments::paths(&all);
+                        attached = attachments::list_json(&all);
+                        original_files = Some(stored);
+                    }
                 }
-                let status = mb.send_mail(out)?;
+                let result = if as_draft {
+                    mb.save_draft(out).map(|()| "draft saved")
+                } else {
+                    mb.send_mail_outcome(out).map(|d| {
+                        if matches!(d, SendDelivery::UnconfirmedUnknown(_))
+                            && let Some(stored) = original_files.take()
+                        {
+                            stored.keep();
+                        }
+                        d.status_text()
+                    })
+                };
+                if result.is_err()
+                    && let Some(stored) = original_files.take()
+                {
+                    // After a timeout the worker may still be reading them.
+                    stored.keep();
+                }
+                let status = result?;
+                if as_draft {
+                    return Ok(json!({ "status": status, "attachments": attached }));
+                }
                 if name == "reply" {
                     let _ = mb.mutate(
                         MailRequest::SetSeen {
@@ -2044,7 +2308,7 @@ impl Server {
                         vec![uid],
                     );
                 }
-                Ok(json!({ "status": status }))
+                Ok(json!({ "status": status, "attachments": attached }))
             }
             "update_messages" => {
                 let action = str_arg("action").ok_or("action is required")?;
@@ -2564,10 +2828,22 @@ fn draft_automation_blocks(
     (target_to, blocks)
 }
 
-fn stage_into_queue(draft: AgentDraft) -> Result<(), String> {
+/// Put a draft in the review queue with its own copies of `files`, and describe them.
+fn stage_into_queue(mut draft: AgentDraft, files: &[AttachedFile]) -> Result<Vec<Value>, String> {
+    let mut stored = None;
+    if !files.is_empty() {
+        let mut copies = StoredFiles::new(&draft.id)?;
+        copies.add_files(files)?;
+        draft.attachments = copies.paths();
+        stored = Some(copies);
+    }
     let mut queue = AgentDraftStore::default();
     queue.stage(draft);
-    queue.save()
+    queue.save()?;
+    if let Some(copies) = stored {
+        copies.keep();
+    }
+    Ok(attachments::list_json(files))
 }
 
 fn new_agent_draft_id() -> String {
@@ -2605,6 +2881,76 @@ mod tests {
             uid: 11,
         };
         assert!(body_response(&gone, "Sent", 42, 42).is_none());
+    }
+
+    #[test]
+    fn attachment_answers_are_bound_to_the_selected_message() {
+        let items = WorkerEvent::Attachments {
+            path: "INBOX".into(),
+            message_id: 7,
+            items: vec![Attachment::default()],
+        };
+        let answer = |e: &WorkerEvent, folder| attachments_response(e, folder, 7, 7);
+        assert!(answer(&items, "Sent").is_none());
+        assert_eq!(answer(&items, "INBOX").unwrap().unwrap().unwrap().len(), 1);
+        let pending = WorkerEvent::AttachmentsPending {
+            path: "INBOX".into(),
+            message_id: 7,
+        };
+        assert!(answer(&pending, "INBOX").unwrap().unwrap().is_none());
+        let epoch = WorkerEvent::MailboxEpochChanged {
+            path: "INBOX".into(),
+            generation: 2,
+            uid_validity: 3,
+        };
+        assert!(answer(&epoch, "INBOX").unwrap().is_err());
+    }
+
+    #[test]
+    fn every_composing_tool_takes_attachments_and_no_other() {
+        let mut server = Server {
+            accounts: Vec::new(),
+            read_only: false,
+        };
+        let tools = server.tools();
+        for tool in tools["tools"].as_array().unwrap() {
+            let name = tool["name"].as_str().unwrap();
+            let schema = &tool["inputSchema"]["properties"]["attachments"];
+            assert_eq!(!schema.is_null(), ATTACHING_TOOLS.contains(&name), "{name}");
+            if ATTACHING_TOOLS.contains(&name) {
+                assert_eq!(schema["type"], "array", "{name}");
+                assert_eq!(schema["items"]["type"], "string", "{name}");
+                let error = server
+                    .call(name, &json!({ "attachments": ["/nonexistent/report.pdf"] }))
+                    .unwrap_err();
+                assert!(error.contains("/nonexistent/report.pdf"), "{name}: {error}");
+            } else {
+                let error = server
+                    .call(name, &json!({ "attachments": ["/nonexistent/probe.pdf"] }))
+                    .unwrap_err();
+                assert!(
+                    error.contains("does not take attachments"),
+                    "{name}: {error}"
+                );
+            }
+        }
+        server.read_only = true;
+        assert!(!server.tools().to_string().contains("download_attachments"));
+        assert!(
+            server
+                .call("download_attachments", &json!({ "uid": 1 }))
+                .is_err()
+        );
+        let ro_probe = server
+            .call(
+                "list_messages",
+                &json!({ "attachments": ["/nonexistent/probe.pdf"] }),
+            )
+            .unwrap_err();
+        assert!(
+            ro_probe.contains("does not take attachments"),
+            "read-only non-attaching tool probed filesystem: {ro_probe}"
+        );
     }
 
     #[test]

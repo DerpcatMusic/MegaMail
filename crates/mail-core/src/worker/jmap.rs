@@ -1991,13 +1991,25 @@ async fn jmap_deliver_body(
 ) {
     match jmap_fetch_raw(s, state, path, uid).await {
         Ok(raw) => {
-            let (body, check, _) = render_raw(&raw);
+            let (body, check, has_attachments) = render_raw(&raw);
             if let Some(c) = cache {
                 if body_cacheable(&check) {
                     c.save_body(account_id, path, uid, &body);
                 }
                 c.save_sender_check(account_id, path, uid, &check);
+                c.set_has_attachment(account_id, path, uid, has_attachments);
             }
+            emit(if has_attachments {
+                WorkerEvent::HasAttachments {
+                    path: path.to_string(),
+                    message_id,
+                }
+            } else {
+                WorkerEvent::NoAttachments {
+                    path: path.to_string(),
+                    message_id,
+                }
+            });
             emit(WorkerEvent::Body {
                 message_id,
                 path: path.to_string(),
@@ -2435,8 +2447,8 @@ pub(super) async fn run_jmap(
                 };
                 match jmap_fetch_raw(&s, &mut state, &path, uid).await {
                     Ok(raw) => {
-                        let items = extract_attachments(&raw);
-                        if let Some(c) = cache.as_ref() {
+                        let (items, cacheable) = attachments_of(&raw);
+                        if let Some(c) = cache.as_ref().filter(|_| cacheable) {
                             c.save_attachments(account_id, &path, uid, &items);
                         }
                         emit(WorkerEvent::Attachments {

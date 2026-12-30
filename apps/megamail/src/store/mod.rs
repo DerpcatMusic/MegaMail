@@ -1,6 +1,7 @@
 //! Lean, unified mail store and domain engine backed by `megamail-core`.
 
 pub mod agent_drafts;
+pub mod attachments;
 pub mod avatars;
 pub mod catch_up;
 pub mod demo;

@@ -1075,10 +1075,20 @@ impl OutboxItem {
 pub const OUTBOX_FOLDER_ID: u32 = u32::MAX;
 
 /// A decoded message attachment (fetched on demand for the reader).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Attachment {
     pub name: String,
     pub data: Vec<u8>,
+    /// MIME type the sender declared; empty when unknown.
+    pub mime: String,
+    /// The part's Content-ID, which an HTML body references as `cid:`.
+    pub content_id: Option<String>,
+    /// Whether the part is shown inside the body rather than only listed.
+    /// `None` for a row cached before this was recorded.
+    pub inline: Option<bool>,
+    /// The bytes came out of an OpenPGP-encrypted message. Such plaintext is
+    /// never cached and must not be written to disk behind the user's back.
+    pub from_encrypted: bool,
 }
 
 impl Attachment {
@@ -1086,6 +1096,46 @@ impl Attachment {
     pub fn human_size(&self) -> String {
         human_size(self.data.len() as u64)
     }
+
+    /// [`Self::name`] reduced to a bare filename that is safe to create in a
+    /// directory: the sender chose the name, so it may hold a path, control or
+    /// text-direction characters, a leading dot, or more than a filesystem takes.
+    pub fn safe_file_name(&self) -> String {
+        safe_file_name(&self.name)
+    }
+}
+
+/// See [`Attachment::safe_file_name`].
+pub fn safe_file_name(name: &str) -> String {
+    /// Leaves room under the usual 255-byte limit for a " (n)" suffix.
+    const MAX: usize = 200;
+    let last = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    let clean: String = last
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
+        })
+        .collect();
+    let clean = clean
+        .trim_start_matches(|c: char| c == '.' || c.is_whitespace())
+        .trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+    if clean.is_empty() {
+        return "attachment".into();
+    }
+    if clean.len() <= MAX {
+        return clean.to_string();
+    }
+    // Shorten the stem, not the extension that decides what opens the file.
+    let (stem, ext) = match clean.rfind('.') {
+        Some(dot) if dot > 0 && clean.len() - dot <= 20 => clean.split_at(dot),
+        _ => (clean, ""),
+    };
+    let mut cut = MAX - ext.len();
+    while !stem.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}{ext}", &stem[..cut])
 }
 
 /// Human-readable byte size, e.g. "12.3 KB".
@@ -1778,5 +1828,25 @@ mod tests {
             .map(|(p, k)| plain_folder(p, *k))
             .collect();
         assert!(exchange_non_mail_folders(&plain).is_empty());
+    }
+
+    #[test]
+    fn received_filenames_cannot_leave_the_folder_or_hide() {
+        for (name, want) in [
+            ("report.pdf", "report.pdf"),
+            ("Überblick 1:2.txt", "Überblick 1:2.txt"),
+            ("../../etc/passwd", "passwd"),
+            ("C:\\Users\\x\\evil.exe", "evil.exe"),
+            (".bashrc", "bashrc"),
+            ("..", "attachment"),
+            ("a/", "attachment"),
+            ("", "attachment"),
+            ("in\u{202e}fdp.exe", "infdp.exe"),
+            ("a\0b\n.txt", "ab.txt"),
+        ] {
+            assert_eq!(safe_file_name(name), want, "{name:?}");
+        }
+        let long = safe_file_name(&format!("{}.pdf", "é".repeat(300)));
+        assert!(long.len() <= 200 && long.ends_with("é.pdf"), "{long}");
     }
 }

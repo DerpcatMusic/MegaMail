@@ -8192,6 +8192,37 @@ mod tests {
     }
 
     #[test]
+    fn files_on_a_staged_draft_reach_the_composer_and_the_sent_message() {
+        let (mut s, mut requests, _) = campaign_fixture();
+        let files = vec!["/store/agent-1/0/report.csv".to_owned()];
+        for (id, recipients) in [("single", ""), ("mass", "a@example.org")] {
+            s.agent_drafts.stage(AgentDraft {
+                id: id.into(),
+                account: "1".into(),
+                to: "ada@example.org".into(),
+                subject: "Numbers".into(),
+                body: "Attached".into(),
+                attachments: files.clone(),
+                mass_recipients: crate::store::mass_mail::parse_mass_recipients(recipients),
+                ..Default::default()
+            });
+            let draft = s.open_agent_draft(id).unwrap();
+            assert_eq!(draft.attachments, files, "{id}");
+            // Parking the composer writes the draft back.
+            s.update_agent_draft_from_compose(&draft).unwrap();
+            let draft = s.open_agent_draft(id).unwrap();
+            s.commit_send_now(draft, None);
+            if id == "mass" {
+                s.dispatch_next_campaign_recipient();
+            }
+            let MailRequest::Send { message, .. } = requests.try_recv().unwrap() else {
+                panic!("expected a send for {id}")
+            };
+            assert_eq!(message.attachments, files, "{id}");
+        }
+    }
+
+    #[test]
     fn campaign_worker_envelopes_and_delivery_boundaries() {
         use super::super::mass_mail::{MassPacing, RecipientSendState::*, parse_mass_recipients};
         let (mut s, mut requests, events) = campaign_fixture();
